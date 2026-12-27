@@ -1367,9 +1367,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     prefs.setCoreReady(runtimeFound);
                     JSONObject probe = RuntimeScripts.finalJsonObject(result.stdout);
                     if (probe != null) {
-                        detectedPiVersion = probe.optString("piVersion", "");
-                        JSONObject packages = probe.optJSONObject("termuxPackages");
-                        if (packages != null) prefs.setRuntimePackages(packages);
+                        rememberRuntimeVersions(probe);
                         JSONObject server = probe.optJSONObject("server");
                         serverReady = server != null
                                 && "READY".equals(server.optString("state"))
@@ -1579,7 +1577,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             }
             case UPDATE_RUNTIME -> {
                 setBusy(false, null);
-                boolean runtimeReady = runtimeState(result, "READY");
+                boolean runtimeReady = result.isSuccess() && RuntimeScripts.isReadyProbeOutput(result.stdout);
                 prefs.setCoreReady(runtimeReady);
                 if (runtimeReady) {
                     rememberInstalledRuntime(result);
@@ -2719,7 +2717,18 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         return runtimeFingerprint.equals(prefs.installedRuntimeFingerprint());
     }
 
+    private void rememberRuntimeVersions(JSONObject probe) {
+        detectedPiVersion = probe.optString("piVersion", "");
+        JSONObject packages = probe.optJSONObject("termuxPackages");
+        if (packages != null) prefs.setRuntimePackages(packages);
+    }
+
     private void rememberInstalledRuntime(CommandResult result) {
+        // A migration starts with a probe of the old CLI. Replace those facts with
+        // the final verified probe from the installer before rendering System status.
+        JSONObject probe = RuntimeScripts.finalJsonObject(result.stdout);
+        if (probe != null) rememberRuntimeVersions(probe);
+        runtimeUpdateAvailable = false;
         OperationRecord record = operationStore.load(result.operationId);
         String installed = record == null ? "" : record.request.optString("runtimeFingerprint", "");
         // A result from an older APK cannot certify the current APK's bundle.

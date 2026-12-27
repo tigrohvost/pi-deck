@@ -1,5 +1,30 @@
 # Compatibility matrix
 
+## 0.3.0-alpha33
+
+| Component | Version | Verification |
+|---|---|---|
+| π//DECK | 0.3.0-alpha33, version code 41, runtime contract 65 | Android API 26+, arm64. In-place upgrade on an SM-S918B running Android 17 |
+| Termux and Termux:API | F-Droid 0.118.3 and 0.54.1 | Both APKs match the trusted signer. The API add-on is optional for wake locks |
+| Pi | @earendil-works/pi-coding-agent 1.12.0 | npm tarball integrity, CLI version and real JSONL RPC tests. The CLI requires Node.js 22.19.0 or newer |
+| Termux packages | Node.js 26.15.1, npm 12.2.3, Python 3.14.11, Git 2.98.0 | Versions observed on the phone. The installer resolves packages through Termux, so these are examples rather than exact pins |
+| Qwen4 | Tarkh 2.4.2, 16,384 tokens by default | Local health and telemetry, agent turns, one file lookup and an HTTPS page read |
+| Other native runtimes | llama.cpp b13159 with project patches, model-specific sidecars | See [the native manifest](../app/src/main/assets/native-runtime.json) for the build, patch and file hashes |
+| Model catalog | Schema 2, nine entries | [The catalog](../app/src/main/assets/models-v2.json) records model-specific constraints. A listed model may still be experimental |
+
+The native APK and Termux packages have different upgrade paths. Installing a
+new π//DECK APK refreshes the app-owned runtime and pinned Pi as needed.
+An ordinary runtime update keeps system packages in Termux unchanged.
+If Node.js reports a missing versioned ICU library after an upgrade, refresh
+the Termux package index and update Node.js, npm and libicu together. Upgrade
+libxml2 as well when installed. Verify that both `node -v` and
+`~/.pideck/runtime/bin/pi --version` succeed.
+
+## Archived alpha13 measurements
+
+The following results describe the older configuration and should only be
+used for historical comparisons.
+
 | Component | Activated contract | Current evidence |
 |---|---|---|
 | PI//DECK | 0.3.0-alpha13, runtime contract 56, Android API 26+, arm64-v8a | host barriers plus exact debug-APK acceptance on SM-S918B: READY, exact answer, approved shell UUID, diagnostics, background/resume, zero observed crash/LMK |

@@ -21,7 +21,7 @@ public final class DiagnosticReport {
             "availableRamBytes", "freeStorageBytes", "thermalStatus", "thermalHeadroom"
     );
     private static final Set<String> PACKAGE_KEYS = Set.of(
-            "bash", "curl", "git", "jq", "nodejs", "procps", "python",
+            "bash", "curl", "git", "jq", "libicu", "nodejs", "npm", "procps", "python",
             "ripgrep", "termux-api", "termux-exec"
     );
 

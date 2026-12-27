@@ -128,13 +128,17 @@ public final class RuntimeAssetBundle {
                     fi
                     rm -f "$UPDATE_LOG"
                     printf '[02/06] installing Termux agent runtime\\n'
+                    # Node's ICU dependency is unversioned in Termux. Keep its ABI in sync
+                    # and update libxml2 when it already links to the previous ICU.
+                    XML_PACKAGE=
+                    if dpkg-query -W libxml2 >/dev/null 2>&1; then XML_PACKAGE=libxml2; fi
                     if [ "$PACKAGE_SOURCE" = official ]; then
                       official_termux_apt install -y \
                         -o Dpkg::Options::=--force-confold \
-                        nodejs python curl git ripgrep jq procps termux-exec termux-api
+                        nodejs npm libicu $XML_PACKAGE python curl git ripgrep jq procps termux-exec termux-api
                     else
                       pkg install -y -o Dpkg::Options::=--force-confold \
-                        nodejs python curl git ripgrep jq procps termux-exec termux-api
+                        nodejs npm libicu $XML_PACKAGE python curl git ripgrep jq procps termux-exec termux-api
                     fi
                     """);
         } else {

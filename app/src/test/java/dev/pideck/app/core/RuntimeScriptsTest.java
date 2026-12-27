@@ -101,6 +101,11 @@ public class RuntimeScriptsTest {
         String alpha32 = ready.replace("1.12.0", "0.82.1");
         assertFalse(RuntimeScripts.isReadyProbeOutput(alpha32));
         assertTrue(RuntimeScripts.canUpdateRuntimeFromProbe(alpha32));
+        String migration = alpha32 + "\n[06/06] runtime self-check\n" + ready
+                + "\nPIDECK_CORE_READY\n";
+        assertTrue(RuntimeScripts.isReadyProbeOutput(migration));
+        assertEquals("1.12.0", RuntimeScripts.finalJsonObject(migration).optString("piVersion"));
+        assertFalse(RuntimeScripts.isReadyProbeOutput(ready + "\n" + alpha32));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
                 ready.replace("\"state\":\"READY\"", "\"state\":\"NOT_READY\"")
         ));
@@ -186,6 +191,8 @@ public class RuntimeScriptsTest {
         String script = RuntimeAssetBundle.buildFromContents(contents, true);
 
         assertTrue(script.contains("pkg update -y"));
+        assertEquals(2, script.split("nodejs npm libicu ", -1).length - 1);
+        assertTrue(script.contains("dpkg-query -W libxml2"));
         assertTrue(script.contains("File has unexpected size|Hash Sum mismatch|Mirror sync in progress"));
         assertTrue(script.contains("https://packages.termux.dev/apt/termux-main"));
         assertTrue(script.contains("Dir::Etc::sourcelist=$OFFICIAL_SOURCE"));

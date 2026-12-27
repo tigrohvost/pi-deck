@@ -359,7 +359,7 @@ def archive_sessions() -> dict[str, Any]:
 MAX_LISTED_SESSIONS = 64
 MAX_SESSION_SCAN_BYTES = 256 * 1024
 RUNTIME_PACKAGE_NAMES = (
-    "bash", "curl", "git", "jq", "nodejs", "procps", "python", "ripgrep",
+    "bash", "curl", "git", "jq", "libicu", "nodejs", "npm", "procps", "python", "ripgrep",
     "termux-api", "termux-exec",
 )
 
