@@ -167,7 +167,7 @@ public class RuntimeScriptsTest {
         String setup = new String(Files.readAllBytes(runtimeRoot().resolve("setup-pi.sh")), java.nio.charset.StandardCharsets.UTF_8);
         assertBashSyntax(setup);
         assertTrue(setup.contains(RuntimeAssetBundle.SHIPPED_AGENTS_V2_SHA256));
-        String prepare = Files.readString(runtimeRoot().resolve("prepare-pi.sh"));
+        String prepare = new String(Files.readAllBytes(runtimeRoot().resolve("prepare-pi.sh")), StandardCharsets.UTF_8);
         assertBashSyntax(prepare);
         assertTrue(prepare.contains("[ \"$ACTUAL_INTEGRITY\" = \"$PI_INTEGRITY\" ]"));
         assertTrue(setup.contains("if [ ! -e \"$BASE/workspace/AGENTS.md\" ]"));
@@ -205,7 +205,7 @@ public class RuntimeScriptsTest {
     public void failedPiPreparationKeepsThePreviousRuntime() throws Exception {
         Path home = temporary.newFolder("pi-upgrade").toPath();
         Path runtime = Files.createDirectories(home.resolve(".pideck/runtime"));
-        Path manifest = Files.writeString(runtime.resolve("compatibility.json"), "previous");
+        Path manifest = Files.write(runtime.resolve("compatibility.json"), "previous".getBytes(StandardCharsets.UTF_8));
         Path entry = Files.createDirectories(runtime.resolve("bin")).resolve("pi");
         Files.createSymbolicLink(entry, Path.of("../pi/0.82.1/node_modules/.bin/pi"));
         String script = RuntimeAssetBundle.buildFromContents(Map.of(
@@ -223,7 +223,7 @@ public class RuntimeScriptsTest {
         process.getOutputStream().close();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertEquals(output, 32, process.waitFor());
-        assertEquals("previous", Files.readString(manifest));
+        assertEquals("previous", new String(Files.readAllBytes(manifest), StandardCharsets.UTF_8));
         assertEquals(Path.of("../pi/0.82.1/node_modules/.bin/pi"), Files.readSymbolicLink(entry));
     }
 

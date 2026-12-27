@@ -27,7 +27,7 @@ jobs:
 
       - name: Cache pinned Android native runtimes
         id: native-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: app/src/main/jniLibs/arm64-v8a
           key: pideck-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/src/main/assets/native-runtime.json', 'tools/*android.sh', 'third_party/**') }}
@@ -42,6 +42,17 @@ jobs:
             PIDECK_K2_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358" \
             PIDECK_PRISM_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358" \
             ./tools/vendor_llama_android.sh
+
+      - name: Verify newly built native libraries before caching
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: ./gradlew :app:verifyNativeRuntime
+
+      - name: Cache verified native libraries independently of Java and Pi tests
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: app/src/main/jniLibs/arm64-v8a
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
       - name: Test, lint and assemble debug plus unsigned release
         # preBuild verifies every native file against native-runtime.json, including cache hits.
