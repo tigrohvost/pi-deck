@@ -36,7 +36,8 @@ public final class NativeModelStore {
         File file = fileFor(model);
         return prefs.isPrivateModelInstalled(model)
                 && file.isFile()
-                && file.length() == model.bytes;
+                && file.length() == model.bytes
+                && (!model.isTarkh() || TarkhFiles.sidecarPresent(file));
     }
 
     public File fileFor(ModelSpec model) {
@@ -48,11 +49,29 @@ public final class NativeModelStore {
         return base == null ? 0L : base.getUsableSpace();
     }
 
+    public void installTarkhAsync(ModelSpec model, android.content.ContentResolver resolver,
+            android.net.Uri first, android.net.Uri second, Listener listener) {
+        if (!model.isTarkh()) throw new IllegalArgumentException("Wrong model type");
+        new Thread(() -> {
+            File main = fileFor(model);
+            try {
+                TarkhFiles.importPair(resolver, main, first, second, listener::onProgress);
+                fsyncDirectory(main.getParentFile());
+                if (!prefs.commitTarkhSelection(model)) throw new IOException("Could not save model selection");
+            } catch (IOException | NoSuchAlgorithmException | RuntimeException error) {
+                listener.onComplete(false, safeMessage(error));
+                return;
+            }
+            listener.onComplete(true, "");
+        }, "pideck-tarkh-import").start();
+    }
+
     public void installAsync(
             ModelSpec model,
             ModelDownloadManager downloads,
             Listener listener
     ) {
+        if (model.isTarkh()) throw new IllegalArgumentException("Two documents required");
         Thread worker = new Thread(
                 () -> install(model, downloads, listener),
                 "pideck-native-model-install"

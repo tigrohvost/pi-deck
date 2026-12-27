@@ -28,6 +28,9 @@ UUID_PATTERN = re.compile(
     re.IGNORECASE,
 )
 READY_LABELS = ("Готово отвечать", "Ready ·")
+CONSOLE_TAB = ("Консоль", "Console")
+CORE_TAB = ("Ядро", "Core")
+SEND_DESCRIPTION = ("Отправить сообщение", "Send message")
 DEVICE_LOGCAT_TIME_PATTERN = re.compile(r"\A\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\Z")
 
 
@@ -99,6 +102,13 @@ def matching_text(xml: str, pattern: re.Pattern[str]) -> str | None:
             if match is not None:
                 return match.group(0)
     return None
+
+
+def prompt_editor(xml: str) -> dict[str, str] | None:
+    # Sessions now has its own EditText. Never type a test prompt into the search field.
+    if find_node(xml, descriptions=SEND_DESCRIPTION) is None:
+        return None
+    return find_node(xml, class_suffix="EditText")
 
 
 def terminal_text_present(xml: str, needles: Iterable[str]) -> bool:
@@ -228,9 +238,7 @@ def wait_stable_prompt_ready(
     last_xml = ""
     while time.monotonic() < deadline:
         last_xml = adb.dump_ui()
-        if text_present(last_xml, READY_LABELS) and find_node(
-            last_xml, class_suffix="EditText"
-        ) is not None:
+        if text_present(last_xml, READY_LABELS) and prompt_editor(last_xml) is not None:
             stable += 1
             if stable >= stable_samples:
                 return last_xml
@@ -245,7 +253,7 @@ def android_tool(name: str) -> str | None:
     if direct:
         return direct
     roots = [os.environ.get("ANDROID_SDK_ROOT"), os.environ.get("ANDROID_HOME")]
-    roots.extend(["/home/che/Android/Sdk", str(Path.home() / "Android" / "Sdk")])
+    roots.extend([str(Path.home() / "Android" / "Sdk")])
     candidates: list[Path] = []
     for raw_root in roots:
         if not raw_root:
@@ -329,7 +337,7 @@ def submit_prompt(
     xml = adb.dump_ui()
     submission_marker = marker or prompt[:48]
     existing_bubbles = non_editor_text_count(xml, submission_marker)
-    editor = find_node(xml, class_suffix="EditText")
+    editor = prompt_editor(xml)
     if editor is None:
         raise AcceptanceError("Prompt editor is not visible")
     adb.tap(editor)
@@ -344,7 +352,7 @@ def submit_prompt(
     xml = adb.dump_ui()
     send = find_node(
         xml,
-        descriptions=("Отправить сообщение", "Send message"),
+        descriptions=SEND_DESCRIPTION,
     )
     if send is None:
         raise AcceptanceError("Send control is not enabled after text input")
@@ -369,6 +377,32 @@ def scroll_until(adb: Adb, labels: Iterable[str], attempts: int = 8) -> str:
     raise AcceptanceError(f"Could not reveal UI row: {', '.join(labels)}")
 
 
+def open_operation_diagnostics(adb: Adb) -> None:
+    """Verify the displayed profile without choosing one. Expand Maintenance only if closed."""
+    profile = scroll_until(adb, ("С подтверждением", "Confirm changes"), attempts=16)
+    summaries = ("Доступ, С подтверждением,", "Access, Confirm changes,")
+    if not any(n.get("content-desc", "").startswith(summaries) for n in ui_nodes(profile)):
+        # The old layout and the expanded access section show the raw selected profile.
+        if find_node(profile, texts=("CONFIRM CHANGES",)) is None:
+            raise AcceptanceError("Could not confirm the active access profile")
+    labels = ("Диагностика операций", "Operation diagnostics")
+    collapsed = ("Обслуживание, свернуто, развернуть", "Maintenance, collapsed, expand")
+    xml = scroll_until(adb, collapsed + labels)
+    header = find_node(xml, descriptions=collapsed)
+    if header is not None:
+        adb.tap(header)
+        xml = scroll_until(adb, labels)
+    action = named_node(xml, labels)
+    if action is None:
+        # The accessible button may replace its text children with title + subtitle.
+        action = next((node for node in ui_nodes(xml)
+                       if node.get("clickable") == "true"
+                       and node.get("content-desc", "").partition(", ")[0] in labels), None)
+    if action is None:
+        raise AcceptanceError("Operation diagnostics control is not visible")
+    adb.tap(action)
+
+
 def reveal_resumed_answer(adb: Adb, marker: str, timeout: float) -> str:
     """Scroll toward older transcript rows until one marked exact-answer turn is visible."""
     deadline = time.monotonic() + timeout
@@ -390,7 +424,7 @@ def reveal_prompt_editor(adb: Adb, timeout: float) -> str:
         if time.monotonic() >= deadline:
             break
         xml = adb.dump_ui()
-        if find_node(xml, class_suffix="EditText") is not None:
+        if prompt_editor(xml) is not None:
             return xml
         adb.shell("input", "swipe", "540", "1650", "540", "650", "350")
         time.sleep(0.4)
@@ -403,11 +437,11 @@ def wait_ready_with_safe_bootstrap(adb: Adb, timeout: float) -> str:
     clicked: set[str] = set()
     while time.monotonic() < deadline:
         xml = adb.dump_ui()
-        if text_present(xml, READY_LABELS):
+        if text_present(xml, READY_LABELS) and prompt_editor(xml) is not None:
             return xml
-        if "CONSOLE" not in clicked and text_present(xml, ("CONSOLE", "КОНСОЛЬ")):
+        if "CONSOLE" not in clicked and named_node(xml, CONSOLE_TAB) is not None:
             print("[acceptance] navigate to CONSOLE", file=sys.stderr, flush=True)
-            click_named(adb, xml, ("CONSOLE", "КОНСОЛЬ"))
+            click_named(adb, xml, CONSOLE_TAB)
             clicked.add("CONSOLE")
             time.sleep(0.5)
             continue
@@ -605,13 +639,9 @@ def run_acceptance(arguments: argparse.Namespace) -> dict[str, object]:
     # The deck keeps its tab bar above the IME. Pressing BACK unconditionally after a completed
     # turn can therefore leave the application when the keyboard has already closed itself.
     core_xml = adb.dump_ui()
-    click_named(adb, core_xml, ("ЯДРО", "CORE"))
-    core_xml = scroll_until(adb, ("CONFIRM CHANGES",), attempts=16)
+    click_named(adb, core_xml, CORE_TAB)
+    open_operation_diagnostics(adb)
     checks["confirmChangesDefault"] = True
-    diagnostics_xml = scroll_until(
-        adb, ("Диагностика операций", "Operation diagnostics")
-    )
-    click_named(adb, diagnostics_xml, ("Диагностика операций", "Operation diagnostics"))
     operations_xml = adb.wait_ui(
         lambda value: text_present(value, ("AGENT_TURN · COMPLETED",)),
         20,

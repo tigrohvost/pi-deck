@@ -47,15 +47,23 @@ from .common import (
     unlink_json_if_matches,
     utc_now,
 )
-from .server_supervisor import SERVER_API_KEY, read_server_status, strict_health
+from .server_supervisor import (
+    SERVER_API_KEY,
+    adopt_external_server,
+    read_server_status,
+    strict_health,
+)
 from .model_store import (
     PI_CONTEXT_CONTRACT_VERSION,
+    adaptive_reasoning_budget_enabled,
     adaptive_thinking_enabled,
-    stable_tool_choice_prefix,
     cross_session_prefix,
-    slot_snapshots,
+    deep_reasoning_budget,
     ensure_pi_compaction_settings,
     model_by_id,
+    tarkh_context,
+    slot_snapshots,
+    stable_tool_choice_prefix,
 )
 
 BRIDGE_DIRECTORY = BASE / "bridge"
@@ -70,6 +78,7 @@ AUDIT_LOG = BRIDGE_DIRECTORY / "approval-audit.jsonl"
 PI_STDERR_LOG = BASE / "logs" / "pi-rpc.stderr.log"
 SESSION_CHECKPOINT = BRIDGE_DIRECTORY / "session-checkpoint.json"
 LOCAL_CACHE_EXTENSION = BASE / "runtime" / "pideck-local-cache.ts"
+PREFILL_EXTENSION = BASE / "runtime" / "pideck-prefill.ts"
 ADAPTIVE_THINKING_EXTENSION = BASE / "runtime" / "pideck-adaptive-thinking.ts"
 SYSTEM_PROMPT_EXTENSION = BASE / "runtime" / "pideck-system-prompt.ts"
 HASHLINE_EXTENSION = BASE / "runtime" / "pideck-hashline-edit.ts"
@@ -156,6 +165,7 @@ MANAGED_TOOL_NAMES = frozenset(
         "weather",
         "run_tests",
         "pideck_bash",
+        "pideck_ping",
         "pideck_edit",
         "pideck_write",
         "pideck_replace_lines",
@@ -171,9 +181,12 @@ TOOL_MARKUP_TAGS = (
     "</tool_call>",
     "<|tool_call|>",
     "<|tool_call_start|>",
+    "<|tool_call_end|>",
+    "<|call>",
     "<tool_use>",
     "<function_call>",
     "<function=",
+    "<function name=",
     "[tool_calls]",
     "<｜tool▁calls▁begin｜>",
 )
@@ -183,6 +196,10 @@ TOOL_MARKUP_JSON_FENCE = re.compile(
 )
 TOOL_MARKUP_SHELL_FENCE = re.compile(
     r"```(?:bash|sh|shell|zsh|console)?[ \t]*\n\s*(?:\$\s*)?([A-Za-z_][A-Za-z0-9_]*)([^\n]*)",
+    re.IGNORECASE,
+)
+TOOL_MARKUP_PY_PSEUDO_CALL = re.compile(
+    r"```(?:python|py)?[ \t]*\n[\s\S]*?\b(?:pideck_edit_text|pideck_replace_lines|pideck_load_tools|code_nav|web_research|run_tests)\s*\(",
     re.IGNORECASE,
 )
 TOOL_MARKUP_RETRY_MESSAGE = (
@@ -667,6 +684,8 @@ def looks_like_tool_markup(value: str) -> bool:
             continue
         if command in MANAGED_TOOL_NAMES:
             return True
+    if TOOL_MARKUP_PY_PSEUDO_CALL.search(text):
+        return True
     return False
 
 
@@ -935,6 +954,41 @@ def _is_short_required_answer_fragment(message: Any, value: str) -> bool:
 def required_live_tools(value: str) -> frozenset[str]:
     """Recognizes explicit current-data requests without treating all questions as web work."""
     candidate = " ".join(value.casefold().split())
+    live_web_negated = any(
+        cue in candidate
+        for cue in (
+            "без поиска",
+            "не ищи",
+            "не проверяй в сети",
+            "не проверяй в интернете",
+            "не используй интернет",
+            "не используй сеть",
+            "не выходи в сеть",
+            "не вызывай web_research",
+            "without web",
+            "without searching",
+            "do not search",
+            "don't search",
+            "don't look up",
+            "do not look up",
+            "offline only",
+            "do not call web_research",
+        )
+    )
+    if live_web_negated:
+        return frozenset()
+    weather_negated = any(
+        cue in candidate
+        for cue in (
+            "не проверяй погоду",
+            "не спрашивай погоду",
+            "без погоды",
+            "не вызывай weather",
+            "do not check weather",
+            "don't check weather",
+            "do not call weather",
+        )
+    )
     web_requested = any(
         cue in candidate
         for cue in (
@@ -972,7 +1026,12 @@ def required_live_tools(value: str) -> frozenset[str]:
     weather_mentioned = re.search(
         r"(?:^|\W)(?:погод\w*|weather|forecast)(?:$|\W)", candidate
     ) is not None
-    weather_requested = weather_mentioned and (
+    weather_metalinguistic = re.search(
+        r"(?:слов\w*|термин\w*|поняти\w*|значени\w*)\s+[«\"']?погод|"
+        r"(?:word|term|meaning\s+of)\s+[\"']?(?:weather|forecast)",
+        candidate,
+    ) is not None
+    weather_requested = not weather_negated and not weather_metalinguistic and weather_mentioned and (
         web_requested
         or any(
             cue in candidate
@@ -982,10 +1041,13 @@ def required_live_tools(value: str) -> frozenset[str]:
                 "погоду в ",
                 "погоды в ",
                 "погода на ",
+                "погода сейчас",
+                "погоду сейчас",
                 "прогноз погод",
-                "сейчас",
                 "weather in ",
                 "weather for ",
+                "weather now",
+                "weather right now",
                 "forecast in ",
                 "forecast for ",
             )
@@ -1297,7 +1359,7 @@ class PiRpcChild:
             return
         config = self.bridge.config
         model_id = require_string(config, "modelId", 128)
-        model = model_by_id(model_id)
+        model = model_by_id(model_id, config)
         ensure_pi_compaction_settings(model)
         profile = require_string(config, "accessProfile", 32)
         agent_mode = require_string(config, "agentMode", 16)
@@ -1307,7 +1369,7 @@ class PiRpcChild:
         session_id = config.get("sessionId")
         if session_id is not None:
             require_session_id({"sessionId": session_id})
-        if not LOCAL_CACHE_EXTENSION.is_file():
+        if model["runtime"]["serverFlavor"] != "tarkh" and not LOCAL_CACHE_EXTENSION.is_file():
             raise PiDeckError(
                 "LOCAL_CACHE_EXTENSION_MISSING",
                 "Local prompt-cache extension is not installed",
@@ -1384,7 +1446,10 @@ class PiRpcChild:
             str(BASE / "sessions"),
             "--approve",
             "--offline",
-            "--no-extensions",
+            "--no-extensions", "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
             "--extension",
             str(ADAPTIVE_THINKING_EXTENSION),
             "--extension",
@@ -1405,13 +1470,20 @@ class PiRpcChild:
             str(TOOL_ROUTER_EXTENSION),
             "--extension",
             str(PLAN_LEDGER_EXTENSION),
-            "--extension",
-            str(LOCAL_CACHE_EXTENSION),
         ]
+        if model["runtime"]["serverFlavor"] != "tarkh":
+            arguments.extend(["--extension", str(LOCAL_CACHE_EXTENSION)])
+        else:
+            arguments.extend(["--extension", str(PREFILL_EXTENSION)])
         if session_id:
             arguments.extend(["--session-id", str(session_id)])
         arguments.extend(self._profile_arguments(profile, agent_mode))
         environment = managed_environment(operation_id)
+        # Only the live Android RPC client can approve and return a native measurement.
+        if (agent_mode == "agent" and profile in ("confirm_changes", "autonomous")
+                and config.get("systemPromptMode", "default") == "default"):
+            arguments[arguments.index("--tools") + 1] += ",pideck_ping"
+            environment["PIDECK_ANDROID_PING"] = "1"
         environment["PI_CODING_AGENT_DIR"] = str(BASE / "pi")
         environment["PI_CODING_AGENT_SESSION_DIR"] = str(BASE / "sessions")
         environment["PIDECK_ACCESS_PROFILE"] = profile
@@ -1419,6 +1491,10 @@ class PiRpcChild:
         environment["PIDECK_ADAPTIVE_THINKING"] = (
             "1" if adaptive_thinking_enabled(model) else "0"
         )
+        environment["PIDECK_ADAPTIVE_REASONING_BUDGET"] = (
+            "1" if adaptive_reasoning_budget_enabled(model) else "0"
+        )
+        environment["PIDECK_DEEP_REASONING_BUDGET"] = str(deep_reasoning_budget(model))
         environment["PIDECK_STABLE_TOOL_CHOICE_PREFIX"] = (
             "1" if stable_tool_choice_prefix(model) else "0"
         )
@@ -1428,6 +1504,7 @@ class PiRpcChild:
         # The app starts that server with --slot-save-path; snapshots are keyed by the exact GGUF.
         environment["PIDECK_SLOT_SNAPSHOTS"] = "1" if slot_snapshots(model) else "0"
         environment["PIDECK_MODEL_SHA256"] = str(model["artifact"]["sha256"])
+        environment["PIDECK_REAL_CONTEXT_WINDOW"] = str(model["runtime"]["recommendedContext"])
         environment.update(system_prompt_environment(config, SYSTEM_PROMPT_FILE))
         # The anchored-edit tool is one tool across two profiles that disagree about
         # approval, so the profile decides here rather than the extension guessing. Any
@@ -1478,6 +1555,7 @@ class PiRpcChild:
                 "pid": process.pid,
                 "modelId": model_id,
                 "accessProfile": profile,
+                **({"tarkhContext": config["tarkhContext"]} if "tarkhContext" in config else {}),
                 "autonomousUntilMs": config.get("autonomousUntilMs", 0),
                 "agentMode": agent_mode,
             },
@@ -1629,7 +1707,7 @@ class PiDeckBridge:
         self.pending_new_session: dict[str, str] | None = None
         self.seen_commands: collections.OrderedDict[str, str] = collections.OrderedDict()
         self.last_client_seen = time.monotonic()
-        model = model_by_id(require_string(config, "modelId", 128))
+        model = model_by_id(require_string(config, "modelId", 128), config)
         self.context_window = int(model["runtime"]["recommendedContext"])
         (
             self.session_stats,
@@ -1651,6 +1729,7 @@ class PiDeckBridge:
                 "protocolVersion": 1,
                 "modelId": config.get("modelId"),
                 "accessProfile": config.get("accessProfile"),
+                **({"tarkhContext": config["tarkhContext"]} if "tarkhContext" in config else {}),
             },
         )
         self.journal.append(
@@ -1811,6 +1890,13 @@ class PiDeckBridge:
         except PiDeckError:
             self._stats_request_id = None
 
+    def _mark_operation(self, operation_id: str) -> None:
+        self._prefill = (0, 0, 0)
+        atomic_write_json(BASE / "active-operation.json", {
+            "schemaVersion": 1, "operationId": operation_id,
+            "workspace": str((BASE / "workspace").resolve()),
+        }, 0o600)
+
     def _prompt(self, operation_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.active_operation_id is not None:
             raise PiDeckError(
@@ -1857,10 +1943,7 @@ class PiDeckBridge:
         try:
             if not plan_requested:
                 self._set_plan_ledger(empty_plan_ledger(), operation_id)
-            atomic_write_json(BASE / "active-operation.json", {
-                "schemaVersion": 1, "operationId": operation_id,
-                "workspace": str((BASE / "workspace").resolve()),
-            }, 0o600)
+            self._mark_operation(operation_id)
             self.child.send(
                 {"id": operation_id, "type": "prompt", "message": child_message}
             )
@@ -1908,6 +1991,8 @@ class PiDeckBridge:
         if instructions:
             command["customInstructions"] = instructions
         try:
+            if self.config.get("modelId") == "qwen4-tarkh":
+                self._mark_operation(operation_id)
             self.child.send(command)
         except Exception:
             self.active_operation_id = None
@@ -1954,7 +2039,7 @@ class PiDeckBridge:
     def _cancel_compaction(self, control_operation_id: str, target: str) -> dict[str, Any]:
         """Stops a multi-minute compaction the user no longer wants.
 
-        Pi 0.82.1 has no RPC command that aborts compaction, so the exact Pi child is stopped.
+        Pi 1.12.0 has no RPC command that aborts compaction, so the exact Pi child is stopped.
         Compaction appends its entry to the session only after it succeeds, so the durable
         history stays as it was; the next command starts Pi again on the same session.
         """
@@ -2076,13 +2161,13 @@ class PiDeckBridge:
             if is_plan and self.active_operation_id == operation_id:
                 self._complete_active_turn()
             raise PiDeckError("APPROVAL_EXPIRED", "Approval has expired")
-        self.child.send(
-            {
-                "type": "extension_ui_response",
-                "id": approval_id,
-                "confirmed": confirmed,
-            }
-        )
+        response = {"type": "extension_ui_response", "id": approval_id, "confirmed": confirmed}
+        if isinstance(decision, dict) and decision.get("kind") == "ping":
+            if confirmed:
+                response["value"] = require_string(payload, "pingResult", 2048)
+            else:
+                response["cancelled"] = True
+        self.child.send(response)
         self._resolve_approval(approval_id, confirmed, "android")
         if is_plan and not confirmed and self.active_operation_id == operation_id:
             self._complete_active_turn()
@@ -2177,9 +2262,11 @@ class PiDeckBridge:
                 tool_name = value.get("toolName")
                 receipt = None
                 verification_status = None
+                result = value.get("result")
+                details = result.get("details") if isinstance(result, dict) else None
+                if tool_name == "pideck_ping" and isinstance(details, dict) and details.get("cancelled") is True:
+                    verification_status = "cancelled"
                 if tool_name == "run_tests":
-                    result = value.get("result")
-                    details = result.get("details") if isinstance(result, dict) else None
                     candidate = details.get("receipt") if isinstance(details, dict) else None
                     if (isinstance(candidate, dict) and candidate.get("schemaVersion") == 1
                             and candidate.get("operationId") == operation_id
@@ -2212,8 +2299,8 @@ class PiDeckBridge:
                         "toolCallId": value.get("toolCallId"),
                         "isError": value.get("isError") is True,
                         "resultPreview": bounded_text(value.get("result", ""), 16 * 1024),
-                        **({"verificationStatus": verification_status, "testReceipt": receipt}
-                           if verification_status else {}),
+                        **({"verificationStatus": verification_status} if verification_status else {}),
+                        **({"testReceipt": receipt} if tool_name == "run_tests" else {}),
                     },
                 )
                 # A tool that fails is an event the model reacts to, not the end of the turn:
@@ -2652,6 +2739,25 @@ class PiDeckBridge:
     def _handle_extension_ui(self, value: dict[str, Any]) -> None:
         method = value.get("method")
         approval_id = value.get("id")
+        if method == "setStatus" and value.get("statusKey") == "pideck-prefill":
+            op = self.active_operation_id
+            if not op or self.abort_requested or self.config.get("modelId") != "qwen4-tarkh":
+                return
+            try:
+                data = json.loads(bounded_text(value.get("statusText", ""), 256))
+                attempt, n, total = data["attempt"], data["processed"], data["total"]
+                if data["operationId"] != op or not all(type(x) is int for x in (attempt, n, total)):
+                    return
+            except (ValueError, TypeError, KeyError):
+                return
+            prev, seen, size = self._prefill
+            if (not 0 < n <= total <= self.context_window or attempt < max(1, prev)
+                    or (attempt == prev and (n <= seen or size != total))):
+                return
+            self._prefill = (attempt, n, total)
+            self.journal.append("DIAGNOSTIC", op, self.session_id,
+                                {"prefill": {"processed": n, "total": total}})
+            return
         if method == "setStatus" and value.get("statusKey") == "pideck-plan-ledger":
             try:
                 candidate = bounded_plan_ledger(json.loads(bounded_text(value.get("statusText", ""), 16 * 1024)))
@@ -2669,7 +2775,8 @@ class PiDeckBridge:
                        or candidate.get("phase") == "cancelled")):
                 self._set_plan_ledger(candidate)
             return
-        if method != "confirm":
+        ping = method == "input" and value.get("title") == "pideck_ping"
+        if method != "confirm" and not ping:
             self.journal.append(
                 "DIAGNOSTIC",
                 self.active_operation_id,
@@ -2682,6 +2789,11 @@ class PiDeckBridge:
             or not isinstance(approval_id, str)
             or not approval_id
             or approval_id in self.pending_approvals
+            or (ping and (self.abort_requested or self.active_operation_kind != "prompt"
+                or self.config.get("agentMode") != "agent"
+                or self.config.get("accessProfile") not in ("confirm_changes", "autonomous")
+                or not isinstance(value.get("placeholder"), str)
+                or not re.fullmatch(r"[a-z0-9.-]{1,253}", value["placeholder"])))
         ):
             if isinstance(approval_id, str):
                 self.child.send(
@@ -2696,6 +2808,10 @@ class PiDeckBridge:
             if decision is not None and decision.get("kind") == "plan"
             else APPROVAL_TTL_SECONDS
         )
+        if ping:
+            message = value["placeholder"]
+            decision = {"kind": "ping", "host": message}
+            ttl_seconds += 15  # Bound the Android process separately from the 30 s decision.
         expires = time.monotonic() + ttl_seconds
         pending = {
             "operationId": self.active_operation_id,
@@ -3362,7 +3478,150 @@ class PiDeckBridge:
                 ],
                 "server": server,
             }
+            if "tarkhContext" in self.config:
+                state["tarkhContext"] = self.context_window
         return state
+
+    def reconfigure(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Reconfigures the running bridge over loopback HTTP without Termux Intent restarts."""
+        if request.get("schemaVersion") != 1:
+            raise PiDeckError("UNSUPPORTED_SCHEMA", "Unsupported reconfigure schema")
+        operation_id = require_uuid4(request)
+        model_id = require_string(request, "modelId", 128)
+        model = model_by_id(model_id, request)
+        window = tarkh_context(request)
+        profile = require_string(request, "accessProfile", 32)
+        if profile not in {"read_only", "confirm_changes", "autonomous"}:
+            raise PiDeckError("INVALID_PROFILE", "Unknown access profile")
+        autonomous_until = autonomous_until_ms(
+            profile, request.get("autonomousUntilMs", 0)
+        )
+        agent_mode = request.get("agentMode", "agent")
+        if not isinstance(agent_mode, str) or agent_mode not in AGENT_MODES:
+            raise PiDeckError("INVALID_AGENT_MODE", "Unknown agent mode")
+        system_prompt, system_prompt_content = parse_system_prompt_request(request)
+        session_id = request.get("sessionId")
+        if session_id is not None:
+            require_session_id({"sessionId": session_id})
+        server_request = request.get("server")
+        if server_request is not None and not isinstance(server_request, dict):
+            raise PiDeckError("MALFORMED_JSON", "Server adoption payload must be an object")
+
+        with self._lock:
+            if self._shutdown.is_set():
+                raise PiDeckError("BRIDGE_STOPPING", "Pi RPC bridge is stopping")
+            if self.active_operation_id is not None or self.pending_new_session is not None:
+                raise PiDeckError(
+                    "BRIDGE_BUSY",
+                    "Bridge cannot be reconfigured while a turn or session change is active",
+                )
+            if server_request is not None:
+                adopt_external_server(server_request, request)
+            server = read_server_status()
+            if (
+                server.get("state") != "READY"
+                or server.get("modelId") != model_id
+                or server.get("tarkhContext") != window
+                or server.get("modelSha256") != model["artifact"]["sha256"]
+            ):
+                raise PiDeckError(
+                    "SERVER_NOT_READY",
+                    "Exact requested model is not READY in the managed llama-server",
+                )
+            try:
+                server_port = int(server["port"])
+                server_key = SERVER_API_KEY.read_text(encoding="ascii").strip()
+                if server_request is None:
+                    strict_health(server_port, model_id, server_key, window)
+                server_key_sha256 = hashlib.sha256(server_key.encode("ascii")).hexdigest()
+            except (KeyError, TypeError, ValueError, OSError, PiDeckError) as error:
+                raise PiDeckError(
+                    "SERVER_NOT_READY",
+                    "Managed llama-server failed authenticated exact-model health verification",
+                ) from error
+
+            compaction = ensure_pi_compaction_settings(model)
+            persist_system_prompt(SYSTEM_PROMPT_FILE, system_prompt_content)
+            if not self.child.stop():
+                raise PiDeckError("BRIDGE_BUSY", "Could not stop previous Pi child")
+
+            updated_config = {
+                **self.config,
+                "schemaVersion": 1,
+                "bootstrapOperationId": operation_id,
+                "modelId": model_id,
+                "accessProfile": profile,
+                "autonomousUntilMs": autonomous_until,
+                "agentMode": agent_mode,
+                "sessionId": session_id,
+                "piContextContractVersion": PI_CONTEXT_CONTRACT_VERSION,
+                "compaction": compaction,
+            }
+            updated_config.pop("tarkhContext", None)
+            if window is not None:
+                updated_config["tarkhContext"] = window
+            updated_config.update(system_prompt)
+            atomic_write_json(BRIDGE_CONFIG, updated_config, 0o600)
+            self.config = updated_config
+            self.session_id = session_id
+            self.context_window = int(model["runtime"]["recommendedContext"])
+            (
+                self.session_stats,
+                self.last_terminal_event,
+                self.last_terminal_operation_id,
+            ) = load_session_checkpoint(self.session_id, self.context_window)
+            self.plan_ledger = load_plan_ledger(self.session_id)
+
+            if BRIDGE_METADATA.is_file():
+                try:
+                    existing_meta = read_json(BRIDGE_METADATA)
+                    existing_meta.update(
+                        {
+                            "modelId": model_id,
+                            "accessProfile": profile,
+                            "autonomousUntilMs": autonomous_until,
+                            "agentMode": agent_mode,
+                            "sessionId": session_id,
+                            "serverKeySha256": server_key_sha256,
+                            "piContextContractVersion": PI_CONTEXT_CONTRACT_VERSION,
+                            "compactionSettings": compaction,
+                            "systemPromptMode": system_prompt["systemPromptMode"],
+                            "systemPromptSha256": system_prompt["systemPromptSha256"],
+                            "systemPromptBytes": system_prompt["systemPromptBytes"],
+                        }
+                    )
+                    existing_meta["tarkhContext"] = window
+                    atomic_write_json(BRIDGE_METADATA, existing_meta)
+                except (OSError, PiDeckError):
+                    pass
+
+            self.child = PiRpcChild(self)
+            self.child.start()
+            self.journal.append(
+                "BRIDGE_READY",
+                operation_id,
+                self.session_id,
+                {
+                    "protocolVersion": 1,
+                    "modelId": model_id,
+                    "accessProfile": profile,
+                    "reconfigured": True,
+                    **({"tarkhContext": updated_config["tarkhContext"]} if "tarkhContext" in updated_config else {}),
+                },
+            )
+            self.journal.append(
+                "SERVER_STATE_CHANGED",
+                operation_id,
+                self.session_id,
+                {"server": server},
+            )
+            return {
+                "state": "READY",
+                "port": int(self.config.get("port", 8787)),
+                "modelId": model_id,
+                **({"tarkhContext": window} if window is not None else {}),
+                "reconfigured": True,
+            }
 
     def prepare_benchmark(self, request: dict[str, Any]) -> dict[str, Any]:
         """Creates a fresh additive fixture without touching a user's existing files."""
@@ -3451,6 +3710,9 @@ class BridgeHttpServer(ThreadingHTTPServer):
 class BridgeHandler(BaseHTTPRequestHandler):
     server: BridgeHttpServer
     protocol_version = "HTTP/1.1"
+    # _json sends headers and body separately. On a reused connection Nagle can
+    # hold a small event body until the delayed ACK for its headers arrives.
+    disable_nagle_algorithm = True
 
     def log_message(self, _format: str, *_args: Any) -> None:
         # Production HTTP access logs could include query state and are intentionally disabled.
@@ -3594,6 +3856,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/v1/grant":
                 response = self.server.bridge.renew_grant(self._body())
+                self._json(
+                    HTTPStatus.OK,
+                    {"schemaVersion": 1, "ok": True, **response},
+                )
+                return
+            if parsed.path == "/v1/reconfigure":
+                response = self.server.bridge.reconfigure(self._body())
                 self._json(
                     HTTPStatus.OK,
                     {"schemaVersion": 1, "ok": True, **response},
@@ -3820,6 +4089,7 @@ def _bridge_launch_matches(
     system_prompt: dict[str, Any],
     compaction: dict[str, int | bool],
     server_key_sha256: str | None = None,
+    window: int | None = None,
 ) -> bool:
     """Requires a restart when Pi's loaded model/context contract can be stale.
 
@@ -3830,6 +4100,7 @@ def _bridge_launch_matches(
     return (
         (server_key_sha256 is None or existing.get("serverKeySha256") == server_key_sha256)
         and existing.get("modelId") == model_id
+        and existing.get("tarkhContext") == window
         and existing.get("accessProfile") == profile
         and int(existing.get("autonomousUntilMs", 0)) == autonomous_until
         and existing.get("agentMode", "agent") == agent_mode
@@ -3916,8 +4187,8 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
     token_bytes = validated_token(token)
     token_sha256 = hashlib.sha256(token_bytes).hexdigest()
     model_id = require_string(request, "modelId", 128)
-    model = model_by_id(model_id)
-    compaction = ensure_pi_compaction_settings(model)
+    model = model_by_id(model_id, request)
+    window = tarkh_context(request)
     profile = require_string(request, "accessProfile", 32)
     if profile not in {"read_only", "confirm_changes", "autonomous"}:
         raise PiDeckError("INVALID_PROFILE", "Unknown access profile")
@@ -3938,6 +4209,7 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
     if (
         server.get("state") != "READY"
         or server.get("modelId") != model_id
+        or server.get("tarkhContext") != window
         or server.get("modelSha256") != model["artifact"]["sha256"]
     ):
         raise PiDeckError(
@@ -3947,7 +4219,7 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
     try:
         server_port = int(server["port"])
         server_key = SERVER_API_KEY.read_text(encoding="ascii").strip()
-        strict_health(server_port, model_id, server_key)
+        strict_health(server_port, model_id, server_key, window)
         server_key_sha256 = hashlib.sha256(server_key.encode("ascii")).hexdigest()
     except (KeyError, TypeError, ValueError, OSError, PiDeckError) as error:
         raise PiDeckError(
@@ -3955,6 +4227,7 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
             "Managed llama-server failed authenticated exact-model health verification",
         ) from error
 
+    compaction = ensure_pi_compaction_settings(model)
     if BRIDGE_METADATA.is_file():
         try:
             existing = read_json(BRIDGE_METADATA)
@@ -3974,6 +4247,7 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
             if process_alive(existing):
                 launch = {
                     "server_key_sha256": server_key_sha256,
+                    "window": window,
                     "model_id": model_id,
                     "profile": profile,
                     "agent_mode": agent_mode,
@@ -4039,6 +4313,8 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
         "piContextContractVersion": PI_CONTEXT_CONTRACT_VERSION,
         "compaction": compaction,
     }
+    if window is not None:
+        config["tarkhContext"] = window
     config.update(system_prompt)
     atomic_write_bytes(BRIDGE_TOKEN, token_bytes, 0o600)
     atomic_write_json(BRIDGE_CONFIG, config, 0o600)
@@ -4078,6 +4354,7 @@ def _bootstrap_bridge_locked(request: dict[str, Any]) -> dict[str, Any]:
             "sessionId": session_id,
             "port": port,
             "tokenSha256": token_sha256,
+            "tarkhContext": window,
             "serverKeySha256": server_key_sha256,
             "piContextContractVersion": PI_CONTEXT_CONTRACT_VERSION,
             "compactionSettings": compaction,

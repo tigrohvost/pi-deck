@@ -1,5 +1,5 @@
 /**
- * Phone-native, opt-in planning for Pi 0.82.1.
+ * Phone-native, opt-in planning for Pi 1.12.0.
  *
  * Android owns entry into this mode and the plan/execute decision. The planning pass permits
  * only managed read-only tools: the guard blocks every other call in depth and the pass context
@@ -68,9 +68,9 @@ function cleanItem(value: string): string {
 	return cleaned.slice(0, MAX_ITEM_CHARS).trim();
 }
 
-/** Extracts only a bounded, explicit numbered section headed by Plan:/План:. */
+/** Extracts only a bounded, explicit numbered section headed by Plan:/План: (optionally Markdown-headed). */
 export function extractPlanItems(message: string): PlanItem[] {
-	const header = /(?:^|\n)\s*\*{0,2}(?:Plan|План):\*{0,2}\s*\n/iu.exec(message);
+	const header = /(?:^|\n)\s*(?:#{1,4}\s*)?\*{0,2}(?:Plan|План)\*{0,2}:?\*{0,2}\s*\n/iu.exec(message);
 	if (header === null) return [];
 	const section = message.slice(header.index + header[0].length);
 	const items: PlanItem[] = [];
@@ -91,7 +91,7 @@ export function progressMarkers(message: string): Array<{
 }> {
 	const result: Array<{ kind: "done" | "blocked"; step: number }> = [];
 	const lines = message.trimEnd().split("\n");
-	const last = lines.pop() ?? "";
+	const last = (lines.pop() ?? "").trim().replace(/^`([^`]+)`$/u, "$1").replace(/\.$/u, "").trim();
 	if (!/^(?:\[(?:DONE|BLOCKED):[1-7]\](?: |$))+$/iu.test(last)) return [];
 	let fence: string | undefined;
 	for (const line of lines) {
@@ -161,6 +161,20 @@ export default function pideckPlanLedger(pi: ExtensionAPI): void {
 		currentContext?.ui?.setStatus?.(PLAN_ENTRY_TYPE, JSON.stringify({ schemaVersion: 1, ...state }));
 	}
 
+	// Check the declared scope before walking the workspace. Most tools and most
+	// file reads cannot provide evidence for any step of the approved plan.
+	function matchingSteps(cwd: string, input: unknown, kind: "inspection" | "test"): PlanItem[] {
+		const path = (input as { path?: unknown } | undefined)?.path;
+		if (typeof path !== "string" || !path) return [];
+		const root = resolve(cwd);
+		const actual = resolve(root, path);
+		if (actual !== root && !actual.startsWith(root + sep)) return [];
+		return state.items.filter(item => {
+			const requirement = /\[(test|inspection):([^\]\n]+)\]/u.exec(item.text);
+			return requirement?.[1] === kind && resolve(root, requirement[2]) === actual;
+		});
+	}
+
 	pi.on("session_start", (_event, ctx) => {
 		currentContext = ctx;
 		evidence.clear();
@@ -217,7 +231,10 @@ export default function pideckPlanLedger(pi: ExtensionAPI): void {
 
 	pi.on("tool_call", (event, ctx) => {
 		if (state.phase === "executing" && event.toolName === "read") {
-			readSnapshots.set(event.toolCallId, workspaceSnapshot(ctx?.cwd ?? process.cwd()));
+			const cwd = ctx?.cwd ?? process.cwd();
+			if (matchingSteps(cwd, event.input, "inspection").length) {
+				readSnapshots.set(event.toolCallId, workspaceSnapshot(cwd));
+			}
 		}
 		if (state.phase !== "planning" && state.phase !== "planned") return undefined;
 		if (READ_ONLY_TOOLS.has(event.toolName)) return undefined;
@@ -231,22 +248,21 @@ export default function pideckPlanLedger(pi: ExtensionAPI): void {
 		const readSnapshot = readSnapshots.get(event.toolCallId);
 		readSnapshots.delete(event.toolCallId);
 		if (state.phase !== "executing" || event.isError) return;
-		const cwd = ctx?.cwd ?? process.cwd();
-		const input = event.input as { path?: string };
-		const snapshot = workspaceSnapshot(cwd);
-		if (!snapshot || !input.path) return;
-		const receipt = (event.details as { receipt?: unknown } | undefined)?.receipt;
-		const kind = event.toolName === "run_tests" && currentPassedReceipt(receipt, cwd) ? "test"
-			: event.toolName === "read" && readSnapshot === snapshot ? "inspection" : undefined;
+		const kind = event.toolName === "run_tests" ? "test"
+			: event.toolName === "read" && readSnapshot ? "inspection" : undefined;
 		if (!kind) return;
-		for (const item of state.items) {
-			// Evidence is matched to the exact declared path, never inferred from prose or DONE.
-			const requirement = /\[(test|inspection):([^\]\n]+)\]/u.exec(item.text);
-			if (requirement?.[1] !== kind) continue;
-			const expected = resolve(cwd, requirement[2]);
-			if (expected !== resolve(cwd) && !expected.startsWith(resolve(cwd) + sep)) continue;
-			if (expected !== resolve(cwd, input.path)) continue;
-			evidence.set(item.step, { id: kind === "test" ? (receipt as { receiptId: string }).receiptId : randomUUID(), kind, snapshot });
+		const cwd = ctx?.cwd ?? process.cwd();
+		const steps = matchingSteps(cwd, event.input, kind);
+		if (!steps.length) return;
+		if (kind === "test") {
+			const receipt = (event.details as { receipt?: unknown } | undefined)?.receipt;
+			// currentPassedReceipt already compares the receipt to a fresh workspace snapshot.
+			if (!currentPassedReceipt(receipt, cwd) || !receipt.snapshotId) return;
+			for (const item of steps) {
+				evidence.set(item.step, { id: receipt.receiptId, kind, snapshot: receipt.snapshotId });
+			}
+		} else if (readSnapshot && readSnapshot === workspaceSnapshot(cwd)) {
+			for (const item of steps) evidence.set(item.step, { id: randomUUID(), kind, snapshot: readSnapshot });
 		}
 	});
 
@@ -283,8 +299,11 @@ export default function pideckPlanLedger(pi: ExtensionAPI): void {
 
 	pi.on("turn_end", (event, ctx) => {
 		if (state.phase !== "executing" || !isAssistantMessage(event.message)) return;
-		const snapshot = workspaceSnapshot(ctx?.cwd ?? currentContext?.cwd ?? process.cwd());
-		for (const marker of progressMarkers(assistantText(event.message))) {
+		const markers = progressMarkers(assistantText(event.message));
+		const needsVerification = state.items.some(item => item.status === "verified")
+			|| markers.some(marker => marker.kind === "done" && evidence.has(marker.step));
+		const snapshot = needsVerification ? workspaceSnapshot(ctx?.cwd ?? currentContext?.cwd ?? process.cwd()) : null;
+		for (const marker of markers) {
 			const item = state.items.find((candidate) => candidate.step === marker.step);
 			if (item === undefined) continue;
 			const proof = evidence.get(item.step);
@@ -301,6 +320,10 @@ export default function pideckPlanLedger(pi: ExtensionAPI): void {
 		if (state.items.some((item) => item.status === "blocked")) state.phase = "blocked";
 		else if (state.items.every((item) => item.status === "verified")) state.phase = "complete";
 		else if (state.items.every((item) => ["verified", "done_unverified"].includes(item.status))) state.phase = "unverified";
+		else if (!state.items.some((item) => item.status === "active")) {
+			const nextPending = state.items.find((item) => item.status === "pending");
+			if (nextPending !== undefined) nextPending.status = "active";
+		}
 		persist();
 	});
 

@@ -93,6 +93,13 @@ public final class RpcBridgeClient implements AutoCloseable {
         return response;
     }
 
+    /** Reconfigures a live bridge over loopback HTTP without Termux Intent restarts. */
+    public JSONObject reconfigure(JSONObject body) throws IOException, JSONException {
+        JSONObject response = request("POST", "/v1/reconfigure", body, 1_500, 15_000);
+        requireSuccess(response);
+        return response;
+    }
+
     /** Only a bounded local preflight or an authoritative HTTP rejection proves non-acceptance. */
     public static boolean isDefinitiveCommandRejection(Exception error) {
         return error instanceof CommandRejectedException;

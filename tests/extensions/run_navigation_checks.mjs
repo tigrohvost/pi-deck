@@ -64,6 +64,21 @@ try {
         const all = await tool.execute("reset-check", { query: "divide" }, undefined, undefined, { cwd });
         assert.equal(all.details.scope, ".", "a new session retained the previous user's scope");
     });
+    await check("valid narrower subpath inside explicit scope is preserved and code keywords are filtered", async () => {
+        const scope = ".pideck-bench/narrow/fixture";
+        mkdirSync(join(cwd, scope, "src"), { recursive: true });
+        mkdirSync(join(cwd, scope, "tests"), { recursive: true });
+        writeFileSync(join(cwd, scope, "src", "calc.py"), "def compute_total(x): return x + 1\n");
+        writeFileSync(join(cwd, scope, "tests", "test_calc.py"), "def test_compute_total(): assert True\n");
+        const hooks = new Map(); let tool;
+        nav.default({ on: (name, callback) => hooks.set(name, callback), registerTool: value => { tool = value; } });
+        hooks.get("input")({ text: `In ${scope}, find def compute_total.` });
+        const narrow = await tool.execute("narrow-subpath", { query: "def compute_total", path: `${scope}/src` }, undefined, undefined, { cwd });
+        assert.equal(narrow.details.scope, `${scope}/src`, "valid narrower subpath was clobbered back to outer scope");
+        assert.doesNotMatch(narrow.content[0].text, /test_calc\.py/u);
+        assert.deepEqual(nav.navigationQueryTerms("def compute_total"), ["def compute_total", "compute_total"],
+            "generic keyword 'def' was not filtered from navigation search terms");
+    });
     await check("complete, empty and source text are distinguished", async () => {
         writeFileSync(join(cwd, "needle.py"), 'value = "no matches" # needle\n');
         const found = await nav.navigate("needle", ".", cwd);
@@ -169,6 +184,27 @@ time.sleep(30)`);
     await check("missing ripgrep is reported as a tool failure", async () => {
         process.env.PATH = join(area, "absent-bin");
         await assert.rejects(nav.navigate("needle", ".", cwd), /search failed/u);
+    });
+    await check("qualified symbols split cleanly, noisy dirs are skipped, and wildcard lists files", async () => {
+        const proj = join(cwd, "nav-upgrades");
+        mkdirSync(join(proj, "src"), { recursive: true });
+        mkdirSync(join(proj, "node_modules", "pkg"), { recursive: true });
+        writeFileSync(join(proj, "src", "service.py"), "class GreetingService:\n    def greet(self):\n        return 'hi'\n");
+        writeFileSync(join(proj, "node_modules", "pkg", "index.js"), "class GreetingService { greet() {} }\n");
+        assert.deepEqual(
+            nav.navigationQueryTerms("GreetingService.greet"),
+            ["GreetingService.greet", "GreetingService", "greet"],
+        );
+        const found = await nav.navigate("GreetingService.greet", "nav-upgrades", cwd);
+        assert.equal(found.status, "complete");
+        assert.match(found.text, /src\/service\.py:1:.*GreetingService/u);
+        assert.match(found.text, /src\/service\.py:2:.*def greet/u);
+        assert.doesNotMatch(found.text, /node_modules/u, "noisy node_modules polluted code_nav output");
+        const listed = await nav.navigate("*", "nav-upgrades", cwd);
+        assert.equal(listed.status, "complete");
+        assert.equal(listed.fileCandidates, 1);
+        assert.match(listed.text, /src\/service\.py/u);
+        assert.doesNotMatch(listed.text, /node_modules/u);
     });
 } finally {
     process.env.PATH = originalPath;

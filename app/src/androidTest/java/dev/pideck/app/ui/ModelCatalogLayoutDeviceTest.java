@@ -27,17 +27,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 @RunWith(AndroidJUnit4.class)
 public final class ModelCatalogLayoutDeviceTest {
     @Test
-    public void allThreeProfilesStayVisibleAcrossProgressRefreshes() {
+    public void modelListOpensOnDemandAndStaysOpenAcrossProgressRefreshes() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         instrumentation.runOnMainSync(() -> {
             CoreRootView view = createView(instrumentation.getTargetContext(), UiLanguage.ENGLISH);
             CoreRootView.State state = state(UiLanguage.ENGLISH, null, null);
             view.render(state);
             assertNotNull(findText(view, "Installed model"));
+            assertNotNull(findText(view, "Mode"));
+            assertNull(findText(view, "Bonsai 2 9B"));
+            assertNull(findText(view, "Balanced model"));
+            expand(view, "Other models (2)");
             assertNotNull(findText(view, "Bonsai 2 9B"));
             assertNotNull(findText(view, "Balanced model"));
-            assertNotNull(findText(view, "Operating mode"));
-            assertNull(findText(view, "All models · 3"));
             state.maximumSpeed = !state.maximumSpeed;
             view.render(state);
             assertNotNull(findText(view, "Bonsai 2 9B"));
@@ -47,7 +49,7 @@ public final class ModelCatalogLayoutDeviceTest {
     }
 
     @Test
-    public void cardTapOpensDetailsWithoutCancellingTheDownload() {
+    public void detailsButtonOpensDetailsWithoutCancellingTheDownload() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         instrumentation.runOnMainSync(() -> {
             AtomicInteger cancellations = new AtomicInteger();
@@ -55,11 +57,12 @@ public final class ModelCatalogLayoutDeviceTest {
             CoreRootView view = createView(instrumentation.getTargetContext(), UiLanguage.ENGLISH);
             view.render(state(UiLanguage.ENGLISH, cancellations::incrementAndGet,
                     details::incrementAndGet));
-            View card = (View) findText(view, "Installed model").getParent().getParent();
-            card.performClick();
+            View info = findDescription(view, "Details for Installed model");
+            assertNotNull(info);
+            assertTrue(info.performClick());
             assertEquals(1, details.get());
             assertEquals(0, cancellations.get());
-            findText(card, "Cancel download").performClick();
+            assertTrue(findText(view, "Cancel download").performClick());
             assertEquals(1, cancellations.get());
         });
     }
@@ -72,6 +75,7 @@ public final class ModelCatalogLayoutDeviceTest {
             for (UiLanguage language : UiLanguage.values()) {
                 CoreRootView view = createView(context, language);
                 view.render(state(language, () -> { }, () -> { }));
+                expand(view, language.pick("Производительность", "Performance"));
                 float density = context.getResources().getDisplayMetrics().density;
                 int width = Math.round(320 * density);
                 int height = Math.round(800 * density);
@@ -83,22 +87,43 @@ public final class ModelCatalogLayoutDeviceTest {
                 TextView cancel = findText(view, language.pick("Отменить загрузку", "Cancel download"));
                 TextView attach = findText(view, language.pick("Подключить файл модели", "Attach model file"));
                 assertEquals(cancel.getParent(), attach.getParent());
-                assertEquals(cancel.getTop(), attach.getTop());
-                assertTrue(cancel.getRight() <= attach.getLeft());
+                assertTrue(cancel.getBottom() <= attach.getTop());
+                assertEquals(cancel.getWidth(), attach.getWidth());
                 int touch = Math.round(48 * density);
                 assertTrue(cancel.getHeight() >= touch && attach.getHeight() >= touch);
-                TextView always = findText(view, language.pick("Всегда", "Always"));
-                assertFits(always);
-                ViewGroup idleChoices = (ViewGroup) always.getParent();
+                TextView thirty = findText(view, "30");
+                assertNotNull(thirty);
+                ViewGroup idleChoices = (ViewGroup) thirty.getParent();
+                assertEquals(5, idleChoices.getChildCount());
+                assertNotNull(findText(idleChoices, language.pick("Нет", "Off")));
                 for (int i = 0; i < idleChoices.getChildCount(); i++) {
-                    View choice = idleChoices.getChildAt(i);
-                    assertEquals(always.getTop(), choice.getTop());
-                    assertEquals(always.getHeight(), choice.getHeight());
+                    TextView choice = (TextView) idleChoices.getChildAt(i);
+                    assertFits(choice);
+                    assertEquals(thirty.getTop(), choice.getTop());
+                    assertEquals(thirty.getHeight(), choice.getHeight());
                     assertTrue(choice.getBottom() <= idleChoices.getHeight()
                             - idleChoices.getPaddingBottom());
                 }
             }
         });
+    }
+
+    private static void expand(View root, String label) {
+        View control = findText(root, label);
+        assertNotNull(control);
+        while (!control.isClickable() && control.getParent() instanceof View parent) control = parent;
+        assertTrue(control.performClick());
+    }
+
+    private static View findDescription(View view, String value) {
+        if (value.equals(view.getContentDescription())) return view;
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View match = findDescription(group.getChildAt(i), value);
+                if (match != null) return match;
+            }
+        }
+        return null;
     }
 
     private static void assertFits(TextView button) {

@@ -1,4 +1,4 @@
-"""Contract test against the exact installed Pi 0.82.1 CLI and a fake llama API."""
+"""Contract test against the exact installed Pi 1.12.0 CLI and a fake llama API."""
 
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ class PiRpcProtocolTest(unittest.TestCase):
     def test_structured_test_receipts_survive_real_pi_tool_transport(self) -> None:
         pi_binary = os.environ.get("PIDECK_PI_BIN")
         if not pi_binary:
-            self.skipTest("Set PIDECK_PI_BIN to the pinned Pi 0.82.1 executable")
+            self.skipTest("Set PIDECK_PI_BIN to the pinned Pi 1.12.0 executable")
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlamaHandler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -204,7 +204,7 @@ class PiRpcProtocolTest(unittest.TestCase):
                 environment = {**os.environ, "PI_CODING_AGENT_DIR": str(agent), "PIDECK_HOME": str(base),
                                "PI_OFFLINE": "1", "PIDECK_RUN_TESTS_PYTHON": str(runner)}
                 arguments = [pi_binary, "--mode", "rpc", "--provider", "pideck", "--model", "fixture-model", "--thinking", "off",
-                             "--approve", "--offline", "--no-extensions", "--no-skills", "--no-builtin-tools",
+                             "--approve", "--offline", "--no-extensions", "--no-mcp", "--no-skills", "--no-builtin-tools",
                              "--extension", str(REPOSITORY / "app/src/main/assets/runtime/pideck-run-tests.ts"), "--tools", "run_tests"]
                 process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                            text=True, cwd=workspace, env=environment)
@@ -246,7 +246,7 @@ class PiRpcProtocolTest(unittest.TestCase):
     def test_prompt_stream_state_abort_and_explicit_extension_load(self) -> None:
         pi_binary = os.environ.get("PIDECK_PI_BIN")
         if not pi_binary:
-            self.skipTest("Set PIDECK_PI_BIN to the pinned Pi 0.82.1 executable")
+            self.skipTest("Set PIDECK_PI_BIN to the pinned Pi 1.12.0 executable")
         FakeLlamaHandler.requests = queue.Queue()
         version = subprocess.run(
             [pi_binary, "--version"],
@@ -255,7 +255,7 @@ class PiRpcProtocolTest(unittest.TestCase):
             capture_output=True,
             timeout=10,
         ).stdout.strip()
-        self.assertEqual("0.82.1", version)
+        self.assertEqual("1.12.0", version)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlamaHandler)
         self.addCleanup(server.server_close)
@@ -292,7 +292,7 @@ class PiRpcProtocolTest(unittest.TestCase):
                                 "name": "Fixture",
                                 "reasoning": True,
                                 "input": ["text"],
-                                # Real fixture window is 4096. Pi 0.82.1 subtracts
+                                # Real fixture window is 4096. Pi 1.12.0 subtracts
                                 # its own fixed 4096-token API safety margin, so
                                 # the generated provider descriptor offsets it.
                                 "contextWindow": 8192,
@@ -468,6 +468,7 @@ class PiRpcProtocolTest(unittest.TestCase):
                 "--approve",
                 "--offline",
                 "--no-extensions",
+                "--no-mcp",
                 "--no-skills",
                 "--extension",
                 str(adaptive_thinking_extension),
@@ -848,7 +849,7 @@ class PiRpcProtocolTest(unittest.TestCase):
                 self.assertEqual("authoritative cache fixture\n", (workspace / "cache-round.txt").read_text())
 
                 # A command written from message_end is processed too late to become a
-                # follow-up in Pi 0.82.1. The bridge therefore waits for agent_settled and
+                # follow-up in Pi 1.12.0. The bridge therefore waits for agent_settled and
                 # starts an ordinary prompt in the same session. Keep that exact lifecycle
                 # pinned so a future retry cannot silently remain queued for the next user.
                 fragment_prompt_id = str(uuid.uuid4())

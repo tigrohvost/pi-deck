@@ -25,8 +25,8 @@ android {
         applicationId = "dev.pideck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.3.0-alpha21"
+        versionCode = 41
+        versionName = "0.3.0-alpha33"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"
@@ -105,7 +105,18 @@ val verifyModelManifest by tasks.registering {
             require((source["revision"] as? String)?.matches(Regex("[0-9a-f]{40}")) == true) {
                 "$id revision must be an immutable 40-hex commit"
             }
-            require(
+            val tarkh = runtime["serverFlavor"] == "tarkh"
+            require(tarkh == (id == "qwen4-tarkh")) { "Tarkh profile and engine differ" }
+            if (tarkh) {
+                require(artifact["file"] == "Qwen4-35B-A3B-Tarkh-v2-M.tarkh"
+                        && artifact["sha256"] == "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"
+                        && (artifact["bytes"] as? Number)?.toLong() == 8_544_550_912L
+                        && model["status"] == "CANDIDATE"
+                        && (runtime["recommendedContext"] as? Number)?.toInt() == 16384
+                        && (runtime["maximumTestedContext"] as? Number)?.toInt() == 16384
+                        && (runtime["serverArgs"] as? List<*>)?.isEmpty() == true
+                ) { "Unexpected M-Compact profile" }
+            } else require(
                 (artifact["file"] as? String)
                     ?.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*\\.gguf")) == true
             ) {
@@ -124,7 +135,8 @@ val verifyModelManifest by tasks.registering {
             val serverFlavor = runtime["serverFlavor"] as? String
                 ?: error("$id serverFlavor must be a string")
             val expectedRuntimeBuild = when (serverFlavor) {
-                "stock" -> "b10092"
+                "stock" -> "b13159"
+                "tarkh" -> "tarkh-2.4.2"
                 "nanbeige42" -> "nanbeige42-c6640a1"
                 "k2horizon" -> "k2horizon-35999d1-p2"
                 "prism" -> "prism-842b188"
@@ -150,7 +162,7 @@ val verifyModelManifest by tasks.registering {
                 "-c", "--ctx-size", "-np", "--parallel", "-t", "--threads",
                 "-tb", "--threads-batch", "-Cr", "--cpu-range", "--cpu-strict",
                 "-Crb", "--cpu-range-batch", "--cpu-strict-batch",
-                "--jinja", "--reasoning", "--temp", "--top-p", "--top-k",
+                "--jinja", "--reasoning", "--no-warmup", "--temp", "--top-p", "--top-k",
                 "--min-p", "--presence-penalty", "--api-key",
                 "--spec-type", "--spec-draft", "--spec-draft-n",
                 "--spec-draft-n-min", "--spec-draft-n-max",
@@ -262,7 +274,7 @@ tasks.named("preBuild") {
 
 tasks.register("verifyNativeRuntime") {
     group = "verification"
-    description = "Verifies every bundled llama.cpp ELF against the pinned manifest"
+    description = "Verifies every bundled Android ELF against the pinned manifest"
     val manifestFile = layout.projectDirectory.file("src/main/assets/native-runtime.json")
     val nativeDirectory = layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a")
     val patchDirectory = rootProject.layout.projectDirectory.dir("third_party/llama.cpp/patches")
@@ -276,25 +288,25 @@ tasks.register("verifyNativeRuntime") {
         require(
             root["schemaVersion"] == 1
                     && root["runtime"] == "llama.cpp"
-                    && root["build"] == "b10092"
-                    && root["commit"] == "3ce7da2c852c538c4c5f9806da27029cf8c9cc4a"
+                    && root["build"] == "b13159"
+                    && root["commit"] == "fad91a8eef6b7363a6f45d06579c993158ed5067"
                     && root["sourceArchiveSha256"] ==
-                    "b7bd2871ffcb467cc1445b5a5de8dda18fbeefd0a3c42c249a9650209a4da346"
+                    "9179e4df3e4f584360c4cad75ff0166163f10820ce4a7db2a0a4355c66ff1149"
                     && root["ndkRevision"] == "27.1.12297006"
                     && root["cmakeVersion"] == "3.22.1-g37088a8"
-                    && root["patchSet"] == "pideck-affinity1"
+                    && root["patchSet"] == "pideck-repack1"
                     && root["elfPageAlignment"] == 16384
         ) {
             "Unsupported native runtime manifest"
         }
         val expectedPatches = listOf(
             mapOf(
-                "name" to "0001-android-enable-linux-thread-affinity.patch",
-                "sha256" to "bfd2eac7e3eec8ab1c92694cbe9a18ee24c02bb7789e327644e786f55f1ab7a1",
+                "name" to "0004-b13159-android-affinity-retry.patch",
+                "sha256" to "720b1068527009803739d9116f11d71729f007fd0276e3b49daec854830ff748",
             ),
             mapOf(
-                "name" to "0002-server-attach-cpu-threadpools.patch",
-                "sha256" to "4edc60ac71034e0f4f2f74a216e7224b0d85411b4d0c0ec94bf2a8db9e833e18",
+                "name" to "0005-b13159-android-persistent-repack-cache.patch",
+                "sha256" to "3cc7d8af81c9ac1cabf8f1181d152711726f33cf7b5349aff49bcb021f60e701",
             ),
         )
         require(root["patches"] == expectedPatches) {
@@ -312,6 +324,16 @@ tasks.register("verifyNativeRuntime") {
                 "${patch.name} SHA-256 differs from native-runtime.json"
             }
         }
+        val tarkh = mapOf(
+            "build" to "tarkh-2.4.2",
+            "repository" to "https://github.com/RubenTorney/tarkh.git",
+            "commit" to "df0d18bc0749624697911ce4133bbbb0af01cfb6",
+            "apkUrl" to "https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk",
+            "apkSha256" to "e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e",
+            "file" to "libquanta_core_i8mm.so",
+            "sha256" to "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376",
+        )
+        require(root["tarkh"] == tarkh) { "Tarkh release metadata is not exactly pinned" }
         val sidecars = root["sidecars"] as? List<*>
             ?: error("native runtime sidecars are missing")
         require(sidecars.size == 3) { "Exactly three pinned native sidecars are required" }
@@ -382,6 +404,9 @@ tasks.register("verifyNativeRuntime") {
                 "Unsafe native runtime filename: $name"
             }
             name to item
+        }
+        require(expected[tarkh.getValue("file")]?.get("sha256") == tarkh.getValue("sha256")) {
+            "Tarkh ELF is missing or does not match the pinned APK member"
         }
         val actual = nativeDirectory.asFile.listFiles()
             ?.filter { it.isFile && it.name.endsWith(".so") }

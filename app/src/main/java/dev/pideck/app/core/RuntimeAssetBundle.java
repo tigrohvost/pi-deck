@@ -6,7 +6,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.security.MessageDigest;
@@ -24,35 +23,40 @@ public final class RuntimeAssetBundle {
     // after the UI has already entered its busy state.
     static final int MAX_INSTALL_SCRIPT_BYTES = 200 * 1024;
     private static final String PI_PACKAGE = "@earendil-works/pi-coding-agent";
-    private static final String PI_VERSION = "0.82.1";
+    private static final String PI_VERSION = "1.12.0";
     private static final String PI_INTEGRITY =
-            "sha512-zbkAhoIuDPMF3pKuja0ajZabrMWU29FUMV9A/XMXT/XC1yXs5xt6t6t13GogQFsDrDqbFP4DkZQO1w8rWRAzYA==";
+            "sha512-DI7YaoRnLoudJD1Foj+eN1aqTuXowMkM8Biix+IAstlSNPOMSdcESqQO8/YGLenf/JZOBzt5Cgc4FZs+ZANtXQ==";
     private static final String NODE_MINIMUM = "22.19.0";
+    // Keep related sources in the same DEFLATE window, especially models-v2 and model_store.
+    // The installer size test covers both the shared dictionary and the transport overhead.
     private static final String[] ASSETS = {
-            "models-v2.json",
             "compatibility.json",
+            "models-v2.json",
+            "runtime/pideck_runtime/model_store.py",
+            "runtime/pideck-benchmark-fixture-v2.json",
+            "runtime/prepare-pi.sh",
+            "runtime/setup-pi.sh",
+            "runtime/pideck-adaptive-thinking.ts",
+            "runtime/pideck-local-cache.ts",
+            "runtime/pideck-system-prompt.ts",
+            "runtime/pideck-context-guard.ts",
             "runtime/AGENTS.default.md",
             "runtime/pideck-agent-base-prompt.md",
-            "runtime/pideck-benchmark-fixture-v2.json",
-            "runtime/pideck-local-cache.ts",
-            "runtime/pideck-adaptive-thinking.ts",
-            "runtime/pideck-system-prompt.ts",
-            "runtime/pideck-hashline-edit.ts",
             "runtime/pideck-syntax-check.ts",
+            "runtime/pideck-hashline-edit.ts",
             "runtime/pideck-run-tests.ts",
-            "runtime/pideck-test-runner.py",
-            "runtime/pideck-context-guard.ts",
-            "runtime/pideck-web-tools.ts",
+            "runtime/pideck-prefill.ts",
             "runtime/pideck-code-nav.ts",
+            "runtime/pideck-web-tools.ts",
             "runtime/pideck-tool-router.ts",
             "runtime/pideck-plan-ledger.ts",
             "runtime/pideck-permission-gate.ts",
-            "runtime/pideck_runtime/__init__.py",
-            "runtime/pideck_runtime/common.py",
-            "runtime/pideck_runtime/model_store.py",
-            "runtime/pideck_runtime/server_supervisor.py",
             "runtime/pideck_runtime/bridge.py",
-            "runtime/pideck_runtime/launcher.py"
+            "runtime/pideck_runtime/common.py",
+            "runtime/pideck_runtime/launcher.py",
+            "runtime/pideck_runtime/server_supervisor.py",
+            "runtime/pideck_runtime/__init__.py",
+            "runtime/pideck-test-runner.py"
     };
 
     private RuntimeAssetBundle() {
@@ -78,14 +82,10 @@ public final class RuntimeAssetBundle {
                 umask 077
                 BASE="$HOME/.pideck"
                 RUNTIME="$BASE/runtime"
-                mkdir -p "$RUNTIME" "$RUNTIME/pideck_runtime" "$RUNTIME/bin" \
-                  "$RUNTIME/pi" "$BASE/workspace" "$BASE/sessions" "$BASE/session-archive" \
-                  "$BASE/models" "$BASE/processes" "$BASE/server" "$BASE/bridge" "$BASE/logs" \
-                  "$BASE/pi" "$BASE/tool-results"
-                chmod 700 "$BASE" "$RUNTIME" "$RUNTIME/pideck_runtime" "$RUNTIME/bin" \
-                  "$RUNTIME/pi" "$BASE/workspace" "$BASE/sessions" "$BASE/session-archive" \
-                  "$BASE/models" "$BASE/processes" "$BASE/server" "$BASE/bridge" "$BASE/logs" \
-                  "$BASE/pi" "$BASE/tool-results"
+                for dir in . runtime runtime/pideck_runtime runtime/bin runtime/pi workspace sessions session-archive models processes server bridge logs pi tool-results; do
+                  mkdir -p "$BASE/$dir"
+                  chmod 700 "$BASE/$dir"
+                done
                 """);
         if (installPackages) {
             script.append("""
@@ -148,13 +148,26 @@ public final class RuntimeAssetBundle {
                     done
                     """);
         }
-        script.append("printf '[03/06] installing versioned runtime assets\\n'\n");
-        // A shared compression dictionary avoids exceeding Binder as the runtime grows.
+        script.append("export RUNTIME PI_PACKAGE=").append(shellQuote(PI_PACKAGE)).append('\n')
+                .append("export PI_VERSION=").append(shellQuote(PI_VERSION)).append('\n')
+                .append("export PI_INTEGRITY=").append(shellQuote(PI_INTEGRITY)).append('\n')
+                .append("export NODE_MINIMUM=").append(shellQuote(NODE_MINIMUM)).append('\n');
+        // A shared compression dictionary plus RFC 1924 Base85 keeps the install script well
+        // below Binder's ceiling (~25% overhead vs ~33% for Base64). The heredoc delimiter uses
+        // '.' which is outside the RFC 1924 alphabet so payload lines can never collide with it.
         // Length-prefixed bytes preserve every shipped asset exactly (no text transcoding).
-        String encoded = Base64.getEncoder().encodeToString(gzip(packAssets(contents)));
-        script.append("base64 -d <<'PIDECK_ASSETS' | python -c ").append(shellQuote("""
-                import gzip,os,pathlib,struct,sys
-                raw=gzip.decompress(sys.stdin.buffer.read())
+        String encoded = encodeBase85(gzipAssets(packAssets(contents)));
+        script.append("python -c ").append(shellQuote("""
+                import base64,gzip,os,pathlib,struct,subprocess,sys
+                raw=gzip.decompress(base64.b85decode(b''.join(sys.stdin.buffer.read().split())))
+                count,raw=raw[0],raw[1:]
+                substitutions=[]
+                for _ in range(count):
+                    size=raw[1]
+                    substitutions.append((raw[:1],raw[2:2+size]))
+                    raw=raw[2+size:]
+                for marker,text in reversed(substitutions):
+                    raw=raw.replace(marker,text)
                 root=pathlib.Path(sys.argv[1]).resolve()
                 offset=0
                 assets=[]
@@ -172,6 +185,12 @@ public final class RuntimeAssetBundle {
                     offset+=size
                 if not assets or len(assets)>128 or len({str(p) for p,_ in assets})!=len(assets):
                     raise ValueError('Invalid runtime asset set')
+                if '--prepare-pi' in sys.argv[2:]:
+                    # Leave the previous runtime and symlink intact if npm or verification fails.
+                    prepare=dict(assets)[root/'prepare-pi.sh']
+                    status=subprocess.run(['bash','-eu','-c',prepare],stdin=subprocess.DEVNULL).returncode
+                    if status:sys.exit(status)
+                    print('[04/06] installing versioned runtime assets',flush=True)
                 for target,data in assets:
                     temporary=target.with_name(target.name+'.tmp')
                     fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
@@ -181,91 +200,12 @@ public final class RuntimeAssetBundle {
                         os.fsync(stream.fileno())
                     os.chmod(temporary,0o600)
                     os.replace(temporary,target)
-                """)).append(" \"$RUNTIME\"\n");
-        for (int offset = 0; offset < encoded.length(); offset += 120) {
-            script.append(encoded, offset, Math.min(encoded.length(), offset + 120)).append('\n');
+                """)).append(" \"$RUNTIME\" --prepare-pi <<'PIDECK_ASSETS.EOF'\n");
+        for (int offset = 0; offset < encoded.length(); offset += 4096) {
+            script.append(encoded, offset, Math.min(encoded.length(), offset + 4096)).append('\n');
         }
-        script.append("PIDECK_ASSETS\n");
-        script.append("printf '[04/06] preserving workspace instructions\\n'\n");
-        script.append(workspaceInstructionsScript());
-        script.append("printf '[05/06] installing pinned Pi package\\n'\n");
-        script.append("PI_PACKAGE=").append(shellQuote(PI_PACKAGE)).append('\n')
-                .append("PI_VERSION=").append(shellQuote(PI_VERSION)).append('\n')
-                .append("PI_INTEGRITY=").append(shellQuote(PI_INTEGRITY)).append('\n')
-                .append("NODE_MINIMUM=").append(shellQuote(NODE_MINIMUM)).append('\n');
-        script.append("""
-                node -e '
-                  const actual = process.versions.node.split(".").map(Number);
-                  const minimum = process.argv[1].split(".").map(Number);
-                  for (let i = 0; i < 3; i++) {
-                    if ((actual[i] || 0) > (minimum[i] || 0)) process.exit(0);
-                    if ((actual[i] || 0) < (minimum[i] || 0)) process.exit(33);
-                  }
-                ' "$NODE_MINIMUM" || {
-                  printf 'Node.js %s or newer is required by Pi %s\\n' \
-                    "$NODE_MINIMUM" "$PI_VERSION" >&2
-                  exit 33
-                }
-                PI_TARGET="$RUNTIME/pi/$PI_VERSION"
-                PI_BINARY="$PI_TARGET/node_modules/.bin/pi"
-                if [ ! -x "$PI_BINARY" ] || \
-                   [ "$(LD_PRELOAD="$PREFIX/lib/libtermux-exec.so" \
-                     "$PI_BINARY" --version 2>/dev/null || true)" != "$PI_VERSION" ]; then
-                  PREVIOUS_TARGET=
-                  if [ -e "$PI_TARGET" ]; then
-                    QUARANTINE="$RUNTIME/pi/quarantine-$PI_VERSION-$(date +%s)-$$"
-                    mv "$PI_TARGET" "$QUARANTINE"
-                    PREVIOUS_TARGET="$QUARANTINE"
-                    printf 'Previous incomplete Pi install moved to %s\\n' "$QUARANTINE"
-                  fi
-                  STAGE="$(mktemp -d "$RUNTIME/.pi-install.XXXXXX")"
-                  cleanup_stage() {
-                    case "$STAGE" in "$RUNTIME"/.pi-install.*) rm -rf -- "$STAGE" ;; esac
-                  }
-                  rollback_pi() {
-                    status=$?
-                    trap - EXIT HUP INT TERM
-                    cleanup_stage
-                    if [ "$status" -ne 0 ] && [ -n "$PREVIOUS_TARGET" ] \
-                       && [ -e "$PREVIOUS_TARGET" ] && [ ! -e "$PI_TARGET" ]; then
-                      mv "$PREVIOUS_TARGET" "$PI_TARGET"
-                      printf 'Restored previous Pi installation after failed update\\n' >&2
-                    fi
-                    exit "$status"
-                  }
-                  trap rollback_pi EXIT HUP INT TERM
-                  PACK_JSON="$(cd "$STAGE" && npm pack "$PI_PACKAGE@$PI_VERSION" --ignore-scripts --json)"
-                  ACTUAL_INTEGRITY="$(printf '%s' "$PACK_JSON" | jq -r '.[0].integrity')"
-                  PACKAGE_FILE="$(printf '%s' "$PACK_JSON" | jq -r '.[0].filename')"
-                  [ "$ACTUAL_INTEGRITY" = "$PI_INTEGRITY" ] || {
-                    printf 'Pi npm integrity mismatch\\n' >&2
-                    exit 32
-                  }
-                  npm install --prefix "$STAGE/install" --ignore-scripts --no-audit --no-fund \
-                    "$STAGE/$PACKAGE_FILE"
-                  STAGED_PI="$STAGE/install/node_modules/.bin/pi"
-                  test -x "$STAGED_PI"
-                  [ "$(LD_PRELOAD="$PREFIX/lib/libtermux-exec.so" \
-                    "$STAGED_PI" --version)" = "$PI_VERSION" ]
-                  mv "$STAGE/install" "$PI_TARGET"
-                  trap - EXIT HUP INT TERM
-                  cleanup_stage
-                fi
-                ln -sfn "$PI_BINARY" "$RUNTIME/bin/pi.new"
-                mv -f "$RUNTIME/bin/pi.new" "$RUNTIME/bin/pi"
-                chmod 700 "$RUNTIME/bin"
-                printf '[06/06] runtime self-check\\n'
-                export PATH="$RUNTIME/bin:$PATH"
-                export PYTHONPATH="$RUNTIME"
-                export PI_CODING_AGENT_DIR="$BASE/pi"
-                export PI_CODING_AGENT_SESSION_DIR="$BASE/sessions"
-                export LD_PRELOAD="$PREFIX/lib/libtermux-exec.so"
-                python -m pideck_runtime.launcher bridge-stop
-                printf 'PI_VERSION='
-                pi --version
-                python -m pideck_runtime.launcher probe
-                printf 'PIDECK_CORE_READY\\n'
-                """);
+        script.append("PIDECK_ASSETS.EOF\n");
+        script.append(". \"$RUNTIME/setup-pi.sh\"\n");
         String value = script.toString();
         if (value.getBytes(StandardCharsets.UTF_8).length > MAX_INSTALL_SCRIPT_BYTES) {
             throw new IllegalStateException(
@@ -278,32 +218,6 @@ public final class RuntimeAssetBundle {
     /** SHA-256 of the only earlier AGENTS.default.md (v2); an unedited copy is upgraded. */
     static final String SHIPPED_AGENTS_V2_SHA256 =
             "f9f87851d06a895ea681c947bf647f3bf9315d564c0528822f7b37b90a6639c8";
-
-    static String workspaceInstructionsScript() {
-        return """
-                cp "$RUNTIME/AGENTS.default.md" "$BASE/workspace/AGENTS.default.md.tmp"
-                chmod 600 "$BASE/workspace/AGENTS.default.md.tmp"
-                mv -f "$BASE/workspace/AGENTS.default.md.tmp" "$BASE/workspace/AGENTS.default.md"
-                if [ ! -e "$BASE/workspace/AGENTS.md" ]; then
-                  cp "$BASE/workspace/AGENTS.default.md" "$BASE/workspace/AGENTS.md"
-                  chmod 600 "$BASE/workspace/AGENTS.md"
-                  printf 'PIDECK_AGENTS_CREATED\\n'
-                elif [ "$(sha256sum "$BASE/workspace/AGENTS.md" | cut -d ' ' -f 1)" \
-                     = "@SHIPPED_AGENTS_V2_SHA256@" ]; then
-                  # Byte-identical to a template this APK shipped earlier: the user never
-                  # edited it, so it follows the current template instead of going stale.
-                  cp "$BASE/workspace/AGENTS.default.md" "$BASE/workspace/AGENTS.md.tmp"
-                  chmod 600 "$BASE/workspace/AGENTS.md.tmp"
-                  mv -f "$BASE/workspace/AGENTS.md.tmp" "$BASE/workspace/AGENTS.md"
-                  printf 'PIDECK_AGENTS_UPGRADED\\n'
-                else
-                  printf 'PIDECK_AGENTS_PRESERVED\\n'
-                  if ! cmp -s "$BASE/workspace/AGENTS.md" "$BASE/workspace/AGENTS.default.md"; then
-                    printf 'PIDECK_AGENTS_TEMPLATE_AVAILABLE: diff -u AGENTS.md AGENTS.default.md\\n'
-                  fi
-                fi
-                """.replace("@SHIPPED_AGENTS_V2_SHA256@", SHIPPED_AGENTS_V2_SHA256);
-    }
 
     public static String fingerprint(Context context) {
         return fingerprintFromContents(readContents(context));
@@ -354,11 +268,73 @@ public final class RuntimeAssetBundle {
         return output.toByteArray();
     }
 
-    private static byte[] gzip(byte[] value) {
+    private static final char[] BASE85_ALPHABET =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+                    .toCharArray();
+
+    /** Encodes raw bytes in RFC 1924 Base85 matching Python's base64.b85encode/b85decode. */
+    static String encodeBase85(byte[] data) {
+        StringBuilder out = new StringBuilder((data.length * 5 + 3) / 4);
+        char[] digits = new char[5];
+        for (int offset = 0; offset < data.length; offset += 4) {
+            int remaining = Math.min(4, data.length - offset);
+            long word = 0L;
+            for (int i = 0; i < 4; i++) {
+                word = (word << 8) | (i < remaining ? (data[offset + i] & 0xFFL) : 0L);
+            }
+            for (int i = 4; i >= 0; i--) {
+                digits[i] = BASE85_ALPHABET[(int) (word % 85L)];
+                word /= 85L;
+            }
+            int emit = remaining == 4 ? 5 : remaining + 1;
+            out.append(digits, 0, emit);
+        }
+        return out.toString();
+    }
+
+    // Use bytes absent from the whole framed bundle to shorten frequent source tokens.
+    // The decoding table travels with the payload. Binary data may leave zero free bytes.
+    private static final String[] SOURCE_TOKENS = {
+            "    ", " = ", "const ", "return ", "string", "self.", "undefined", "message",
+            "if (", "function ", "operation_id", "payload", "context", "error", "PIDECK_",
+            " || ", " && ", "import ", "value", "process", "not ", "for ", "from ", "None",
+            " => ", "await ", "async ", "command", "operationId", "\n\t"
+    };
+
+    private static byte[] gzipAssets(byte[] packed) {
+        boolean[] used = new boolean[256];
+        for (byte value : packed) used[value & 0xff] = true;
+        int marker = 255, count = 0, length = packed.length;
+        ByteArrayOutputStream table = new ByteArrayOutputStream();
+        for (String text : SOURCE_TOKENS) {
+            while (marker > 0 && used[marker]) marker--;
+            if (marker == 0) break;
+            byte[] token = text.getBytes(StandardCharsets.UTF_8);
+            int write = 0;
+            for (int read = 0; read < length; ) {
+                int matched = 0;
+                while (matched < token.length && read + matched < length
+                        && packed[read + matched] == token[matched]) matched++;
+                if (matched == token.length) {
+                    packed[write++] = (byte) marker;
+                    read += matched;
+                } else {
+                    packed[write++] = packed[read++];
+                }
+            }
+            if (write == length) continue;
+            table.write(marker--);
+            table.write(token.length);
+            table.write(token, 0, token.length);
+            count++;
+            length = write;
+        }
         try {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             try (GZIPOutputStream gzip = new GZIPOutputStream(output) {{ def.setLevel(Deflater.BEST_COMPRESSION); }}) {
-                gzip.write(value);
+                gzip.write(count);
+                table.writeTo(gzip);
+                gzip.write(packed, 0, length);
             }
             return output.toByteArray();
         } catch (IOException error) {

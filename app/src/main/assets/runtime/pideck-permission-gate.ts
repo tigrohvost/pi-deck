@@ -1,5 +1,5 @@
 /**
- * PI//DECK CONFIRM_CHANGES profile for Pi 0.82.1.
+ * PI//DECK CONFIRM_CHANGES profile for Pi 1.12.0.
  *
  * Built-in bash/edit/write are not in the active tool allowlist. These differently named
  * equivalents ask through Pi's documented RPC extension UI protocol before delegating to the
@@ -100,6 +100,14 @@ export function dedicatedToolForShell(
 		return "Use read plus " + (activeTools.includes("pideck_edit_text") ? "pideck_edit_text" : "pideck_replace_lines")
 			+ "; direct sed -i bypasses snapshot-backed editing.";
 	}
+	if (
+		(executable === "pytest"
+			|| (["python", "python3", "py"].includes(executable ?? "")
+				&& /\s-m\s+pytest(?:\s|$)/u.test(value)))
+		&& activeTools.includes("run_tests")
+	) {
+		return "Use run_tests(path, expr) for verified test execution with a structured receipt instead of raw shell pytest.";
+	}
 	return undefined;
 }
 
@@ -112,6 +120,7 @@ const DECISION_PREFIX = "PIDECK-DECISION/1 ";
 
 /** Files this Pi process created itself, which the deck may be told to overwrite silently. */
 const createdHere = new Set<string>();
+export const APPROVAL_DENIED = "PI//DECK approval denied or expired. Stop. Do not retry or use other tools. Report remaining work.";
 
 export function decisionHeader(decision: Record<string, unknown>): string {
 	return DECISION_PREFIX + JSON.stringify(decision) + "\n";
@@ -217,7 +226,7 @@ export default function pideckPermissionGate(pi: ExtensionAPI) {
 					+ `Tool: pideck_bash\nRisk: ${risk.level}\nCWD: ${ctx.cwd}\n`
 					+ `Workspace escape risk: possible\n\n${preview(command)}`,
 			);
-			if (!allow) throw new Error("PI//DECK approval denied or expired");
+			if (!allow) throw new Error(APPROVAL_DENIED);
 			return createBashTool(ctx.cwd).execute(toolCallId, params, signal, onUpdate);
 		},
 	});
@@ -250,7 +259,7 @@ export default function pideckPermissionGate(pi: ExtensionAPI) {
 					+ `Tool: pideck_edit\nTarget: ${pathRisk(ctx.cwd, target)}\n`
 					+ `Edit count: ${edits.length}\n\n${preview(params.edits)}`,
 			);
-			if (!allow) throw new Error("PI//DECK approval denied or expired");
+			if (!allow) throw new Error(APPROVAL_DENIED);
 			return createEditTool(ctx.cwd).execute(toolCallId, params, signal, onUpdate);
 		},
 	});
@@ -286,7 +295,7 @@ export default function pideckPermissionGate(pi: ExtensionAPI) {
 						new TextEncoder().encode(content).length
 					}\n\n${preview(content)}`,
 			);
-			if (!allow) throw new Error("PI//DECK approval denied or expired");
+			if (!allow) throw new Error(APPROVAL_DENIED);
 			const result = await createWriteTool(ctx.cwd).execute(
 				toolCallId,
 				params,

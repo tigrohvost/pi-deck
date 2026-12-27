@@ -10,6 +10,8 @@ import android.graphics.Canvas;
 import android.graphics.Typeface;
 import android.graphics.Insets;
 import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.text.Editable;
 import android.text.InputType;
@@ -18,8 +20,11 @@ import android.text.Spannable;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.LeadingMarginSpan;
 import android.text.style.RelativeSizeSpan;
+import android.text.style.StrikethroughSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
@@ -111,6 +116,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
         void onThermalPacingChanged(boolean enabled);
 
+        void onTarkhContextChanged(int tokens);
+
         void onSmartCompactionChanged(boolean enabled);
 
         /** Non-empty draft text lets the Activity hide core startup behind typing time. */
@@ -136,7 +143,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             {"Tidy the workspace", "find every TODO and collect them in a file"},
     };
 
-    /** Paths and file names inside an answer are set in mono so they can be picked out. */
+    /** Paths and file names inside an answer are tinted so they can be picked out. */
     private static final Pattern PATH_LIKE = Pattern.compile(
             "`[^`\\n]{1,120}`|[\\w./~-]*[\\w-]+\\.[A-Za-z][\\w]{0,7}\\b"
     );
@@ -150,13 +157,19 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private final UiLanguage language;
 
     private final TelemetryView telemetry;
+    private LinearLayout coreStatusPill;
     private TextView coreStatusLabel;
     private StatusDot coreStatusDot;
     private final LinearLayout consoleRoot;
     private final CoreRootView coreRoot;
     private final SessionsRootView sessionsRoot;
+    private final View dockDivider;
+    private final LinearLayout composerDock;
     private final LinearLayout planRow;
+    private LinearLayout planCard;
+    private ContextMeterView planProgressMeter;
     private final LinearLayout contextRow;
+    private ContextMeterView contextMeter;
     private final LinearLayout inputRow;
     private final TabBarView tabBar;
 
@@ -183,7 +196,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private boolean composerDispatchPending;
     private boolean composerHasText;
     private boolean composerAvailable = true;
-    private boolean composerWillWarm;
     private boolean planAvailable;
     private boolean planArmed;
     private boolean stopAvailable;
@@ -218,6 +230,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private final StringBuilder streamingText = new StringBuilder();
     private boolean streamingRenderScheduled;
     private boolean scrollScheduled;
+    private boolean restoreEndOnLayout;
     private final Runnable renderStreamingFrame = () -> {
         streamingRenderScheduled = false;
         renderStreamingText();
@@ -246,15 +259,11 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         setFocusable(true);
         setFocusableInTouchMode(true);
 
-        addView(new GridBackdropView(context, p), match());
-
         LinearLayout root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
         addView(root, match());
 
         telemetry = new TelemetryView(context, style, p, this.language);
-        root.addView(telemetry, matchWidth());
-        root.addView(divider(), dividerLp());
 
         FrameLayout contentHost = new FrameLayout(context);
         root.addView(contentHost, new LinearLayout.LayoutParams(
@@ -270,18 +279,24 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         sessionsRoot.setVisibility(GONE);
         contentHost.addView(sessionsRoot, match());
 
+        dockDivider = divider();
+        root.addView(dockDivider, dividerLp());
+        composerDock = new LinearLayout(context);
+        composerDock.setOrientation(LinearLayout.VERTICAL);
+        composerDock.setBackgroundColor(Palette.withAlpha(p.background, 0xEA));
         planRow = buildPlanRow(context);
-        root.addView(planRow, matchWidth());
+        composerDock.addView(planRow, matchWidth());
         contextRow = buildContextRow(context);
-        root.addView(contextRow, matchWidth());
+        composerDock.addView(contextRow, matchWidth());
         inputRow = buildInput(context);
-        root.addView(inputRow, matchWidth());
+        LinearLayout.LayoutParams inputLp = matchWidth();
+        inputLp.setMargins(style.dp(16), style.dp(8), style.dp(16), style.dp(12));
+        composerDock.addView(inputRow, inputLp);
+        root.addView(composerDock, matchWidth());
 
         root.addView(divider(), dividerLp());
         tabBar = new TabBarView(context, style, listener::onTabSelected, this.language);
         root.addView(tabBar, matchWidth());
-
-        addView(new ScanlineView(context, p), match());
 
         if (Build.VERSION.SDK_INT >= 35) {
             setOnApplyWindowInsetsListener((view, windowInsets) -> {
@@ -307,13 +322,13 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                         0,
                         0,
                         0,
-                        imeVisible ? style.dp(8) : Math.max(safe.bottom, style.dp(22))
+                        imeVisible ? 0 : Math.max(safe.bottom, style.dp(4))
                 );
                 applyConsentInsets();
                 return windowInsets;
             });
         } else {
-            tabBar.setPadding(0, 0, 0, style.dp(22));
+            tabBar.setPadding(0, 0, 0, style.dp(4));
         }
         setCoreStatus(CoreStatus.SLEEPING, null);
         updateEmptyState();
@@ -322,42 +337,80 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private LinearLayout buildPlanRow(Context context) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(style.dp(22), style.dp(8), style.dp(22), style.dp(2));
+        row.setPadding(style.dp(16), style.dp(8), style.dp(16), style.dp(2));
+
+        planCard = new LinearLayout(context);
+        planCard.setOrientation(LinearLayout.VERTICAL);
+        planCard.setPadding(style.dp(12), style.dp(9), style.dp(12), style.dp(9));
+        planCard.setBackground(style.outlined(
+                p.fill(p.accentAlt, 0.08f, 0xFF), Palette.withAlpha(p.accentAlt, 0x66), 7
+        ));
+
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         planStatusLabel = style.monoLabel("", p.accentAlt);
-        row.addView(planStatusLabel, matchWidth());
+        header.addView(planStatusLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ));
+        header.addView(style.monoTrace("›", p.muted), wrap());
+        planCard.addView(header, matchWidth());
+
         planCurrentLabel = style.monoTrace("", p.textSecondary);
         planCurrentLabel.setSingleLine(true);
         planCurrentLabel.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams currentLp = matchWidth();
-        currentLp.topMargin = style.dp(3);
-        row.addView(planCurrentLabel, currentLp);
+        currentLp.topMargin = style.dp(4);
+        planCard.addView(planCurrentLabel, currentLp);
+
+        planProgressMeter = new ContextMeterView(context, p.stroke, p.accentAlt);
+        LinearLayout.LayoutParams meterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, style.dp(2.5f)
+        );
+        meterLp.topMargin = style.dp(7);
+        planCard.addView(planProgressMeter, meterLp);
+
+        row.addView(planCard, matchWidth());
         row.setVisibility(GONE);
         return row;
     }
 
     private LinearLayout buildContextRow(Context context) {
+        LinearLayout container = new LinearLayout(context);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(style.dp(16), style.dp(8), style.dp(16), 0);
+
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(style.dp(22), style.dp(7), style.dp(18), 0);
-
         row.setBaselineAligned(false);
+
+        coreStatusPill = new LinearLayout(context);
+        coreStatusPill.setOrientation(LinearLayout.HORIZONTAL);
+        coreStatusPill.setGravity(Gravity.CENTER_VERTICAL);
+        coreStatusPill.setPadding(0, style.dp(2), 0, style.dp(2));
         coreStatusDot = new StatusDot(context, p.error);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(style.dp(5), style.dp(5));
         dotLp.rightMargin = style.dp(6);
-        row.addView(coreStatusDot, dotLp);
-        coreStatusLabel = style.monoAt("", 10f, p.muted, false);
+        coreStatusPill.addView(coreStatusDot, dotLp);
+        coreStatusLabel = style.monoLabel("", p.muted);
         coreStatusLabel.setLetterSpacing(0);
         coreStatusLabel.setSingleLine(true);
-        coreStatusLabel.setMaxWidth(style.dp(92));
+        coreStatusLabel.setMaxWidth(style.dp(108));
         coreStatusLabel.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams statusLp = wrap();
-        statusLp.rightMargin = style.dp(10);
-        row.addView(coreStatusLabel, statusLp);
+        coreStatusPill.addView(coreStatusLabel, wrap());
+        LinearLayout.LayoutParams pillLp = wrap();
+        pillLp.rightMargin = style.dp(10);
+        row.addView(coreStatusPill, pillLp);
 
         contextLabel = style.monoTrace("CTX —", p.muted);
-        contextLabel.setLetterSpacing(0);
+        contextLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         configureAdaptiveMetric(contextLabel);
+        style.clickable(contextLabel, () -> {
+            if (contextLabelFull.isBlank()) return;
+            style.hapticTick(contextLabel);
+            Toast.makeText(getContext(), contextLabelFull, Toast.LENGTH_SHORT).show();
+        });
         row.addView(contextLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ));
@@ -371,18 +424,28 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         );
         newSessionAction.setVisibility(GONE);
         LinearLayout.LayoutParams newLp = wrap();
-        newLp.leftMargin = style.dp(8);
+        newLp.leftMargin = style.dp(6);
         row.addView(newSessionAction, newLp);
-        row.setVisibility(GONE);
-        return row;
+        container.addView(row, matchWidth());
+
+        contextMeter = new ContextMeterView(context, p.strokeFaint, p.accent);
+        contextMeter.setVisibility(GONE);
+        LinearLayout.LayoutParams meterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, style.dp(2.5f)
+        );
+        meterLp.topMargin = style.dp(6);
+        container.addView(contextMeter, meterLp);
+
+        container.setVisibility(GONE);
+        return container;
     }
 
     private void configureAdaptiveMetric(TextView view) {
         view.setMinLines(1);
         view.setMaxLines(1);
         view.setEllipsize(TextUtils.TruncateAt.END);
-        int minimumSp = Math.max(8, Math.round(8f * style.textScale()));
-        int maximumSp = Math.max(minimumSp, Math.round(11.5f * style.textScale()));
+        int minimumSp = Math.max(10, Math.round(10f * style.textScale()));
+        int maximumSp = Math.max(minimumSp, Math.round(12f * style.textScale()));
         view.setAutoSizeTextTypeUniformWithConfiguration(
                 minimumSp,
                 maximumSp,
@@ -401,17 +464,18 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private LinearLayout buildConsoleRoot(Context context) {
         LinearLayout console = new LinearLayout(context);
         console.setOrientation(LinearLayout.VERTICAL);
-        console.setPadding(style.dp(22), style.dp(18), style.dp(22), 0);
+        console.addView(telemetry, matchWidth());
+        console.addView(divider(), dividerLp());
 
         bootPanel = new LinearLayout(context);
         bootPanel.setOrientation(LinearLayout.VERTICAL);
         bootPanel.setPadding(style.dp(16), style.dp(14), style.dp(16), style.dp(14));
-        bootPanel.setBackground(style.outlined(p.panel, p.accent, 7));
+        bootPanel.setBackground(style.outlined(p.cardFill, p.stroke, 16));
 
-        bootKicker = style.monoLabel("BOOT SEQUENCE // 00", p.accent);
+        bootKicker = style.monoLabel("", p.accent);
         bootPanel.addView(bootKicker);
 
-        bootTitle = style.cardTitle(t("ЛОКАЛЬНОЕ ЯДРО", "LOCAL CORE"));
+        bootTitle = style.cardTitle(t("Локальное ядро", "Local core"));
         LinearLayout.LayoutParams titleLp = wrap();
         titleLp.topMargin = style.dp(8);
         bootPanel.addView(bootTitle, titleLp);
@@ -422,9 +486,10 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         bootPanel.addView(bootBody, bodyLp);
 
         bootActions = new LinearLayout(context);
-        bootActions.setOrientation(LinearLayout.HORIZONTAL);
+        bootActions.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams actionsLp = wrap();
         actionsLp.topMargin = style.dp(14);
+        actionsLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
         bootPanel.addView(bootActions, actionsLp);
 
         LinearLayout.LayoutParams bootLp = new LinearLayout.LayoutParams(
@@ -434,6 +499,14 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
         streamScroll = new ScrollView(context);
         streamScroll.setFillViewport(true);
+        // A recreation from Settings can restore the transcript while Console is GONE.
+        // Wait for the first visible layout, then let the reader scroll freely.
+        streamScroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (restoreEndOnLayout && b > t && v.isShown()) {
+                restoreEndOnLayout = false;
+                scrollToEnd();
+            }
+        });
         streamScroll.setVerticalScrollBarEnabled(false);
         streamScroll.setClipToPadding(false);
         FrameLayout streamFrame = new FrameLayout(context);
@@ -445,6 +518,12 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             hideNewOutput();
             scrollToEnd();
         });
+        int chipInset = style.dp(8);
+        newOutputButton.setTextColor(p.accent);
+        newOutputButton.setBackground(new android.graphics.drawable.InsetDrawable(
+                style.pressable(p.panel, p.cardFillHover, p.accent, 20),
+                0, chipInset, 0, chipInset
+        ));
         newOutputButton.setContentDescription(t(
                 "Прокрутить к новому ответу", "Scroll to the new output"
         ));
@@ -465,6 +544,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
         LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(style.dp(16), style.dp(16), style.dp(16), 0);
         streamScroll.addView(column, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
@@ -496,7 +576,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         LinearLayout.LayoutParams executionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        executionLp.topMargin = style.dp(10);
+        executionLp.leftMargin = executionLp.rightMargin = style.dp(16);
+        executionLp.topMargin = style.dp(8);
         executionLp.bottomMargin = style.dp(8);
         // Pinned above the composer: during a long turn the phase, clock and Stop stay in view
         // instead of scrolling away with the conversation.
@@ -508,70 +589,84 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         LinearLayout empty = new LinearLayout(context);
         empty.setOrientation(LinearLayout.VERTICAL);
 
-        empty.addView(style.screenTitle(t("Дека готова", "Deck ready")));
-        TextView subtitle = style.body(t(
-                "Модель работает на телефоне. Можно в самолёт.",
-                "The model runs on this phone—even in airplane mode."
-        ));
-        subtitle.setTextColor(p.muted);
+        empty.addView(style.screenTitle(t("Новая задача", "New task")));
         LinearLayout.LayoutParams subtitleLp = matchWidth();
         subtitleLp.topMargin = style.dp(8);
-        empty.addView(subtitle, subtitleLp);
+        empty.addView(style.bodySecondary(t(
+                "Выберите пример или введите свой запрос.",
+                "Type your request or adapt an example."
+        )), subtitleLp);
 
         LinearLayout workspace = new LinearLayout(context);
-        workspace.setOrientation(LinearLayout.VERTICAL);
-        workspace.setBackground(style.round(p.panel, 7));
-        workspace.setPadding(style.dp(15), style.dp(13), style.dp(15), style.dp(13));
-        workspace.addView(style.caption(t("Рабочая папка", "Workspace")));
+        workspace.setOrientation(LinearLayout.HORIZONTAL);
+        workspace.setGravity(Gravity.CENTER_VERTICAL);
+        workspace.setBackground(style.pressable(p.background, p.cardFillHover, p.stroke, 16));
+        workspace.setPadding(style.dp(16), style.dp(12), style.dp(16), style.dp(12));
+        workspace.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+        LinearLayout workspaceCol = new LinearLayout(context);
+        workspaceCol.setOrientation(LinearLayout.VERTICAL);
+        workspaceCol.addView(style.caption(t("Рабочая папка", "Workspace")));
         workspacePath = style.monoMeta("~/.pideck/workspace", p.accent);
         LinearLayout.LayoutParams pathLp = matchWidth();
         pathLp.topMargin = style.dp(4);
-        workspace.addView(workspacePath, pathLp);
+        workspaceCol.addView(workspacePath, pathLp);
+        workspace.addView(workspaceCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ));
+        TextView copyWorkspaceHint = style.monoLabel(t("Копировать", "Copy"), p.muted);
+        LinearLayout.LayoutParams copyWsLp = wrap();
+        copyWsLp.leftMargin = style.dp(10);
+        workspace.addView(copyWorkspaceHint, copyWsLp);
+        style.clickable(workspace, () -> {
+            style.hapticTick(workspace);
+            copyToClipboard(workspacePath.getText().toString());
+        });
         LinearLayout.LayoutParams workspaceLp = matchWidth();
-        workspaceLp.topMargin = style.dp(22);
-        empty.addView(workspace, workspaceLp);
+        workspaceLp.topMargin = style.dp(8);
 
-        TextView scenariosLabel = style.monoLabel(
-                t("С чего начать", "Try one of these"), p.muted
-        );
-        LinearLayout.LayoutParams labelLp = matchWidth();
-        labelLp.topMargin = style.dp(22);
-        labelLp.bottomMargin = style.dp(11);
-        empty.addView(scenariosLabel, labelLp);
-
+        LinearLayout.LayoutParams examplesLp = matchWidth();
+        examplesLp.topMargin = style.dp(20);
+        LinearLayout examples = new LinearLayout(context);
+        examples.setOrientation(LinearLayout.VERTICAL);
+        examples.setBackground(style.round(p.cardFill, 16));
+        empty.addView(examples, examplesLp);
         for (String[] scenario : scenarios()) {
             LinearLayout card = new LinearLayout(context);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(style.dp(15), style.dp(11), style.dp(15), style.dp(11));
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(style.dp(16), style.dp(14), style.dp(16), style.dp(14));
             card.setMinimumHeight(style.dp(48));
-            card.setBackground(style.pressable(p.cardFill, p.cardFillHover, p.stroke, 7));
-            card.addView(style.rowTitle(scenario[0]));
-            TextView prompt = style.monoTrace("«" + scenario[1] + "»", p.muted);
-            LinearLayout.LayoutParams promptLp = matchWidth();
-            promptLp.topMargin = style.dp(4);
-            card.addView(prompt, promptLp);
+            card.setBackground(style.pressable(p.cardFill, p.cardFillHover, p.cardFill, 16));
+
+            card.addView(style.rowTitle(scenario[0]), new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ));
+
+            TextView arrow = style.monoAt("↗", 18f, p.accent, false);
+            LinearLayout.LayoutParams arrowLp = wrap();
+            arrowLp.leftMargin = style.dp(10);
+            card.addView(arrow, arrowLp);
+
             // Tapping fills the field and stops there: the user still sends the prompt.
-            style.clickable(card, () -> setPrompt(scenario[1]));
-            LinearLayout.LayoutParams cardLp = matchWidth();
-            cardLp.bottomMargin = style.dp(8);
-            empty.addView(card, cardLp);
+            style.clickable(card, () -> {
+                style.hapticTick(card);
+                setPrompt(scenario[1]);
+            });
+            if (examples.getChildCount() > 0) {
+                LinearLayout.LayoutParams rule = dividerLp();
+                rule.leftMargin = rule.rightMargin = style.dp(16);
+                examples.addView(divider(), rule);
+            }
+            examples.addView(card, matchWidth());
         }
-
-        View spacer = new View(context);
-        empty.addView(spacer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ));
-
-        TextView footer = style.caption(
-                t(
-                        "Агент видит только рабочую папку и общие файлы через ~/storage.",
-                        "The agent sees the workspace and shared files through ~/storage."
-                )
-        );
+        empty.addView(workspace, workspaceLp);
         LinearLayout.LayoutParams footerLp = matchWidth();
-        footerLp.topMargin = style.dp(22);
-        footerLp.bottomMargin = style.dp(14);
-        empty.addView(footer, footerLp);
+        footerLp.topMargin = style.dp(12);
+        footerLp.bottomMargin = style.dp(16);
+        empty.addView(style.caption(t(
+                "Модель работает на телефоне. Режим работы и права агента настраиваются в разделе «Ядро».",
+                "The model runs on this phone. Manage agent mode and permissions in Core."
+        )), footerLp);
         return empty;
     }
 
@@ -581,32 +676,34 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         // Align touch targets by their bounds, not the multiline input's text baseline.
         row.setBaselineAligned(false);
         row.setGravity(Gravity.BOTTOM);
-        row.setPadding(style.dp(18), style.dp(14), style.dp(18), style.dp(14));
+        row.setPadding(style.dp(4), style.dp(4), style.dp(4), style.dp(4));
+        row.setBackground(style.outlined(p.panel, p.stroke, 20));
 
-        planButton = style.monoAt("PLAN", 10.5f, p.muted, true);
+        planButton = style.monoAt(t("План", "Plan"), 13f, p.muted, false);
         planButton.setGravity(Gravity.CENTER);
         planButton.setContentDescription(t(
                 "Сначала составить безопасный план", "Create a safe plan first"
         ));
         style.clickable(planButton, () -> {
             if (!planAvailable || !planButton.isEnabled()) return;
+            style.hapticTick(planButton);
             planArmed = !planArmed;
             updateSendAffordance();
         });
         LinearLayout.LayoutParams planLp = new LinearLayout.LayoutParams(
-                style.dp(54), style.dp(DeckStyle.MIN_TOUCH_DP)
+                style.dp(56 * style.textScale()), style.dp(DeckStyle.MIN_TOUCH_DP)
         );
-        planLp.rightMargin = style.dp(9);
+        planLp.rightMargin = style.dp(4);
         row.addView(planButton, planLp);
 
         promptInput = new EditText(context);
         promptInput.setTextColor(p.text);
         promptInput.setHintTextColor(p.muted);
         promptInput.setHint(t("Что сделать?", "What should I do?"));
-        promptInput.setTextSize(14.5f * style.textScale());
-        promptInput.setLineSpacing(0f, 1.4f);
+        promptInput.setTextSize(16f * style.textScale());
+        promptInput.setLineSpacing(0f, 1.15f);
         promptInput.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        promptInput.setPadding(style.dp(16), style.dp(13), style.dp(16), style.dp(13));
+        promptInput.setPadding(style.dp(8), style.dp(10), style.dp(8), style.dp(10));
         promptInput.setMinHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
         promptInput.setMaxHeight(style.dp(128));
         promptInput.setSingleLine(false);
@@ -617,7 +714,12 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                         | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
         );
         promptInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        promptInput.setBackground(style.round(p.panel, 22));
+        promptInput.setBackground(null);
+        promptInput.setTypeface(style.sansTypeface());
+        promptInput.setOnFocusChangeListener((view, hasFocus) ->
+                row.setBackground(style.outlined(
+                        p.panel, hasFocus ? p.accent : p.stroke, 20
+                )));
         promptInput.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 emitPrompt();
@@ -636,15 +738,35 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ));
 
-        sendButton = style.monoAt("↑", 17f, p.muted, false);
+        sendButton = style.monoAt("↑", 17f, p.textSecondary, false);
         sendButton.setGravity(Gravity.CENTER);
-        sendButton.setBackground(style.round(p.panel, 22));
+        sendButton.setBackground(style.round(p.stroke, 24));
         sendButton.setContentDescription(t("Отправить сообщение", "Send message"));
-        style.clickable(sendButton, this::onSendButton);
+        style.clickable(sendButton, () -> {
+            style.hapticTick(sendButton);
+            onSendButton();
+        });
+        sendButton.setOnTouchListener((target, event) -> {
+            if (!target.isEnabled()) return false;
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN -> {
+                    target.setAlpha(0.88f);
+                    target.setTranslationY(style.dpf(1));
+                }
+                case android.view.MotionEvent.ACTION_UP,
+                     android.view.MotionEvent.ACTION_CANCEL -> {
+                    target.setAlpha(1f);
+                    target.setTranslationY(0f);
+                }
+                default -> {
+                }
+            }
+            return false;
+        });
         sendButtonLayout = new LinearLayout.LayoutParams(
                 style.dp(DeckStyle.MIN_TOUCH_DP), style.dp(DeckStyle.MIN_TOUCH_DP)
         );
-        sendButtonLayout.leftMargin = style.dp(11);
+        sendButtonLayout.leftMargin = style.dp(4);
         row.addView(sendButton, sendButtonLayout);
 
         promptInput.addTextChangedListener(new TextWatcher() {
@@ -729,7 +851,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             sendButton.setContentDescription(t("Отправить сообщение", "Send message"));
         }
         boolean wordLabel = (running && hasText) || queueFull;
-        sendButton.setTextSize((wordLabel ? 11.5f : 17f) * style.textScale());
+        sendButton.setTextSize((wordLabel ? 13f : 21f) * style.textScale());
         int horizontalPadding = wordLabel ? style.dp(12) : 0;
         sendButton.setPadding(horizontalPadding, 0, horizontalPadding, 0);
         sendButton.setMinWidth(wordLabel ? style.dp(92) : style.dp(DeckStyle.MIN_TOUCH_DP));
@@ -742,49 +864,60 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         }
         // A queued prompt can always be taken back, so that state stays tappable.
         boolean tappable = armed || (queueFull && !composerDispatchPending);
-        sendButton.setBackground(style.round(
-                stops ? p.errorText : armed ? p.accent : p.panel, 22
-        ));
-        sendButton.setTextColor(armed ? p.background : p.muted);
+        if (stops) {
+            sendButton.setBackground(style.round(p.errorText, 22));
+            sendButton.setTextColor(p.background);
+        } else if (armed) {
+            sendButton.setBackground(style.round(p.accent, 22));
+            sendButton.setTextColor(p.background);
+        } else if (queueFull) {
+            sendButton.setBackground(style.outlined(
+                    p.fill(p.warn, 0.14f, 0xFF), Palette.withAlpha(p.warn, 0x88), 22
+            ));
+            sendButton.setTextColor(p.warn);
+        } else {
+            sendButton.setBackground(style.round(p.stroke, 24));
+            sendButton.setTextColor(p.textSecondary);
+        }
         sendButton.setEnabled(tappable);
-        sendButton.setAlpha(tappable ? 1f : 0.78f);
+        sendButton.setAlpha(tappable ? 1f : 0.72f);
 
         boolean inputEnabled = !composerDispatchPending && !queueFull;
         promptInput.setEnabled(inputEnabled);
         promptInput.setHint(queueFull
-                ? t("Запрос сохранён в очереди", "Prompt saved in queue")
+                ? t("В очереди", "Queued")
                 : !composerAvailable
-                ? t("Сначала завершите настройку выше", "Finish setup above first")
-                : composerWillWarm
-                ? t(
-                        "Опишите задачу — запустимся сами",
-                        "Describe a task — starts automatically"
-                )
+                ? t("Завершите настройку", "Finish setup")
                 : t("Что сделать?", "What should I do?"));
 
         boolean planEnabled = planAvailable && inputEnabled;
         planButton.setEnabled(planEnabled);
-        planButton.setAlpha(planEnabled ? 1f : 0.55f);
-        planButton.setTextColor(planArmed && planEnabled ? p.background : p.muted);
-        planButton.setBackground(planArmed && planEnabled
-                ? style.round(p.accentAlt, 22)
-                : style.outlined(p.panel, p.stroke, 22));
+        planButton.setVisibility(planAvailable && !queueFull ? VISIBLE : GONE);
+        planButton.setSelected(planArmed);
+        planButton.setAlpha(planEnabled ? 1f : 0.6f);
+        planButton.setTextColor(planArmed ? p.background : p.textSecondary);
+        planButton.setBackground(new android.graphics.drawable.InsetDrawable(
+                style.round(planArmed ? p.accent : p.background, 12),
+                style.dp(2), style.dp(4), style.dp(2), style.dp(4)));
         planButton.setContentDescription(planArmed
                 ? t("План включён для следующего запроса", "Plan enabled for the next prompt")
                 : t("Сначала составить безопасный план", "Create a safe plan first"));
     }
 
     public void setActiveTab(int tab) {
+        boolean isConsole = tab == TabBarView.TAB_CONSOLE;
         tabBar.setSelectedTab(tab);
-        consoleRoot.setVisibility(tab == TabBarView.TAB_CONSOLE ? VISIBLE : GONE);
+        consoleRoot.setVisibility(isConsole ? VISIBLE : GONE);
         coreRoot.setVisibility(tab == TabBarView.TAB_CORE ? VISIBLE : GONE);
         sessionsRoot.setVisibility(tab == TabBarView.TAB_SESSIONS ? VISIBLE : GONE);
-        inputRow.setVisibility(tab == TabBarView.TAB_CONSOLE ? VISIBLE : GONE);
+        dockDivider.setVisibility(isConsole ? VISIBLE : GONE);
+        composerDock.setVisibility(isConsole ? VISIBLE : GONE);
+        inputRow.setVisibility(isConsole ? VISIBLE : GONE);
         planRow.setVisibility(
-                tab == TabBarView.TAB_CONSOLE && planLedgerVisible ? VISIBLE : GONE
+                isConsole && planLedgerVisible ? VISIBLE : GONE
         );
         contextRow.setVisibility(
-                tab == TabBarView.TAB_CONSOLE ? VISIBLE : GONE
+                isConsole ? VISIBLE : GONE
         );
         if (tab != TabBarView.TAB_CONSOLE) {
             promptInput.clearFocus();
@@ -894,6 +1027,11 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     }
 
     @Override
+    public void onTarkhContextChanged(int tokens) {
+        listener.onTarkhContextChanged(tokens);
+    }
+
+    @Override
     public void onSmartCompactionChanged(boolean enabled) {
         listener.onSmartCompactionChanged(enabled);
     }
@@ -953,7 +1091,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             Runnable secondary
     ) {
         bootPanel.setVisibility(VISIBLE);
-        bootKicker.setText(kicker.toUpperCase(Locale.getDefault()));
+        bootKicker.setText(kicker);
         bootTitle.setText(title);
         bootBody.setText(body);
         bootActions.removeAllViews();
@@ -964,12 +1102,12 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             );
             first.setEnabled(primary != null);
             first.setAlpha(primary == null ? 0.68f : 1f);
-            bootActions.addView(first);
+            bootActions.addView(first, matchWidth());
         }
         if (secondaryLabel != null && secondary != null) {
             TextView second = style.outlinedButton(secondaryLabel, p.accent, secondary);
-            LinearLayout.LayoutParams lp = wrap();
-            lp.leftMargin = style.dp(9);
+            LinearLayout.LayoutParams lp = matchWidth();
+            lp.topMargin = style.dp(8);
             bootActions.addView(second, lp);
         }
         updateEmptyState();
@@ -998,7 +1136,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     /** Enables only interactions the current boot state can actually honour. */
     public void setComposerAvailability(boolean available, boolean willWarm) {
         composerAvailable = available;
-        composerWillWarm = available && willWarm;
         updateSendAffordance();
     }
 
@@ -1024,25 +1161,39 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             default -> p.accentAlt;
         };
         String phase = switch (safe.phase) {
-            case PLANNING -> t("ПЛАНИРУЮ", "PLANNING");
-            case PLANNED -> t("ЖДЁТ РЕШЕНИЯ", "AWAITING DECISION");
-            case EXECUTING -> t("ВЫПОЛНЯЮ", "EXECUTING");
-            case UNVERIFIED -> t("ТРЕБУЕТ ПРОВЕРКИ", "NEEDS VERIFICATION");
-            case BLOCKED -> t("ЗАБЛОКИРОВАН", "BLOCKED");
-            case COMPLETE -> t("ГОТОВО", "COMPLETE");
-            case CANCELLED -> t("ОТМЕНЁН", "CANCELLED");
+            case PLANNING -> t("Планирую", "Planning");
+            case PLANNED -> t("Ждёт решения", "Awaiting decision");
+            case EXECUTING -> t("Выполняю", "Executing");
+            case UNVERIFIED -> t("Требует проверки", "Needs verification");
+            case BLOCKED -> t("Заблокирован", "Blocked");
+            case COMPLETE -> t("Готово", "Complete");
+            case CANCELLED -> t("Отменён", "Cancelled");
             case IDLE -> "";
         };
         String progress = safe.items.isEmpty()
                 ? ""
                 : " · " + safe.verifiedCount() + "/" + safe.items.size();
-        planStatusLabel.setText("PLAN // " + phase + progress);
+        planStatusLabel.setText(t("План · ", "Plan · ") + phase + progress);
         planStatusLabel.setTextColor(color);
         String current = safe.currentItem();
         planCurrentLabel.setText(current.isBlank() ? safe.goal : current);
-        planCurrentLabel.setTextColor(color);
+        planCurrentLabel.setTextColor(p.textSecondary);
+        planCard.setBackground(style.pressable(
+                p.fill(color, 0.08f, 0xFF),
+                p.fill(color, 0.16f, 0xFF),
+                Palette.withAlpha(color, 0x77),
+                7
+        ));
+        if (safe.items.isEmpty()) {
+            planProgressMeter.setVisibility(GONE);
+        } else {
+            planProgressMeter.setVisibility(VISIBLE);
+            int percent = Math.round(100f * safe.verifiedCount() / safe.items.size());
+            planProgressMeter.setProgress(percent, color);
+        }
         planRow.setContentDescription(planStatusLabel.getText() + ". " + planCurrentLabel.getText());
-        planRow.setOnClickListener(ignored -> {
+        planCard.setOnClickListener(ignored -> {
+            style.hapticTick(planCard);
             StringBuilder detail = new StringBuilder(safe.goal);
             for (PlanLedger.Item item : safe.items) {
                 detail.append("\n\n").append(item.step).append(". ").append(item.text)
@@ -1063,8 +1214,13 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                         .append(String.join("\n", item.evidenceIds));
             }
             if (!safe.reason.isBlank()) detail.append("\n\n").append(safe.reason);
-            new android.app.AlertDialog.Builder(getContext()).setTitle("PLAN")
-                    .setMessage(detail.toString()).setPositiveButton(android.R.string.ok, null).show();
+            DeckDialogs.show(
+                    new android.app.AlertDialog.Builder(getContext())
+                            .setTitle(t("План · ", "Plan · ") + phase + progress)
+                            .setMessage(detail.toString())
+                            .setPositiveButton(android.R.string.ok, null),
+                    style
+            );
         });
         planRow.setVisibility(activeTab() == TabBarView.TAB_CONSOLE ? VISIBLE : GONE);
     }
@@ -1096,6 +1252,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             contextLabelBusy = contextLabelShort = "CTX —";
             compactContextAction.setVisibility(GONE);
             newSessionAction.setVisibility(GONE);
+            contextMeter.setVisibility(GONE);
             refreshContextLabel();
             contextRow.setVisibility(activeTab() == TabBarView.TAB_CONSOLE ? VISIBLE : GONE);
             return;
@@ -1110,9 +1267,12 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         contextLabelShort = "CTX " + (usage.estimated ? "≈" : "") + usage.percent + "%";
         contextLabelBusy = contextLabelShort + " · " + usage.tokens + "/" + usage.contextWindow;
         refreshContextLabel();
+        int meterColor = usage.percent >= 85 ? p.errorText : usage.percent >= 70 ? p.warn : p.accent;
         contextLabel.setTextColor(
                 usage.percent >= 85 ? p.errorText : usage.percent >= 70 ? p.warn : p.muted
         );
+        contextMeter.setProgress(usage.percent, meterColor);
+        contextMeter.setVisibility(VISIBLE);
         boolean suggest = usage.percent >= 60 && canManage;
         compactContextAction.setText(compacting
                 ? t("Сжимаю…", "Compacting…")
@@ -1160,7 +1320,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         lastWrittenPath = "";
         for (ConsoleEntry entry : restored) renderEntry(entry, false);
         updateEmptyState();
-        scrollToEnd();
+        restoreEndOnLayout = !restored.isEmpty() && (!streamScroll.isLaidOut() || !streamScroll.isShown());
+        if (!restoreEndOnLayout) scrollToEnd();
     }
 
     /** One replaceable, unsaved line for routine core progress; null or blank hides it. */
@@ -1366,7 +1527,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     private void attachBlock(View block, boolean animate) {
         LinearLayout.LayoutParams lp = matchWidth();
-        lp.bottomMargin = style.dp(20);
+        lp.bottomMargin = style.dp(12);
         stream.addView(block, lp);
         if (!animate || !style.animationsEnabled()) return;
         block.setAlpha(0f);
@@ -1425,9 +1586,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private View userBubble(String text) {
         TextView bubble = style.body(text);
         bubble.setBackground(bubbleBackground());
-        bubble.setPadding(style.dp(16), style.dp(13), style.dp(16), style.dp(13));
+        bubble.setPadding(style.dp(16), style.dp(12), style.dp(16), style.dp(12));
         bubble.setMaxWidth(Math.round(
-                getResources().getDisplayMetrics().widthPixels * 0.82f - style.dpf(44)
+                getResources().getDisplayMetrics().widthPixels * 0.84f - style.dpf(16)
         ));
         bubble.setTextIsSelectable(true);
         bubble.setOnClickListener(view -> showPromptMenu(view, text));
@@ -1442,12 +1603,27 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         return row;
     }
 
-    private android.graphics.drawable.GradientDrawable bubbleBackground() {
-        android.graphics.drawable.GradientDrawable drawable =
-                new android.graphics.drawable.GradientDrawable();
-        drawable.setColor(p.panel);
-        float large = style.dpf(12);
-        float small = style.dpf(3);
+    private StateListDrawable bubbleBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.setEnterFadeDuration(160);
+        states.setExitFadeDuration(160);
+        states.addState(
+                new int[]{android.R.attr.state_pressed},
+                bubbleShape(p.fill(p.accent, 0.14f, 0xFF), p.accent)
+        );
+        states.addState(
+                new int[0],
+                bubbleShape(p.fill(p.accent, 0.10f, 0xFF), p.fill(p.accent, 0.10f, 0xFF))
+        );
+        return states;
+    }
+
+    private GradientDrawable bubbleShape(int fill, int stroke) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setStroke(style.dp(1), stroke);
+        float large = style.dpf(18);
+        float small = style.dpf(6);
         drawable.setCornerRadii(new float[]{
                 large, large, large, large, small, small, large, large
         });
@@ -1500,21 +1676,37 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     private TextView proseView(String markdown) {
         MarkdownBlocks.Inline inline = MarkdownBlocks.inline(markdown);
-        SpannableString value = highlightPaths(inline.text);
+        SpannableString value = highlightPaths(inline.text, inline.spans);
+        int codeBg = p.surfaceTint(p.accent, 0.12f);
+        int quoteMargin = style.dp(12);
         for (MarkdownBlocks.Span span : inline.spans) {
             switch (span.kind) {
                 case BOLD -> value.setSpan(new StyleSpan(Typeface.BOLD),
                         span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                case ITALIC -> value.setSpan(new StyleSpan(Typeface.ITALIC),
+                        span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                case STRIKE -> value.setSpan(new StrikethroughSpan(),
+                        span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 case HEADING -> {
                     value.setSpan(new StyleSpan(Typeface.BOLD),
                             span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    value.setSpan(new RelativeSizeSpan(1.12f),
+                    value.setSpan(new RelativeSizeSpan(1.14f),
+                            span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                case QUOTE -> {
+                    value.setSpan(new LeadingMarginSpan.Standard(quoteMargin),
+                            span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    value.setSpan(new ForegroundColorSpan(p.textSecondary),
+                            span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    value.setSpan(new StyleSpan(Typeface.ITALIC),
                             span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
                 case CODE -> {
                     value.setSpan(new TypefaceSpan("monospace"),
                             span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                     value.setSpan(new ForegroundColorSpan(p.accent),
+                            span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    value.setSpan(new BackgroundColorSpan(codeBg),
                             span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
             }
@@ -1528,29 +1720,60 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private View codeBlock(String language, String code) {
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(style.round(p.panel, 8));
-        box.setPadding(style.dp(12), style.dp(6), style.dp(12), style.dp(10));
+        box.setBackground(style.outlined(p.panel, p.stroke, 8));
+        box.setPadding(style.dp(1), style.dp(1), style.dp(1), style.dp(1));
 
         LinearLayout header = new LinearLayout(getContext());
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = style.monoLabel(language.isEmpty() ? "code" : language, p.muted);
+        header.setPadding(style.dp(12), 0, style.dp(4), 0);
+        int lineCount = code.isEmpty() ? 0 : code.split("\n", -1).length;
+        String title = (language.isEmpty() ? "code" : language)
+                + (lineCount > 1 ? " · " + lineCount : "");
+        TextView label = style.monoLabel(title, p.muted);
         header.addView(label, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ));
-        TextView copy = style.inlineAction(t("Копировать", "Copy"), p.accent,
-                () -> copyToClipboard(code));
+        String copyLabel = t("Копировать", "Copy");
+        String copiedLabel = t("✓ Скопировано", "✓ Copied");
+        TextView copy = style.inlineAction(copyLabel, p.accent, () -> { });
         copy.setContentDescription(t("Копировать код", "Copy code"));
         copy.setMinHeight(style.dp(48));
         copy.setGravity(Gravity.CENTER_VERTICAL);
+        style.clickable(copy, () -> {
+            style.hapticTick(copy);
+            copyToClipboard(code);
+            copy.setText(copiedLabel);
+            copy.setTextColor(p.ok);
+            copy.postDelayed(() -> {
+                copy.setText(copyLabel);
+                copy.setTextColor(p.accent);
+            }, 1_600L);
+        });
         header.addView(copy);
         box.addView(header, matchWidth());
 
+        box.addView(divider(), dividerLp());
+
+        GradientDrawable codeBodyBg = new GradientDrawable();
+        codeBodyBg.setColor(p.background);
+        float bottomR = style.dpf(7);
+        codeBodyBg.setCornerRadii(new float[]{0f, 0f, 0f, 0f, bottomR, bottomR, bottomR, bottomR});
+
         TextView body = style.monoAt(code, 12.5f, p.text, false);
+        body.setTypeface(style.monoTypeface());
+        body.setLetterSpacing(0f);
+        body.setLineSpacing(0f, 1.14f);
         body.setHorizontallyScrolling(true);
         body.setTextIsSelectable(true);
+        body.setPadding(style.dp(12), style.dp(11), style.dp(14), style.dp(12));
+
         HorizontalScrollView scroller = new HorizontalScrollView(getContext());
-        scroller.setHorizontalScrollBarEnabled(false);
+        scroller.setBackground(codeBodyBg);
+        scroller.setHorizontalScrollBarEnabled(true);
+        scroller.setScrollbarFadingEnabled(true);
+        scroller.setHorizontalFadingEdgeEnabled(true);
+        scroller.setFadingEdgeLength(style.dp(24));
         scroller.addView(body);
         box.addView(scroller, matchWidth());
         return box;
@@ -1561,21 +1784,34 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         footer.setOrientation(LinearLayout.VERTICAL);
         LinearLayout actions = chipRow();
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        TextView rate = style.monoAt("", 10f, p.accent, true);
-        rate.setSingleLine(true);
-        rate.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout rateWrap = new LinearLayout(getContext());
+        rateWrap.setOrientation(LinearLayout.HORIZONTAL);
+        rateWrap.setGravity(Gravity.CENTER_VERTICAL);
         if (entry.hasExactSpeed()) {
             GenerationSpeed speed = GenerationSpeed.exact(entry.tokensPerSecond, entry.outputTokens);
-            rate.setText(speed.label(language.locale, language).toUpperCase(Locale.getDefault()));
+            TextView rate = style.caption(speed.label(language.locale, language));
+            rate.setSingleLine(true);
+            rate.setEllipsize(TextUtils.TruncateAt.END);
             rate.setContentDescription(speed.contentDescription(language.locale, language));
+            rateWrap.addView(rate, wrap());
         } else {
-            rate.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            rateWrap.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
-        actions.addView(rate, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        actions.addView(answerAction(R.drawable.ic_copy, t("Копировать ответ", "Copy answer"),
-                () -> copyToClipboard(entry.text)));
+        actions.addView(rateWrap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ImageButton copyBtn = answerAction(R.drawable.ic_copy, t("Копировать ответ", "Copy answer"),
+                () -> { });
+        style.clickable(copyBtn, () -> {
+            style.hapticTick(copyBtn);
+            copyToClipboard(entry.text);
+            copyBtn.setImageTintList(ColorStateList.valueOf(p.ok));
+            copyBtn.postDelayed(() -> copyBtn.setImageTintList(ColorStateList.valueOf(p.muted)), 1_400L);
+        });
+        actions.addView(copyBtn);
         actions.addView(answerAction(R.drawable.ic_share, t("Поделиться ответом", "Share answer"),
-                () -> share(entry.text)));
+                () -> {
+                    style.hapticTick(actions);
+                    share(entry.text);
+                }));
         footer.addView(actions, matchWidth());
 
         String written = lastWrittenPath;
@@ -1632,7 +1868,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         row.setOrientation(LinearLayout.HORIZONTAL);
 
         View stripe = new View(getContext());
-        stripe.setBackgroundColor(stripeColor);
+        stripe.setBackground(style.leftStripe(stripeColor, 8));
         LinearLayout.LayoutParams stripeLp = new LinearLayout.LayoutParams(
                 style.dp(3), ViewGroup.LayoutParams.MATCH_PARENT
         );
@@ -1649,17 +1885,24 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         return row;
     }
 
-    private SpannableString highlightPaths(String text) {
+    private SpannableString highlightPaths(String text, List<MarkdownBlocks.Span> existingSpans) {
         SpannableString value = new SpannableString(text);
         Matcher matcher = PATH_LIKE.matcher(text);
         while (matcher.find()) {
-            value.setSpan(
-                    new TypefaceSpan("monospace"),
-                    matcher.start(), matcher.end(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-            );
+            int start = matcher.start();
+            int end = matcher.end();
+            boolean insideCode = false;
+            for (MarkdownBlocks.Span span : existingSpans) {
+                if (span.kind == MarkdownBlocks.SpanKind.CODE
+                        && start < span.end && end > span.start) {
+                    insideCode = true;
+                    break;
+                }
+            }
+            if (insideCode) continue;
             value.setSpan(
                     new ForegroundColorSpan(p.accent),
-                    matcher.start(), matcher.end(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
             );
         }
         return value;
@@ -1984,6 +2227,40 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         protected void onDraw(Canvas canvas) {
             float radius = Math.min(getWidth(), getHeight()) / 2f;
             canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, radius, paint);
+        }
+    }
+
+    /** Slim rounded fill track for context usage and plan progress. */
+    private static final class ContextMeterView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int trackColor;
+        private int fillColor;
+        private int percent;
+
+        ContextMeterView(Context context, int trackColor, int fillColor) {
+            super(context);
+            this.trackColor = trackColor;
+            this.fillColor = fillColor;
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        void setProgress(int percent, int color) {
+            this.percent = Math.max(0, Math.min(100, percent));
+            this.fillColor = color;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float width = getWidth();
+            float height = getHeight();
+            float radius = height / 2f;
+            paint.setColor(trackColor);
+            canvas.drawRoundRect(0f, 0f, width, height, radius, radius, paint);
+            if (percent <= 0) return;
+            float fillWidth = Math.max(height, width * percent / 100f);
+            paint.setColor(fillColor);
+            canvas.drawRoundRect(0f, 0f, Math.min(width, fillWidth), height, radius, radius, paint);
         }
     }
 }

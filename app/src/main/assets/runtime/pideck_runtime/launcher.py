@@ -57,16 +57,20 @@ from .common import (
     terminate_exact,
 )
 from .model_store import (
+    adaptive_reasoning_budget_enabled,
     adaptive_thinking_enabled,
-    stable_tool_choice_prefix,
     cross_session_prefix,
-    slot_snapshots,
+    deep_reasoning_budget,
     ensure_pi_compaction_settings,
     install_private,
     model_by_id,
+    pi_advertised_context_window,
+    slot_snapshots,
+    stable_tool_choice_prefix,
     verify_private,
 )
 from .server_supervisor import (
+    PI_MODELS,
     adopt_external_server,
     read_server_status,
     server_daemon,
@@ -126,9 +130,16 @@ def agent_once(request: dict[str, Any]) -> dict[str, Any]:
     session_id = request.get("sessionId")
     if session_id is not None:
         require_session_id({"sessionId": session_id})
-    model = model_by_id(model_id)
+    model = model_by_id(model_id, request)
+    if model["runtime"]["serverFlavor"] == "tarkh" and PI_MODELS.is_file():
+        try:
+            provider = read_json(PI_MODELS)["providers"]["pideck"]["models"][0]
+            if provider["id"] != model_id or provider["contextWindow"] != pi_advertised_context_window(model):
+                raise ValueError
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise PiDeckError("INVALID_CONTEXT", "Stale Tarkh profile") from error
     ensure_pi_compaction_settings(model)
-    if not LOCAL_CACHE_EXTENSION.is_file():
+    if model["runtime"]["serverFlavor"] != "tarkh" and not LOCAL_CACHE_EXTENSION.is_file():
         raise PiDeckError(
             "LOCAL_CACHE_EXTENSION_MISSING",
             "Local prompt-cache extension is not installed",
@@ -206,7 +217,10 @@ def agent_once(request: dict[str, Any]) -> dict[str, Any]:
         str(BASE / "sessions"),
         "--approve",
         "--offline",
-        "--no-extensions",
+        "--no-extensions", "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
         "--extension",
         str(ADAPTIVE_THINKING_EXTENSION),
         "--extension",
@@ -227,9 +241,9 @@ def agent_once(request: dict[str, Any]) -> dict[str, Any]:
         str(TOOL_ROUTER_EXTENSION),
         "--extension",
         str(PLAN_LEDGER_EXTENSION),
-        "--extension",
-        str(LOCAL_CACHE_EXTENSION),
     ]
+    if model["runtime"]["serverFlavor"] != "tarkh":
+        arguments.extend(["--extension", str(LOCAL_CACHE_EXTENSION)])
     persist_system_prompt(system_prompt_path, system_prompt_content)
     if session_id:
         arguments.extend(["--session-id", str(session_id)])
@@ -239,9 +253,14 @@ def agent_once(request: dict[str, Any]) -> dict[str, Any]:
     environment["PI_CODING_AGENT_SESSION_DIR"] = str(BASE / "sessions")
     environment["PIDECK_ACCESS_PROFILE"] = profile
     environment["PIDECK_AGENT_MODE"] = agent_mode
+    environment["PIDECK_REAL_CONTEXT_WINDOW"] = str(model["runtime"]["recommendedContext"])
     environment["PIDECK_ADAPTIVE_THINKING"] = (
         "1" if adaptive_thinking_enabled(model) else "0"
     )
+    environment["PIDECK_ADAPTIVE_REASONING_BUDGET"] = (
+        "1" if adaptive_reasoning_budget_enabled(model) else "0"
+    )
+    environment["PIDECK_DEEP_REASONING_BUDGET"] = str(deep_reasoning_budget(model))
     environment["PIDECK_STABLE_TOOL_CHOICE_PREFIX"] = (
         "1" if stable_tool_choice_prefix(model) else "0"
     )
@@ -540,12 +559,27 @@ def archive_session(request: dict[str, Any]) -> dict[str, Any]:
     return {"state": "READY", "archivedEntries": len(matches), "archive": str(archive)}
 
 
+def _archived_session_count() -> int:
+    # An archive batch is a directory containing the moved session entries.
+    # Never walk links or open archived transcripts during a list operation.
+    archive = BASE / "session-archive"
+    try:
+        if archive.is_symlink():
+            return -1
+        if not archive.exists():
+            return 0
+        return sum(1 for batch in archive.iterdir() if not batch.is_symlink() and batch.is_dir()
+                   for _ in batch.iterdir())
+    except OSError:
+        return -1
+
+
 def list_sessions() -> dict[str, Any]:
     """What is on disk under ~/.pideck/sessions, newest first."""
     source = BASE / "sessions"
     if not source.is_dir():
         return {
-            "state": "READY", "sessions": [], "count": 0,
+            "state": "READY", "sessions": [], "count": 0, "archivedCount": _archived_session_count(),
             "totalBytes": 0, "totalBytesPartial": False,
         }
 
@@ -582,6 +616,7 @@ def list_sessions() -> dict[str, Any]:
         "state": "READY",
         "sessions": sessions,
         "count": len(entries),
+        "archivedCount": _archived_session_count(),
         "totalBytes": total_bytes,
         "totalBytesPartial": total_bytes_partial,
     }
@@ -831,6 +866,18 @@ def dispatch(command: str) -> dict[str, Any]:
         return result_ok(**start_server(read_stdin_json()))
     if command == "server-adopt":
         return result_ok(**adopt_external_server(read_stdin_json()))
+    if command == "server-adopt-and-bridge":
+        request = read_stdin_json()
+        server_payload = request.get("server")
+        bridge_payload = request.get("bridge")
+        if not isinstance(server_payload, dict) or not isinstance(bridge_payload, dict):
+            raise PiDeckError(
+                "MALFORMED_REQUEST",
+                "server-adopt-and-bridge requires server and bridge objects",
+            )
+        adopted = adopt_external_server(server_payload, bridge_payload)
+        bridged = bootstrap_bridge(bridge_payload)
+        return result_ok(server=adopted, **bridged)
     if command == "server-stop":
         return result_ok(**stop_server())
     if command == "server-status":

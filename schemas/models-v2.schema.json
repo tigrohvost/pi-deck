@@ -22,6 +22,18 @@
         "id", "title", "tier", "status", "note", "license", "source",
         "artifact", "runtime", "sampling", "agent", "memory", "benchmark"
       ],
+      "allOf": [{
+        "if": {"properties": {"runtime": {"properties": {"serverFlavor": {"const": "tarkh"}}}}},
+        "then": {"properties": {
+          "id": {"const": "qwen4-tarkh"}, "status": {"const": "CANDIDATE"},
+          "artifact": {"const": {"file":"Qwen4-35B-A3B-Tarkh-v2-M.tarkh","bytes":8544550912,"sha256":"40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"}},
+          "runtime": {"properties": {"minimumLlamaCppVersion":{"const":"tarkh-2.4.2"},"serverArgs":{"const":[]},"recommendedContext":{"const":16384},"maximumTestedContext":{"const":16384},"parallelSlots":{"const":1}}}
+        }},
+        "else": {"properties": {
+          "id": {"not": {"const": "qwen4-tarkh"}},
+          "artifact": {"properties":{"file":{"pattern":"\\.gguf$"}}}
+        }}
+      }],
       "properties": {
         "id": {
           "type": "string",
@@ -104,7 +116,7 @@
           "properties": {
             "file": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.gguf$"
+              "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]*\\.gguf|Qwen4-35B-A3B-Tarkh-v2-M\\.tarkh)$"
             },
             "bytes": {"type": "integer", "minimum": 1},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
@@ -120,7 +132,7 @@
             "speculative"
           ],
           "properties": {
-            "serverFlavor": {"enum": ["stock", "nanbeige42", "k2horizon", "prism"]},
+            "serverFlavor": {"enum": ["stock", "nanbeige42", "k2horizon", "prism", "tarkh"]},
             "minimumLlamaCppVersion": {"type": "string", "minLength": 1},
             "recommendedContext": {"type": "integer", "minimum": 512},
             "maximumTestedContext": {"type": "integer", "minimum": 512},

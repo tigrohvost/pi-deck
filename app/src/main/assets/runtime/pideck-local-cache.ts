@@ -9,20 +9,116 @@
  */
 
 import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { join } from "node:path";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /** Rendered markers where a user turn begins; the system+tools prefix ends right before one. */
 const USER_TURN_MARKERS = [
 	"<|im_start|>user",
 	"<|start_header_id|>user",
 	"<start_of_turn>user",
+	"<|turn>user",
 	"<|start_of_role|>user",
+	"<|user|>",
+	"<｜User｜>",
 	"[INST]",
 ];
 const SLOT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_SLOT_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Compact replacements for Pi's verbose built-in tool descriptions. Applied before
+ * promptContract() and warmPrefixSnapshot() so cached prefixes match the sent schema,
+ * removing duplicate hints and inaccurate hosted limits (50 KiB / images).
+ */
+const COMPACT_BUILTIN_TOOL_DESCRIPTIONS: Record<string, string> = {
+	read: "Read text by relative or absolute path. Lines start at offset (1-based), up to limit lines.",
+	bash: "Run a workspace command with bounded output. Prefer dedicated tools.",
+	write: "Create or overwrite a file, creating parent directories.",
+	edit: "Replace unique non-overlapping text spans in the original file.",
+};
+
+// Pi 1.12.0 shares these parameter descriptions with our approval-gated wrappers.
+// Strip only known boilerplate. Leave types, required fields, constraints and new hints intact.
+const REDUNDANT_HINTS = new Set([
+	"Path to the file to read (relative or absolute)",
+	"Line number to start reading from (1-indexed)",
+	"Maximum number of lines to read",
+	"Bash command to execute",
+	"Path to the file to write (relative or absolute)",
+	"Content to write to the file",
+]);
+
+function compactParameters(parameters: unknown): unknown {
+	if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return parameters;
+	const properties = field(parameters, "properties");
+	if (!properties || typeof properties !== "object" || Array.isArray(properties)) return parameters;
+	let compact: Record<string, unknown> | undefined;
+	for (const [key, property] of Object.entries(properties)) {
+		const hint = field(property, "description");
+		if (hint === "Timeout in seconds (optional, no default timeout)") {
+			compact ??= { ...properties };
+			compact[key] = { ...property, description: "Seconds (default 60)" };
+			continue;
+		}
+		if (typeof hint !== "string" || !REDUNDANT_HINTS.has(hint)) continue;
+		const { description: _description, ...schema } = property;
+		compact ??= { ...properties };
+		compact[key] = schema;
+	}
+	return compact ? { ...parameters, properties: compact } : parameters;
+}
+
+export function compactBuiltinTools(payload: Record<string, unknown>): Record<string, unknown> {
+	if (!Array.isArray(payload.tools) || payload.tools.length === 0) return payload;
+	let changed = false;
+	const tools = payload.tools.map((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+		const tool = entry as Record<string, unknown>;
+		if (tool.type !== "function" || typeof tool.function !== "object" || tool.function === null) {
+			return entry;
+		}
+		const fn = tool.function as Record<string, unknown>;
+		const name = typeof fn.name === "string" ? fn.name : "";
+		const builtin = Object.hasOwn(COMPACT_BUILTIN_TOOL_DESCRIPTIONS, name);
+		if (!builtin && name !== "pideck_write" && name !== "pideck_bash") return entry;
+		const description = builtin && typeof fn.description === "string" && fn.description.length > 120
+			? COMPACT_BUILTIN_TOOL_DESCRIPTIONS[name] : fn.description;
+		// Keep range hints when an unfamiliar read description doesn't explain the units.
+		const parameters = name === "read" && description !== COMPACT_BUILTIN_TOOL_DESCRIPTIONS.read
+			? fn.parameters : compactParameters(fn.parameters);
+		if (description === fn.description && parameters === fn.parameters) return entry;
+		changed = true;
+		return { ...tool, function: { ...fn, description, parameters } };
+	});
+	return changed ? { ...payload, tools } : payload;
+}
+
+function rememberLastSnapshot(modelSha: string, filename: string): void {
+	const base = process.env.PIDECK_HOME;
+	if (!base || !modelSha || !filename) return;
+	try {
+		mkdirSync(base, { recursive: true, mode: 0o700 });
+		const target = join(base, "last-slot-snapshot.json");
+		const tmp = `${target}.tmp-${process.pid}`;
+		const data = JSON.stringify({
+			schemaVersion: 1,
+			modelSha,
+			agentMode: process.env.PIDECK_AGENT_MODE ?? "",
+			accessProfile: process.env.PIDECK_ACCESS_PROFILE ?? "",
+			filename,
+			updatedAtMs: Date.now(),
+		});
+		writeFileSync(tmp, data, { encoding: "utf8", mode: 0o600 });
+		chmodSync(tmp, 0o600);
+		renameSync(tmp, target);
+	} catch {
+		// Best-effort hint for eager post-startup restore; never blocks inference.
+	}
+}
 
 /**
  * The rendered text two prompts with different user messages share, cut before the user-turn
@@ -53,6 +149,37 @@ export type SlotResponse = { status: number; json: unknown };
 export type SlotClient = { post(path: string, body: unknown): Promise<SlotResponse> };
 export type SnapshotOutcome = "restored" | "saved" | "warmed" | "unsupported" | "failed";
 
+type StartupRestore = { baseUrl: string; filename: string; response: SlotResponse };
+
+/** Only the provider hook knows the exact contract. Start the disk read early, then let
+ * that hook check the name and consume the result once before using the single slot. */
+async function restoreAtStartup(
+	context: ExtensionContext,
+	modelSha: string,
+	signal: AbortSignal,
+): Promise<StartupRestore | undefined> {
+	const base = process.env.PIDECK_HOME;
+	const model = context?.model;
+	if (!base || !modelSha || !model) return;
+	const path = join(base, "last-slot-snapshot.json");
+	const stat = lstatSync(path);
+	if (!stat.isFile() || stat.size > 4096) return;
+	const hint = JSON.parse(readFileSync(path, "utf8"));
+	const filename = hint?.filename;
+	if (hint?.schemaVersion !== 1 || hint.modelSha !== modelSha
+		|| hint.agentMode !== process.env.PIDECK_AGENT_MODE
+		|| hint.accessProfile !== process.env.PIDECK_ACCESS_PROFILE
+		|| typeof filename !== "string"
+		|| !/^pideck-[A-Za-z0-9._-]{1,64}-[0-9a-f]{24}\.bin$/u.test(filename)
+		|| !filename.startsWith(`pideck-${model.id.slice(0, 64)}-`)) return;
+	const auth = await context.modelRegistry.getApiKeyAndHeaders(model);
+	if (!auth.ok || !auth.apiKey) return;
+	const client = loopbackSlotClient(model.baseUrl, auth.apiKey, signal);
+	if (!client) return;
+	const response = await client.post("/slots/0?action=restore", { filename });
+	return { baseUrl: model.baseUrl, filename, response };
+}
+
 function field(value: unknown, key: string): unknown {
 	return typeof value === "object" && value !== null ? (value as Record<string, unknown>)[key] : undefined;
 }
@@ -68,8 +195,9 @@ export async function warmPrefixSnapshot(
 	payload: Record<string, unknown>,
 	name: string,
 	allowSave: boolean,
+	startupResponse?: SlotResponse,
 ): Promise<SnapshotOutcome> {
-	const restored = await client.post("/slots/0?action=restore", { filename: name });
+	const restored = startupResponse ?? await client.post("/slots/0?action=restore", { filename: name });
 	const count = field(restored.json, "n_restored");
 	if (restored.status === 200 && typeof count === "number" && count > 0) return "restored";
 	if (restored.status === 501) return "unsupported";
@@ -193,6 +321,9 @@ const GENERATION_ONLY_FIELDS = new Set([
 	"t_max_predict_ms",
 	"timings_per_token",
 	"return_progress",
+	"reasoning_budget_tokens",
+	"reasoning_budget",
+	"reasoning_budget_message",
 	"user",
 	"metadata",
 	"store",
@@ -258,7 +389,16 @@ export default function pideckLocalCache(pi: ExtensionAPI) {
 	let previousContract: string | undefined;
 	let previousSystem: string | undefined;
 	let sessionStarted = false;
-	pi.on("session_start", () => {
+	let firstStart = true;
+	let startup: Promise<StartupRestore | undefined> | undefined;
+	const cancelStartup = new AbortController();
+	pi.on("session_start", (_event, context) => {
+		// Later session switches may have a valuable live checkpoint. Leave it alone.
+		if (firstStart && slotSnapshots) {
+			const signal = AbortSignal.any([cancelStartup.signal, AbortSignal.timeout(15_000)]);
+			startup = restoreAtStartup(context, modelSha, signal).catch(() => undefined);
+		}
+		firstStart = false;
 		previousMessages = undefined;
 		sessionStarted = true;
 		if (!crossSessionPrefix) {
@@ -268,6 +408,18 @@ export default function pideckLocalCache(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_provider_request", async (event, context) => {
+		// Even a different prompt must wait for the earlier restore to finish. An
+		// independent background writer could otherwise overwrite a freshly warmed slot.
+		let early: StartupRestore | undefined;
+		if (startup) {
+			const signal = context?.signal;
+			const cancel = () => cancelStartup.abort();
+			if (signal?.aborted) cancel();
+			signal?.addEventListener("abort", cancel, { once: true });
+			early = await startup;
+			signal?.removeEventListener("abort", cancel);
+			startup = undefined;
+		}
 		if (
 			typeof event.payload !== "object"
 			|| event.payload === null
@@ -275,7 +427,7 @@ export default function pideckLocalCache(pi: ExtensionAPI) {
 		) {
 			return undefined;
 		}
-		const payload = event.payload as Record<string, unknown>;
+		const payload = compactBuiltinTools(event.payload as Record<string, unknown>);
 		const messages = Array.isArray(payload.messages) ? payload.messages : undefined;
 		let messageSignatures: string[] | undefined;
 		let contract: string | undefined;
@@ -327,8 +479,11 @@ export default function pideckLocalCache(pi: ExtensionAPI) {
 					snapshotsUnavailable = true;
 				} else {
 					const name = snapshotName(String(payload.model ?? ""), modelSha, contract, leadingSystem);
-					const outcome = await warmPrefixSnapshot(client, payload, name, firstOfSession && !cachePrompt);
+					const match = early?.filename === name && early.baseUrl === model?.baseUrl;
+					const outcome = await warmPrefixSnapshot(client, payload, name, firstOfSession && !cachePrompt,
+						match ? early.response : undefined);
 					if (outcome === "restored" || outcome === "saved" || outcome === "warmed") cachePrompt = true;
+					if (!match && (outcome === "restored" || outcome === "saved")) rememberLastSnapshot(modelSha, name);
 					if (outcome === "unsupported") snapshotsUnavailable = true;
 				}
 			} catch {

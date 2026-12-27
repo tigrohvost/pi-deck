@@ -34,7 +34,7 @@ assert.equal((await stat(artifact)).size, model.artifact.bytes);
 assert.equal(await sha256(artifact), model.artifact.sha256, "model is not the pinned GGUF");
 const piPackage = join(resolve(modules), "@earendil-works/pi-coding-agent/package.json");
 const piVersion = JSON.parse(await readFile(piPackage, "utf8")).version;
-assert.equal(piVersion, "0.82.1", "use PI//DECK's pinned Pi package");
+assert.equal(piVersion, "1.12.0", "use PI//DECK's pinned Pi package");
 const requirePi = createRequire(piPackage);
 const { createJiti } = requirePi("jiti");
 const extensionPath = join(root, "app/src/main/assets/runtime/pideck-local-cache.ts");

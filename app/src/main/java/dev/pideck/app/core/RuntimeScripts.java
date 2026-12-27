@@ -8,7 +8,7 @@ import java.util.List;
 
 /** Small bootstrap scripts and argument arrays; operational logic lives in versioned Python. */
 public final class RuntimeScripts {
-    private static final int RUNTIME_CONTRACT_VERSION = 60;
+    private static final int RUNTIME_CONTRACT_VERSION = 65;
 
     private RuntimeScripts() {
     }
@@ -49,10 +49,10 @@ public final class RuntimeScripts {
                 && result.optInt("runtimeContractVersion", -1) == RUNTIME_CONTRACT_VERSION
                 && result.optBoolean("layoutReady", false)
                 && result.optBoolean("versionsCompatible", false)
-                && "0.82.1".equals(result.optString("piVersion"))
+                && "1.12.0".equals(result.optString("piVersion"))
                 && !result.isNull("nodeVersion")
                 && !result.isNull("pythonVersion")
-                && "b10092".equals(result.optString("llamaVersion"));
+                && "b13159".equals(result.optString("llamaVersion"));
     }
 
     /** An installed predecessor can receive new assets before it speaks the new contract. */

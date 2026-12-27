@@ -10,7 +10,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { extname } from "node:path";
+import { extname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const MUTATING_TOOLS = new Set([
@@ -46,9 +46,11 @@ const PYTHON_CHECK = [
 
 function bounded(text: string): string {
 	const lines = text.trim().split("\n").slice(0, MAX_ERROR_LINES).join("\n");
-	return Buffer.byteLength(lines, "utf8") <= MAX_ERROR_BYTES
-		? lines
-		: Buffer.from(lines, "utf8").subarray(0, MAX_ERROR_BYTES).toString("utf8");
+	const buf = Buffer.from(lines, "utf8");
+	if (buf.length <= MAX_ERROR_BYTES) return lines;
+	let end = MAX_ERROR_BYTES;
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+	return buf.subarray(0, end).toString("utf8");
 }
 
 /** Bounded stderr when the file fails to parse, undefined when clean or uncheckable. */
@@ -95,10 +97,22 @@ function syntaxError(path: string): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, context) => {
 		if (event.isError || !MUTATING_TOOLS.has(event.toolName)) return;
-		const path = (event.input as { path?: unknown } | undefined)?.path;
-		if (typeof path !== "string" || !existsSync(path)) return;
+		const rawPath = (event.input as { path?: unknown } | undefined)?.path;
+		if (typeof rawPath !== "string" || !rawPath.trim()) return;
+		const path = resolve(context?.cwd ?? process.cwd(), rawPath);
+		if (!existsSync(path)) return;
+		// pideck_replace_lines and pideck_edit_text already validate .py/.json/.js/.mjs/.cjs atomically before saving.
+		const details = event.details as { atomic?: unknown } | undefined;
+		const ext = extname(path).toLowerCase();
+		if (
+			details?.atomic === true
+			&& (event.toolName === "pideck_replace_lines" || event.toolName === "pideck_edit_text")
+			&& (ext === ".py" || ext === ".json" || ext === ".js" || ext === ".mjs" || ext === ".cjs")
+		) {
+			return;
+		}
 		const error = syntaxError(path);
 		if (!error) return;
 		return {

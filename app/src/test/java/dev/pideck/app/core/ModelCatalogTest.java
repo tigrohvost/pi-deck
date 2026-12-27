@@ -62,7 +62,7 @@ public class ModelCatalogTest {
         ModelSpec k2 = catalog.byId("k2-horizon-3.7b").orElseThrow();
         ModelSpec qwen = catalog.byId("qwen3.8-4b-distill").orElseThrow();
         assertEquals("k2horizon-35999d1-p2", k2.nativeRuntimeBuild());
-        assertEquals("b10092", qwen.nativeRuntimeBuild());
+        assertEquals("b13159", qwen.nativeRuntimeBuild());
         assertFalse(ModelCatalog.isRecommendable(k2));
         assertFalse(ModelCatalog.isRecommendable(qwen));
         CpuProfile cpu = CpuProfile.fromMaxFrequencies(new long[8]).forModel(k2);
@@ -129,7 +129,7 @@ public class ModelCatalogTest {
                 ministral.nativeServerLibraryName(),
                 NativeLlamaService.serverLibraryForFlavor(ministral.serverFlavor)
         );
-        assertEquals("b10092", ministral.nativeRuntimeBuild());
+        assertEquals("b13159", ministral.nativeRuntimeBuild());
 
         ModelSpec qwen38 = catalog.byId("qwen3.8-2b-distill").orElseThrow();
         assertEquals("empero-ai/Qwen3.8-2B-Distill-GGUF", qwen38.repo);
@@ -146,7 +146,7 @@ public class ModelCatalogTest {
                 qwen38.serverArgs
         );
         assertEquals("stock", qwen38.serverFlavor);
-        assertEquals("b10092", qwen38.nativeRuntimeBuild());
+        assertEquals("b13159", qwen38.nativeRuntimeBuild());
 
         ModelSpec granite = catalog.byId("granite-4.2-3b").orElseThrow();
         assertEquals("ibm-granite/granite-4.2-3b-GGUF", granite.repo);
@@ -163,7 +163,7 @@ public class ModelCatalogTest {
                 granite.serverArgs
         );
         assertEquals("stock", granite.serverFlavor);
-        assertEquals("b10092", granite.nativeRuntimeBuild());
+        assertEquals("b13159", granite.nativeRuntimeBuild());
 
         ModelSpec qad = catalog.byId("lfm2.5-2.6b-qad").orElseThrow();
         assertEquals("LiquidAI/LFM2.5-2.6B-GGUF", qad.repo);
@@ -181,7 +181,7 @@ public class ModelCatalogTest {
                 qad.serverArgs
         );
         assertEquals("stock", qad.serverFlavor);
-        assertEquals("b10092", qad.nativeRuntimeBuild());
+        assertEquals("b13159", qad.nativeRuntimeBuild());
 
         ModelSpec nanbeige = catalog.byId("nanbeige4.2-3b").orElseThrow();
         assertEquals("owao/Nanbeige4.2-3B-GGUF", nanbeige.repo);

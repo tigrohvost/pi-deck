@@ -62,4 +62,25 @@ public class MarkdownBlocksTest {
         assertTrue(MarkdownBlocks.parse("").isEmpty());
         assertTrue(MarkdownBlocks.parse("\n\n").isEmpty());
     }
+
+    @Test
+    public void italicStrikeAndQuotesAreParsedWithoutDisturbingMath() {
+        MarkdownBlocks.Inline inline = MarkdownBlocks.inline(
+                "> цитата с *акцентом* и ~~устаревшим~~\nформула 2 * 3 * 4 и foo_bar*baz"
+        );
+        assertEquals(
+                "цитата с акцентом и устаревшим\nформула 2 * 3 * 4 и foo_bar*baz",
+                inline.text
+        );
+        assertTrue(inline.spans.stream().anyMatch(span ->
+                span.kind == MarkdownBlocks.SpanKind.QUOTE
+                        && inline.text.substring(span.start, span.end)
+                        .equals("цитата с акцентом и устаревшим")));
+        assertTrue(inline.spans.stream().anyMatch(span ->
+                span.kind == MarkdownBlocks.SpanKind.ITALIC
+                        && inline.text.substring(span.start, span.end).equals("акцентом")));
+        assertTrue(inline.spans.stream().anyMatch(span ->
+                span.kind == MarkdownBlocks.SpanKind.STRIKE
+                        && inline.text.substring(span.start, span.end).equals("устаревшим")));
+    }
 }

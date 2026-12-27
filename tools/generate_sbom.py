@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a deterministic CycloneDX SBOM from the pinned Pi shrinkwrap."""
+"""Generate a deterministic CycloneDX SBOM from pinned Pi and its resolved npm dependencies."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import io
 import json
 import re
 import tarfile
@@ -119,9 +120,121 @@ def sidecar_component(metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def tarkh_component(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Describe the upstream APK and the extracted ELF separately."""
+    version = metadata["build"].removeprefix("tarkh-")
+    if (not re.fullmatch(r"tarkh-[0-9]+(?:[.][0-9]+)+", metadata["build"])
+            or not re.fullmatch(r"lib[A-Za-z0-9._-]+[.]so", metadata["file"])
+            or not re.fullmatch(r"[a-f0-9]{40}", metadata["commit"])
+            or not re.fullmatch(r"[a-f0-9]{64}", metadata["sha256"])
+            or not re.fullmatch(r"[a-f0-9]{64}", metadata["apkSha256"])
+            or not metadata["repository"].startswith("https://github.com/")
+            or not metadata["apkUrl"].startswith("https://github.com/")):
+        raise ValueError("Invalid Tarkh provenance")
+    ref = "pkg:generic/tarkh@" + version
+    return {
+        "type": "library", "name": "tarkh", "version": version,
+        "bom-ref": ref, "purl": ref,
+        "hashes": [{"alg": "SHA-256", "content": metadata["sha256"]}],
+        "externalReferences": [
+            {"type": "vcs", "url": metadata["repository"] + "#" + metadata["commit"]},
+            {"type": "distribution", "url": metadata["apkUrl"],
+             "hashes": [{"alg": "SHA-256", "content": metadata["apkSha256"]}]},
+        ],
+        "properties": [
+            {"name": "pideck:resolution", "value": "pinned-upstream-apk"},
+            {"name": "pideck:apkMember", "value": "lib/arm64-v8a/" + metadata["file"]},
+        ],
+    }
+
+
+def pi_packages(raw: bytes, pi: dict[str, Any], package_lock: Path | None):
+    """Use the verified bytes for both archive inspection and package identity."""
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        if package_lock is None:
+            if "package/npm-shrinkwrap.json" not in archive.getnames():
+                raise ValueError("Pi has no bundled shrinkwrap. Supply --package-lock from the CI install.")
+            with archive.extractfile("package/npm-shrinkwrap.json") as stream:
+                lock = stream.read()
+            origin, root = "bundled-npm-shrinkwrap", ""
+        else:
+            with archive.extractfile("package/package.json") as stream:
+                manifest = json.load(stream)
+            if (manifest.get("name"), manifest.get("version")) != (pi["package"], pi["version"]):
+                raise ValueError("Pi tarball package name or version mismatch")
+            lock = package_lock.read_bytes()
+            origin, root = "ci-package-lock", "node_modules/" + pi["package"]
+
+    packages = json.loads(lock)["packages"]
+    if not isinstance(packages, dict) or not isinstance(packages.get(root), dict):
+        raise ValueError("Missing Pi root in npm lock")
+    entry = packages[root]
+    if package_name(root, entry) != pi["package"] or entry.get("version") != pi["version"]:
+        raise ValueError("Pi lock package name or version mismatch")
+    if package_lock is not None:
+        if entry.get("integrity") != pi["npmIntegrity"] or entry.get("link"):
+            raise ValueError("Pi lock integrity mismatch")
+        for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+            if entry.get(field, {}) != manifest.get(field, {}):
+                raise ValueError("Pi lock differs from the pinned package: " + field)
+    return packages, root, origin, hashlib.sha256(lock).hexdigest()
+
+
+def resolve_dependency(packages: dict, path: str, name: str) -> str | None:
+    # A scoped package still occupies one node_modules level.
+    while True:
+        candidate = (path + "/" if path else "") + "node_modules/" + name
+        if candidate in packages:
+            return candidate
+        if not path:
+            return None
+        path = path.rpartition("/node_modules/")[0]
+
+
+def npm_graph(packages: dict, root: str):
+    """Walk only Pi's dependency tree. Ignore unrelated packages in the CI prefix."""
+    components, edges, seen = {}, {}, set()
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        package = packages[path]
+        name, version = package_name(path, package), package.get("version")
+        if not name or not isinstance(version, str) or not version:
+            raise ValueError("Incomplete npm lock entry: " + path)
+        item = component(name, version, "application" if path == root else "library")
+        item["hashes"] = [integrity_hash(package["integrity"])] if "integrity" in package else []
+        if root and not item["hashes"]:
+            raise ValueError("Missing npm integrity for " + path)
+        ref = item["bom-ref"]
+        if ref in components and components[ref] != item:
+            raise ValueError("Conflicting npm lock entries for " + ref)
+        components[ref] = item
+        targets = edges.setdefault(ref, set())
+        required = set(package.get("dependencies", {}))
+        optional = set(package.get("optionalDependencies", {}))
+        peers = set(package.get("peerDependencies", {}))
+        for dep in sorted(required | optional | peers):
+            target = resolve_dependency(packages, path, dep)
+            if target is None:
+                optional_peer = package.get("peerDependenciesMeta", {}).get(dep, {}).get("optional")
+                if dep not in optional and (dep in required or not optional_peer):
+                    raise ValueError(f"Missing dependency {dep} for {name}")
+                continue
+            child = packages[target]
+            targets.add(npm_purl(package_name(target, child), child["version"]))
+            pending.append(target)
+    return components, edges
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--pi-tarball", type=Path, required=True)
+    parser.add_argument(
+        "--package-lock", type=Path, help="CI package-lock.json for Pi without a bundled shrinkwrap"
+    )
     parser.add_argument(
         "--compatibility",
         type=Path,
@@ -131,65 +244,23 @@ def main() -> int:
     args = parser.parse_args()
 
     compatibility = json.loads(args.compatibility.read_text(encoding="utf-8"))
-    raw_tarball = args.pi_tarball.read_bytes()
+    pi = compatibility["pi"]
     try:
-        pi_hashes = verified_pi_hashes(raw_tarball, compatibility["pi"])
-    except (KeyError, TypeError, ValueError) as error:
-        raise SystemExit(str(error)) from error
+        raw_tarball = args.pi_tarball.read_bytes()
+        pi_hashes = verified_pi_hashes(raw_tarball, pi)
+        packages, root, origin, lock_hash = pi_packages(raw_tarball, pi, args.package_lock)
+        components_by_ref, dependencies = npm_graph(packages, root)
+        tarkh = tarkh_component(compatibility["tarkh"]) if "tarkh" in compatibility else None
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, tarfile.TarError) as error:
+        raise SystemExit(f"Cannot generate SBOM: {error}") from error
 
-    with tarfile.open(args.pi_tarball, "r:gz") as archive:
-        shrinkwrap_member = archive.getmember("package/npm-shrinkwrap.json")
-        shrinkwrap_stream = archive.extractfile(shrinkwrap_member)
-        if shrinkwrap_stream is None:
-            raise SystemExit("Pinned Pi tarball has no readable shrinkwrap")
-        shrinkwrap = json.load(shrinkwrap_stream)
-
-    components_by_ref: dict[str, dict[str, Any]] = {}
-    path_to_ref: dict[str, str] = {}
-    for path, package in shrinkwrap["packages"].items():
-        if not isinstance(package, dict):
-            continue
-        name = package_name(path, package)
-        version = package.get("version")
-        if not isinstance(name, str) or not isinstance(version, str):
-            continue
-        item = component(name, version, "application" if path == "" else "library")
-        item["hashes"] = (
-            [integrity_hash(package["integrity"])]
-            if isinstance(package.get("integrity"), str)
-            else []
-        )
-        components_by_ref[item["bom-ref"]] = item
-        path_to_ref[path] = item["bom-ref"]
-
-    pi_ref = npm_purl(
-        compatibility["pi"]["package"],
-        compatibility["pi"]["version"],
-    )
-    if pi_ref not in components_by_ref:
-        raise SystemExit("Pinned Pi shrinkwrap has no root package component")
+    pi_ref = npm_purl(pi["package"], pi["version"])
     components_by_ref[pi_ref]["hashes"] = pi_hashes
     components_by_ref[pi_ref]["properties"] = [
-        {"name": "pideck:npmGitHead", "value": compatibility["pi"]["gitHead"]}
+        {"name": "pideck:npmGitHead", "value": pi["gitHead"]},
+        {"name": "pideck:resolution", "value": origin},
+        {"name": "pideck:lockSha256", "value": lock_hash},
     ]
-
-    dependencies: dict[str, set[str]] = {reference: set() for reference in components_by_ref}
-    for path, package in shrinkwrap["packages"].items():
-        source_ref = path_to_ref.get(path)
-        if source_ref is None or not isinstance(package, dict):
-            continue
-        names = set(package.get("dependencies", {})) | set(
-            package.get("optionalDependencies", {})
-        )
-        for name in names:
-            candidates = [
-                (candidate_path, reference)
-                for candidate_path, reference in path_to_ref.items()
-                if candidate_path.endswith("/node_modules/" + name)
-                or candidate_path == "node_modules/" + name
-            ]
-            if candidates:
-                dependencies[source_ref].add(min(candidates, key=lambda item: len(item[0]))[1])
 
     app_version = compatibility["appVersion"]
     app_ref = f"pkg:apk/dev.pideck.app@{app_version}"
@@ -257,6 +328,8 @@ def main() -> int:
         sidecar_component(value)
         for value in compatibility["llamaCpp"].get("sidecars", [])
     )
+    if tarkh is not None:
+        native_components.append(tarkh)
     ordered_components = [app] + sorted(
         [*components_by_ref.values(), *native_components],
         key=lambda item: item["bom-ref"],
@@ -276,10 +349,7 @@ def main() -> int:
                 "ref": app_ref,
                 "dependsOn": sorted(
                     [
-                        npm_purl(
-                            compatibility["pi"]["package"],
-                            compatibility["pi"]["version"],
-                        ),
+                        pi_ref,
                         *(item["bom-ref"] for item in native_components),
                     ]
                 ),

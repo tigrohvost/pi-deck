@@ -1,23 +1,28 @@
 # llama.cpp Android runtime
 
 PI//DECK rebuilds the Android arm64 CPU runtime from
-[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) tag `b10092`
-(commit `3ce7da2c852c538c4c5f9806da27029cf8c9cc4a`) plus the pinned
-`pideck-affinity1` patch set in [`patches/`](patches/).
+[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) tag `b13159`
+(commit `fad91a8eef6b7363a6f45d06579c993158ed5067`) plus the pinned
+`pideck-repack1` patch set in [`patches/`](patches/).
 
 Source archive:
 
-`https://github.com/ggml-org/llama.cpp/archive/refs/tags/b10092.tar.gz`
+`https://github.com/ggml-org/llama.cpp/archive/refs/tags/b13159.tar.gz`
 
 SHA-256:
 
-`b7bd2871ffcb467cc1445b5a5de8dda18fbeefd0a3c42c249a9650209a4da346`
+`9179e4df3e4f584360c4cad75ff0166163f10820ce4a7db2a0a4355c66ff1149`
 
-The first patch enables the Linux affinity implementation under Android's
-`__linux__` define. The second makes `llama-server` own and attach the parsed
-decode/batch CPU thread pools; b10092 otherwise accepts the affinity flags but
-leaves all workers on `0-7`. Both patch bytes and every produced ELF are checked
-by `verifyNativeRuntime`.
+Upstream `b13159` already enables Android `sched_setaffinity`, attaches CPU
+thread pools in `llama-server`, and adds native `LFM3`, `MiniCPM5`, `Nanbeige`,
+and `Qwen3.5` parsers plus `--no-warmup` and per-request `reasoning_budget_tokens`.
+The first patch (`0004-b13159-android-affinity-retry.patch`) retries transient
+`EINVAL` from Android `sched_setaffinity` during thread-pool startup. The second
+(`0005-b13159-android-persistent-repack-cache.patch`) adds an opt-in persistent
+file-backed `CPU_REPACK` weight cache (`PIDECK_REPACK_CACHE_DIR` /
+`PIDECK_REPACK_CACHE_KEY`) so cold starts mmap verified repacked weights
+read-only instead of re-reading and re-repacking the GGUF. Both patch bytes and
+every produced ELF are checked by `verifyNativeRuntime`.
 
 `tools/vendor_llama_android.sh` invokes the reproducible NDK 27.1/CMake 3.22.1
 source build. The app packages baseline and optimized Arm CPU variants, and

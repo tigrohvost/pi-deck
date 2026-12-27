@@ -43,12 +43,14 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import dev.pideck.app.core.AccessProfile;
 import dev.pideck.app.core.AgentMode;
+import dev.pideck.app.core.AndroidPing;
 import dev.pideck.app.core.AutonomousGrant;
 import dev.pideck.app.core.BridgeEvent;
 import dev.pideck.app.core.BridgeFaultPolicy;
@@ -88,7 +90,10 @@ import dev.pideck.app.core.RuntimeAssetBundle;
 import dev.pideck.app.core.RuntimeScripts;
 import dev.pideck.app.core.SessionContract;
 import dev.pideck.app.core.SessionId;
+import dev.pideck.app.core.IdleCompaction;
 import dev.pideck.app.core.SessionContextUsage;
+import dev.pideck.app.core.TarkhFiles;
+import dev.pideck.app.core.PrefillStatus;
 import dev.pideck.app.core.StallWatchdog;
 import dev.pideck.app.core.StartupPolicy;
 import dev.pideck.app.core.SystemPromptSettings;
@@ -97,6 +102,7 @@ import dev.pideck.app.core.TermuxEnvironment;
 import dev.pideck.app.core.UiLanguage;
 import dev.pideck.app.ui.ConsoleEntry;
 import dev.pideck.app.ui.CoreRootView;
+import dev.pideck.app.ui.DeckDialogs;
 import dev.pideck.app.ui.DeckStyle;
 import dev.pideck.app.ui.DeckView;
 import dev.pideck.app.ui.DecisionCardView;
@@ -111,6 +117,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private static final int REQUEST_RUN_COMMAND = 41;
     private static final int REQUEST_MODEL_DOCUMENT = 42;
     private static final int REQUEST_DIAGNOSTIC_DOCUMENT = 43;
+    private static final int REQUEST_TARKH_PAIR = 44;
     private static final String HANDSHAKE_COMMAND =
             "mkdir -p ~/.termux && " +
             "(grep -q '^allow-external-apps=true$' ~/.termux/termux.properties 2>/dev/null || " +
@@ -129,6 +136,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private Future<?> pendingPing;
 
     private DeckView deck;
     private Palette palette;
@@ -194,6 +202,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     /** Last listing of ~/.pideck/sessions, as the Termux runtime reported it. */
     private JSONArray sessions = new JSONArray();
     private int sessionCount;
+    private int archivedSessionCount = -1;
+    private String detectedPiVersion = "";
     private long sessionBytes;
     private boolean sessionBytesPartial;
     private boolean sessionsRequested;
@@ -257,7 +267,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             long elapsedSeconds = turnClock.elapsedSeconds(now);
             // The server's own log reports prefill and thinking progress; until it does (the
             // first report needs ~3 s of work) the phase and elapsed time are all there is.
-            ServerProgress progress = ServerProgress.latestSince(turnClock.startedAtMs());
+            ServerProgress progress = selectedModel.isTarkh() ? null : ServerProgress.latestSince(turnClock.startedAtMs());
             // A fully read prompt is no longer news: the phase (thinking, tool) says what follows.
             if (progress != null && progress.promptComplete()) progress = null;
             deck.setGenerationProgress(progress != null
@@ -267,6 +277,9 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
     };
 
+    private final IdleCompaction idleCompaction = new IdleCompaction(
+            main::postDelayed, main::removeCallbacks,
+            this::eligibleForIdleCompaction, this::maybeSmartCompactSession);
     private final Runnable composerWarmup = this::maybeWarmCoreForComposerIntent;
     private final Runnable persistComposerDraft = () ->
             prefs.setComposerDraft(pendingComposerDraft);
@@ -307,7 +320,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                         | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
         );
-        getWindow().setStatusBarColor(palette.background);
+        getWindow().setStatusBarColor(palette.panel);
         getWindow().setNavigationBarColor(palette.background);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             getWindow().setStatusBarContrastEnforced(false);
@@ -318,7 +331,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         termuxEnvironment = termux.inspectEnvironment();
         modelDownloads = new ModelDownloadManager(this, prefs);
         nativeModels = new NativeModelStore(this, prefs);
-        modelCatalog = ModelCatalog.initialize(this);
+        modelCatalog = ModelCatalog.initialize(this).withTarkhContext(prefs.tarkhContext());
         modelDownloads.releaseStaleGrants(modelCatalog.all());
         updateCapacity();
         String savedModel = prefs.selectedModelId();
@@ -333,7 +346,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         // here means a surviving core is known before Termux has been asked anything at all.
         NativeLlamaService.Snapshot bootSnapshot = NativeLlamaService.snapshot(this);
         serverReady = "READY".equals(bootSnapshot.state)
-                && selectedModel.id.equals(bootSnapshot.modelId);
+                && NativeLlamaController.matchesLaunch(this, selectedModel, bootSnapshot);
         OperationRecord restored = operations.active();
         busy = restored != null && !restored.state.isTerminal();
         String durableQueue = prefs.queuedPrompt();
@@ -392,6 +405,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     protected void onStart() {
         super.onStart();
         activityStarted = true;
+        idleCompaction.refresh();
         NativeLlamaService.backgroundHint(this, false);
         CommandEvents.addListener(this);
         main.post(heartbeat);
@@ -414,7 +428,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         if (nativeState.getBoolean("idle_stop", false)) {
             nativeState.edit().remove("idle_stop").apply();
             append(ConsoleEntry.Channel.SYSTEM, t(
-                    "Ядро остановилось по таймауту бездействия (настройка — в ЯДРО).",
+                    "Ядро остановлено из-за простоя. Таймер можно изменить в разделе «Ядро».",
                     "The core stopped on the idle timeout (configured in CORE)."
             ));
         }
@@ -461,6 +475,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     protected void onStop() {
         super.onStop();
         activityStarted = false;
+        idleCompaction.cancel();
         NativeLlamaService.backgroundHint(this, true);
         CommandEvents.removeListener(this);
         main.removeCallbacks(heartbeat);
@@ -478,7 +493,14 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        idleCompaction.interacted();
+    }
+
+    @Override
     protected void onDestroy() {
+        idleCompaction.cancel();
         if (approvalDialog != null) approvalDialog.dismiss();
         if (recoveryDialog != null) recoveryDialog.dismiss();
         if (contextWarningDialog != null) contextWarningDialog.dismiss();
@@ -534,6 +556,20 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_DIAGNOSTIC_DOCUMENT) {
             writeDiagnosticReport(resultCode, data);
+            return;
+        }
+        if (requestCode == REQUEST_TARKH_PAIR) {
+            if (resultCode != RESULT_OK || data == null) return;
+            ClipData pair = data.getClipData();
+            if (pair == null || pair.getItemCount() != 2) {
+                toast(t("Выберите вместе веса M-Compact и qwen4_ple.tarkh",
+                        "Select both M-Compact weights and qwen4_ple.tarkh"));
+                return;
+            }
+            ModelSpec candidate = modelCatalog.byId(TarkhFiles.ID).orElse(null);
+            if (candidate != null && candidate.isTarkh() && !nativeModels.isInstalled(candidate)) {
+                importTarkh(candidate, pair.getItemAt(0).getUri(), pair.getItemAt(1).getUri());
+            }
             return;
         }
         if (requestCode != REQUEST_MODEL_DOCUMENT) return;
@@ -764,6 +800,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 .create();
         contextWarningDialog.setOnDismissListener(dialog -> contextWarningDialog = null);
         contextWarningDialog.show();
+        DeckDialogs.apply(contextWarningDialog, deck.style());
     }
 
     /**
@@ -806,6 +843,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 .create();
         contextWarningDialog.setOnDismissListener(dialog -> contextWarningDialog = null);
         contextWarningDialog.show();
+        DeckDialogs.apply(contextWarningDialog, deck.style());
     }
 
     private boolean needsLargeContextChoice() {
@@ -896,6 +934,31 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     @Override
+    public void onTarkhContextChanged(int tokens) {
+        if (!selectedModel.isTarkh() || !TarkhFiles.supportsContext(tokens)
+                || tokens == selectedModel.recommendedContext) return;
+        if (busy || verifying || inferenceActive || contextCompacting || queuedPrompt != null
+                || pendingPromptAfterCompaction != null || pendingRpcPrompt.isPending()) {
+            toast(t("Дождитесь завершения задачи", "Wait for the current task to finish"));
+            return;
+        }
+        NativeLlamaService.Snapshot core = NativeLlamaService.snapshot(this);
+        boolean restart = serverReady || (core.isStartingOrReady() && selectedModel.id.equals(core.modelId));
+        prefs.setTarkhContext(tokens);
+        modelCatalog = modelCatalog.withTarkhContext(tokens);
+        selectedModel = modelCatalog.byId(TarkhFiles.ID).orElseThrow();
+        serverReady = false;
+        bridgeReady = false;
+        contextUsage = SessionContextUsage.unknown(tokens);
+        smartCompactionAttemptSession = null;
+        smartCompactionAttemptTokens = -1L;
+        idleCompaction.cancel();
+        appendStatus(t("Контекст Qwen4 · ", "Qwen4 context · ") + tokens);
+        refreshUi();
+        if (restart) startServer();
+    }
+
+    @Override
     public void onSmartCompactionChanged(boolean enabled) {
         prefs.setSmartCompaction(enabled);
         append(ConsoleEntry.Channel.SYSTEM, enabled
@@ -907,13 +970,14 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                         "Автоматическое сжатие отключено; ручная кнопка остаётся доступна.",
                         "Automatic compaction is off; the manual action remains available."
                 ));
-        if (enabled) main.post(this::maybeSmartCompactSession);
+        idleCompaction.refresh();
         refreshUi();
     }
 
     @Override
     public void onComposerIntentChanged(boolean hasText) {
         composerHasText = hasText;
+        idleCompaction.refresh();
         main.removeCallbacks(composerWarmup);
         if (!hasText) {
             composerWarmAttempted = false;
@@ -1191,6 +1255,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 .setPositiveButton(t("Сохранить", "Save"), null)
                 .create();
         dialog.setOnShowListener(ignored -> {
+            DeckDialogs.apply(dialog, dialogStyle);
             if (dialog.getWindow() != null) {
                 dialog.getWindow().setSoftInputMode(
                         WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -1302,12 +1367,13 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     prefs.setCoreReady(runtimeFound);
                     JSONObject probe = RuntimeScripts.finalJsonObject(result.stdout);
                     if (probe != null) {
+                        detectedPiVersion = probe.optString("piVersion", "");
                         JSONObject packages = probe.optJSONObject("termuxPackages");
                         if (packages != null) prefs.setRuntimePackages(packages);
                         JSONObject server = probe.optJSONObject("server");
                         serverReady = server != null
                                 && "READY".equals(server.optString("state"))
-                                && selectedModel.id.equals(server.optString("modelId"));
+                                && selectedModel.matchesRuntime(server);
                     }
                     if (!startup) {
                         appendStatus(t("Termux на связи.", "Termux link online."));
@@ -1384,7 +1450,16 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     if (operationModel != null) {
                         prefs.setPrivateModelInstalled(operationModel, true);
                     }
-                    append(ConsoleEntry.Channel.SYSTEM,
+                    if (operationModel != null && operationModel.isTarkh()) {
+                        if (nativeModels.isInstalled(operationModel)
+                                && operationModel.id.equals(prefs.selectedModelId())) {
+                            bridgeReady = false;
+                            chooseModel(operationModel);
+                            append(ConsoleEntry.Channel.SYSTEM, t(
+                                    "Оба файла проверены. Qwen4 выбрана по умолчанию.",
+                                    "Both files verified. Qwen4 is now the selected default."));
+                        }
+                    } else append(ConsoleEntry.Channel.SYSTEM,
                             (operationModel == null ? "GGUF" : operationModel.title)
                                     + t(
                                             " установлена в приватное хранилище PiDeck. "
@@ -1398,8 +1473,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     }
                     append(ConsoleEntry.Channel.ERROR,
                             t(
-                                    "Приватная установка GGUF не завершилась.\n",
-                                    "Private GGUF installation did not finish.\n"
+                                    "Не удалось установить модель в приватное хранилище.\n",
+                                    "Private model installation did not finish.\n"
                             ) + runtimeError(result));
                 }
             }
@@ -1410,7 +1485,19 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                             && operationModel.id.equals(selectedModel.id);
                     appendStatus((operationModel == null ? "GGUF" : operationModel.title)
                             + t(" загружена.", " is loaded."));
-                    if (serverReady) main.post(this::startBridge);
+                    JSONObject payload = RuntimeScripts.finalJsonObject(result.stdout);
+                    boolean alreadyBridged = payload != null
+                            && (payload.optBoolean("reconfigured", false)
+                                || payload.optBoolean("bridgeReady", false)
+                                || payload.has("server"));
+                    if (serverReady && alreadyBridged) {
+                        bridgeReady = true;
+                        bridgeConnected = true;
+                        bridgeFault = "";
+                        appendStatus(t("Pi готов · ", "Pi is ready · ") + accessProfile.label);
+                    } else if (serverReady) {
+                        main.post(this::startBridge);
+                    }
                 } else if (runtimeError(result).contains(NativeLlamaController.LOAD_CANCELLED)) {
                     serverReady = false;
                     append(ConsoleEntry.Channel.SYSTEM, t(
@@ -1520,10 +1607,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 setBusy(false, null);
                 if (result.isSuccess()) {
                     prefs.setHasSession(false);
-                    append(ConsoleEntry.Channel.SYSTEM,
-                            t("Открыта новая ветка. Предыдущая сессия перемещена в ~/.pideck/session-archive.",
-                                    "New branch opened. The previous session was moved to "
-                                            + "~/.pideck/session-archive."));
+                    showNewSession();
                 } else {
                     append(ConsoleEntry.Channel.ERROR, result.usefulError());
                 }
@@ -1535,6 +1619,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     JSONArray listed = value.optJSONArray("sessions");
                     sessions = listed == null ? new JSONArray() : listed;
                     sessionCount = value.optInt("count", sessions.length());
+                    archivedSessionCount = value.optInt("archivedCount", -1);
                     sessionBytes = value.optLong("totalBytes", 0L);
                     sessionBytesPartial = value.optBoolean("totalBytesPartial", false);
                     sessionsFault = "";
@@ -1589,6 +1674,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     transcript.flush();
                     sessions = new JSONArray();
                     sessionCount = 0;
+                    archivedSessionCount = 0;
                     sessionBytes = 0L;
                     sessionBytesPartial = false;
                     sessionsFault = "";
@@ -1743,12 +1829,12 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
         if (!supportsArm64()) {
             deck.setBootState(
-                    "BOOT HALT // ABI",
-                    t("НУЖЕН ARM64-ТЕЛЕФОН", "ARM64 PHONE REQUIRED"),
+                    t("Проверка устройства", "Device check"),
+                    t("Нужен телефон с ARM64", "ARM64 phone required"),
                     t(
-                            "Встроенный llama.cpp b10092 содержит проверенные Arm CPU-варианты. "
+                            "Встроенный llama.cpp b13159 содержит проверенные Arm CPU-варианты. "
                                     + "На устройстве без arm64-v8a локальная GGUF-модель не запускается.",
-                            "The bundled llama.cpp b10092 contains verified Arm CPU variants. "
+                            "The bundled llama.cpp b13159 contains verified Arm CPU variants. "
                                     + "A local GGUF model cannot run without arm64-v8a."
                     ),
                     null, null,
@@ -1758,29 +1844,29 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
         if (!installed) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 01",
-                    t("УСТАНОВИТЕ TERMUX", "INSTALL TERMUX"),
+                    t("Настройка · этап 1", "Setup · step 1"),
+                    t("Установите Termux", "Install Termux"),
                     t(
                             "Нужна версия из F-Droid. Она станет защищённым runtime-контуром для настоящего Pi, Python и shell.",
                             "Install the F-Droid build. It provides the runtime environment "
                                     + "for real Pi, Python, and shell commands."
                     ),
-                    t("ОТКРЫТЬ F-DROID", "OPEN F-DROID"), termux::openTermuxPage,
+                    t("Открыть F-Droid", "Open F-Droid"), termux::openTermuxPage,
                     null, null
             );
             return;
         }
         if (!termuxEnvironment.versionSupported) {
             deck.setBootState(
-                    "BOOT HALT // TERMUX VERSION",
-                    t("ОБНОВИТЕ TERMUX", "UPDATE TERMUX"),
+                    t("Проверка устройства", "Device check"),
+                    t("Обновите Termux", "Update Termux"),
                     t("Обнаружена версия ", "Detected version ")
                             + termuxEnvironment.version
                             + t(
                                     "; требуется 0.118.0 или новее из F-Droid.",
                                     "; version 0.118.0 or newer from F-Droid is required."
                             ),
-                    t("ОТКРЫТЬ F-DROID", "OPEN F-DROID"), termux::openTermuxPage,
+                    t("Открыть F-Droid", "Open F-Droid"), termux::openTermuxPage,
                     null, null
             );
             return;
@@ -1791,8 +1877,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     ? t("не читается", "unavailable")
                     : signer.substring(0, 12) + "…";
             deck.setBootState(
-                    "BOOT HALT // TERMUX SIGNER",
-                    t("НЕИЗВЕСТНАЯ ПОДПИСЬ", "UNKNOWN SIGNATURE"),
+                    t("Проверка устройства", "Device check"),
+                    t("Неизвестная подпись", "Unknown signature"),
                     t(
                             "PI//DECK не передаст RUN_COMMAND неизвестной сборке Termux. ",
                             "PI//DECK will not send RUN_COMMAND to an unknown Termux build. "
@@ -1801,30 +1887,30 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                     ". Установите совместимую F-Droid-сборку.",
                                     ". Install a compatible F-Droid build."
                             ),
-                    t("ОТКРЫТЬ F-DROID", "OPEN F-DROID"), termux::openTermuxPage,
+                    t("Открыть F-Droid", "Open F-Droid"), termux::openTermuxPage,
                     null, null
             );
             return;
         }
         if (!permission) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 02",
-                    t("РАЗРЕШИТЕ КАНАЛ УПРАВЛЕНИЯ", "ALLOW CONTROL CHANNEL"),
+                    t("Настройка · этап 2", "Setup · step 2"),
+                    t("Разрешите канал управления", "Allow control channel"),
                     t(
                             "PI//DECK просит только специальное разрешение Termux RUN_COMMAND. Оно позволяет запускать команды внутри Termux, не давая APK root-доступ.",
                             "PI//DECK requests only Termux's dedicated RUN_COMMAND permission. "
                                     + "It can run commands inside Termux without granting root to the APK."
                     ),
-                    t("РАЗРЕШИТЬ", "GRANT LINK"),
+                    t("Разрешить", "Grant link"),
                     () -> termux.requestRunPermission(this, REQUEST_RUN_COMMAND),
-                    t("НАСТРОЙКИ", "APP SETTINGS"), termux::openAppSettings
+                    t("Настройки", "App settings"), termux::openAppSettings
             );
             return;
         }
         if (!linkConfirmed && startupProbeInFlight) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 03",
-                    t("ПРОВЕРЯЮ СВЯЗЬ С TERMUX", "CHECKING TERMUX LINK"),
+                    t("Настройка · этап 3", "Setup · step 3"),
+                    t("Проверяю связь с Termux", "Checking Termux link"),
                     t(
                             "Проверяю RUN_COMMAND и состояние Pi runtime. Обычно это занимает несколько секунд; никаких данных или настроек сейчас не меняется.",
                             "Checking RUN_COMMAND and the Pi runtime state. This normally takes a few seconds; no data or settings are changed."
@@ -1836,15 +1922,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
         if (!linkConfirmed) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 03",
-                    t("СВЯЖИТЕ TERMUX С ДЕКОЙ", "LINK TERMUX TO THE DECK"),
+                    t("Настройка · этап 3", "Setup · step 3"),
+                    t("Подключите Termux", "Connect Termux"),
                     t(
                             "Нажмите COPY + OPEN, вставьте строку в Termux и выполните её. Появится системный запрос доступа к файлам. Затем вернитесь и нажмите TEST LINK.",
                             "Tap COPY + OPEN, paste the command into Termux, and run it. "
                                     + "Accept the system storage request, return here, and tap TEST LINK."
                     ),
-                    t("КОПИРОВАТЬ И ОТКРЫТЬ", "COPY + OPEN"), this::copyHandshakeAndOpen,
-                    t("ПРОВЕРИТЬ", "TEST LINK"), this::probeTermux
+                    t("Копировать и открыть", "Copy + open"), this::copyHandshakeAndOpen,
+                    t("Проверить", "Test link"), this::probeTermux
             );
             return;
         }
@@ -1852,22 +1938,22 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         if (!prefs.consentGranted()) return;
         if (!core) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 04",
-                    t("РАЗВЕРНУТЬ PI CORE", "DEPLOY PI CORE"),
+                    t("Настройка · этап 4", "Setup · step 4"),
+                    t("Установить Pi Core", "Install Pi Core"),
                     t(
                             "Один раз установим Node.js, Python, git и официальный Pi coding agent. Встроенный llama.cpp уже находится внутри APK.",
                             "This one-time step installs Node.js, Python, git, and the official "
                                     + "Pi coding agent. The bundled llama.cpp is already inside the APK."
                     ),
-                    t("УСТАНОВИТЬ", "INSTALL CORE"), this::installCore,
-                    t("ПРОВЕРИТЬ СВЯЗЬ", "TEST LINK"), this::probeTermux
+                    t("Установить", "Install core"), this::installCore,
+                    t("Проверить связь", "Test link"), this::probeTermux
             );
             return;
         }
         if (modelSelectionRequired) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 05",
-                    t("ВЫБЕРИТЕ ПРОФИЛЬ МОДЕЛИ", "SELECT A MODEL PROFILE"),
+                    t("Настройка · этап 5", "Setup · step 5"),
+                    t("Выберите профиль модели", "Select a model profile"),
                     t(
                             "Сохранённая модель отсутствует в проверенном каталоге. Рекомендация по доступной памяти: ",
                             "The saved model is not in the verified catalog. Recommendation for available memory: "
@@ -1876,7 +1962,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                     ". Выбор не применяется скрыто.",
                                     ". The selection will not be applied silently."
                             ),
-                    t("ВЫБРАТЬ МОДЕЛЬ", "CHOOSE MODEL"), this::openCoreRoot,
+                    t("Выбрать модель", "Choose model"), this::openCoreRoot,
                     null, null
             );
             return;
@@ -1890,7 +1976,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                         + "\nHugging Face download: " + modelState.percent() + "%"
                         + " (" + humanBytes(modelState.downloadedBytes) + " / "
                         + humanBytes(modelState.totalBytes) + ")";
-                primaryLabel = t("МОДЕЛИ", "MODELS");
+                primaryLabel = t("Модели", "Models");
                 primary = this::openCoreRoot;
             } else if (modelState.phase == ModelDownloadManager.Phase.FAILED) {
                 body = t("Загрузка остановилась: ", "Download stopped: ")
@@ -1899,7 +1985,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                 ". Неполный файл можно безопасно заменить.",
                                 ". The incomplete file can be replaced safely."
                         );
-                primaryLabel = t("ПОВТОРИТЬ", "RETRY");
+                primaryLabel = t("Повторить", "Retry");
                 primary = () -> confirmDownload(selectedModel);
             } else {
                 body = t("Для этого телефона выбран ", "Selected for this phone: ")
@@ -1909,15 +1995,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                 "\nWi‑Fi рекомендован; модель загружается напрямую с Hugging Face.",
                                 "\nWi-Fi is recommended; the model downloads directly from Hugging Face."
                         );
-                primaryLabel = t("СКАЧАТЬ ", "DOWNLOAD ") + selectedModel.tier;
+                primaryLabel = t("Скачать ", "Download ") + selectedModel.tier;
                 primary = () -> confirmDownload(selectedModel);
             }
             deck.setBootState(
-                    "BOOT SEQUENCE // 05",
-                    t("ЗАГРУЗИТЬ ЛОКАЛЬНЫЙ МОЗГ", "DOWNLOAD LOCAL MODEL"),
+                    t("Настройка · этап 5", "Setup · step 5"),
+                    t("Загрузить модель", "Download local model"),
                     body,
                     primaryLabel, primary,
-                    t("ВЫБРАТЬ", "CHOOSE"), this::openCoreRoot
+                    t("Выбрать", "Choose"), this::openCoreRoot
             );
             return;
         }
@@ -1939,24 +2025,24 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                             "\nThe file can be downloaded again safely."
                     );
             deck.setBootState(
-                    "BOOT SEQUENCE // 06",
-                    t("ПРОВЕРКА ЦЕЛОСТНОСТИ", "INTEGRITY CHECK"),
+                    t("Настройка · этап 6", "Setup · step 6"),
+                    t("Проверка целостности", "Integrity check"),
                     body,
                     verificationFault.isBlank()
-                            ? t("ПРОВЕРЯЮ…", "VERIFYING…")
-                            : t("СКАЧАТЬ ЗАНОВО", "RE-DOWNLOAD"),
+                            ? t("Проверяю…", "Verifying…")
+                            : t("Скачать заново", "Re-download"),
                     verificationFault.isBlank()
                             ? this::openCoreRoot
                             : () -> confirmDownload(selectedModel),
-                    verificationFault.isBlank() ? null : t("МОДЕЛИ", "MODELS"),
+                    verificationFault.isBlank() ? null : t("Модели", "Models"),
                     verificationFault.isBlank() ? null : this::openCoreRoot
             );
             return;
         }
         if (!privateReady) {
             deck.setBootState(
-                    "BOOT SEQUENCE // 07",
-                    t("УСТАНОВИТЬ ПРИВАТНУЮ GGUF", "INSTALL PRIVATE GGUF"),
+                    t("Настройка · этап 7", "Setup · step 7"),
+                    t("Установить локальную GGUF", "Install private GGUF"),
                     t(
                             "Android SHA-256 пройден. PiDeck повторно проверит hash во время копирования, "
                                     + "выполнит fsync и atomic rename в приватный model store.",
@@ -1964,20 +2050,20 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                     + "then fsync and atomically rename it into the private model store."
                     ),
                     busy
-                            ? t("УСТАНАВЛИВАЮ…", "INSTALLING…")
-                            : t("УСТАНОВИТЬ", "INSTALL PRIVATE"),
+                            ? t("Устанавливаю…", "Installing…")
+                            : t("Установить", "Install private"),
                     busy ? this::openCoreRoot : () -> installPrivateModel(selectedModel),
-                    t("МОДЕЛИ", "MODELS"), this::openCoreRoot
+                    t("Модели", "Models"), this::openCoreRoot
             );
             return;
         }
         if (!bridgeFault.isBlank() && !busy) {
             deck.setBootState(
-                    t("ПОДКЛЮЧЕНИЕ", "CONNECTION"),
-                    t("ВОССТАНОВИТЬ СВЯЗЬ", "RESTORE CONNECTION"),
+                    t("Подключение", "Connection"),
+                    t("Восстановить связь", "Restore connection"),
                     bridgeFault,
-                    t("ПОВТОРИТЬ", "RETRY"), this::warmCore,
-                    t("НАСТРОЙКИ", "SETTINGS"), this::openCoreRoot
+                    t("Повторить", "Retry"), this::warmCore,
+                    t("Настройки", "Settings"), this::openCoreRoot
             );
             return;
         }
@@ -2133,7 +2219,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.PROBE_RUNTIME,
                 new JSONObject(),
-                "TESTING TERMUX LINK",
+                t("Проверяю связь с Termux", "Checking Termux connection"),
                 operationId -> termux.runBash(
                         operationId, OperationKind.PROBE_RUNTIME, RuntimeScripts.probe()
                 )
@@ -2175,7 +2261,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.PROBE_RUNTIME,
                 json("startup", true, "attempt", startupProbeAttempts),
-                "CHECKING PI RUNTIME",
+                t("Проверяю среду Pi", "Checking Pi runtime"),
                 operationId -> termux.runBash(
                         operationId, OperationKind.PROBE_RUNTIME, RuntimeScripts.probe()
                 )
@@ -2287,7 +2373,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.INSTALL_RUNTIME,
                 json("runtimeFingerprint", runtimeFingerprint),
-                "INSTALLING PI CORE",
+                t("Устанавливаю ядро Pi", "Installing Pi core"),
                 operationId -> termux.runBash(
                         operationId, OperationKind.INSTALL_RUNTIME, installScript
                 )
@@ -2417,6 +2503,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 .create();
         recoveryDialog.setOnDismissListener(dialog -> recoveryDialog = null);
         recoveryDialog.show();
+        DeckDialogs.apply(recoveryDialog, deck.style(), true);
     }
 
     private OperationRecord resolveExpiredUnknownRpcForCoreRecovery(
@@ -2482,26 +2569,29 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 expectedPeak,
                 prefs.oomRiskAcknowledged(selectedModel.id)
         )) {
-            new AlertDialog.Builder(this)
-                    .setTitle(t("Высокий риск OOM", "High OOM risk"))
-                    .setMessage(t("Ожидаемый peak: ", "Expected peak: ")
-                            + humanBytes(expectedPeak)
-                            + t("\nДоступно сейчас: ", "\nCurrently available: ")
-                            + humanBytes(availableRam)
-                            + t("\nКонтекст: ", "\nContext: ")
-                            + selectedModel.recommendedContext
-                            + t(
-                                    "\n\nAndroid может завершить foreground inference при дефиците RAM. "
-                                            + "Модель не будет заменена скрыто.",
-                                    "\n\nAndroid may terminate foreground inference when RAM is low. "
-                                            + "The model will not be replaced silently."
-                            ))
-                    .setNegativeButton(t("Отмена", "Cancel"), null)
-                    .setPositiveButton(t("Запустить", "Start"), (dialog, which) -> {
-                        prefs.setOomRiskAcknowledged(selectedModel.id);
-                        startServerConfirmed();
-                    })
-                    .show();
+            DeckDialogs.show(
+                    new AlertDialog.Builder(this)
+                            .setTitle(t("Высокий риск OOM", "High OOM risk"))
+                            .setMessage(t("Ожидаемый peak: ", "Expected peak: ")
+                                    + humanBytes(expectedPeak)
+                                    + t("\nДоступно сейчас: ", "\nCurrently available: ")
+                                    + humanBytes(availableRam)
+                                    + t("\nКонтекст: ", "\nContext: ")
+                                    + selectedModel.recommendedContext
+                                    + t(
+                                            "\n\nAndroid может завершить foreground inference при дефиците RAM. "
+                                                    + "Модель не будет заменена скрыто.",
+                                            "\n\nAndroid may terminate foreground inference when RAM is low. "
+                                                    + "The model will not be replaced silently."
+                                    ))
+                            .setNegativeButton(t("Отмена", "Cancel"), null)
+                            .setPositiveButton(t("Запустить", "Start"), (dialog, which) -> {
+                                prefs.setOomRiskAcknowledged(selectedModel.id);
+                                startServerConfirmed();
+                            }),
+                    deck.style(),
+                    true
+            );
             return;
         }
         startServerConfirmed();
@@ -2510,11 +2600,19 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private void startServerConfirmed() {
         if (busy) return;
         appendStatus(t("Загружаю ", "Loading ") + selectedModel.title + "…");
+        NativeLlamaService.Snapshot nativeSnapshot = NativeLlamaService.snapshot(this);
+        // When Android's foreground NativeLlamaService already owns llama-server, switching models
+        // stops the old process directly inside NativeLlamaService and reconfigures the live bridge
+        // over loopback HTTP (~15 ms), avoiding four sequential Termux Intents.
+        if (nativeSnapshot.isStartingOrReady() && runtimeAssetsCurrent()) {
+            launchNativeServer();
+            return;
+        }
         if (bridgeReady || bridgeConnected) {
             dispatchOperation(
                     OperationKind.STOP_BRIDGE,
                     json("startNativeAfter", true),
-                    "STOPPING PI BRIDGE",
+                    t("Завершаю подключение к Pi", "Disconnecting from Pi"),
                     operationId -> termux.runRuntime(
                             operationId,
                             OperationKind.STOP_BRIDGE,
@@ -2527,7 +2625,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         // server-stop exists to retire a managed or legacy llama-server. With nothing claimed
         // anywhere, that Termux round trip only delays the model load.
         if (StartupPolicy.skipsRuntimeStop(
-                NativeLlamaService.snapshot(this).state,
+                nativeSnapshot.state,
                 serverReady,
                 bridgeReady || bridgeConnected
         )) {
@@ -2537,10 +2635,24 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         stopServerRuntime(true);
     }
 
+    private NativeLlamaController.BridgeLaunchSpec currentBridgeLaunchSpec() {
+        if (!runtimeAssetsCurrent()) return null;
+        return new NativeLlamaController.BridgeLaunchSpec(
+                bridgeTokenStore.getOrCreate(),
+                accessProfile.wireName(),
+                accessProfile == AccessProfile.AUTONOMOUS ? prefs.autonomousUntilMs() : 0L,
+                agentMode.wireName(),
+                prefs.ensureSessionId(),
+                prefs.systemPromptMode().wireName(),
+                prefs.systemPrompt()
+        );
+    }
+
     private void launchNativeServer() {
         if (busy) return;
         requestNotificationPermissionIfNeeded();
         bridgeFault = "";
+        NativeLlamaController.BridgeLaunchSpec bridgeSpec = currentBridgeLaunchSpec();
         dispatchOperation(
                 OperationKind.START_SERVER,
                 requestMetadata(selectedModel.id, false),
@@ -2553,7 +2665,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                         this,
                         operationId,
                         selectedModel,
-                        nativeModels
+                        nativeModels,
+                        bridgeSpec
                 )
         );
     }
@@ -2564,7 +2677,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             dispatchOperation(
                     OperationKind.STOP_BRIDGE,
                     json("stopServerAfter", true),
-                    "STOPPING PI BRIDGE",
+                    t("Завершаю подключение к Pi", "Disconnecting from Pi"),
                     operationId -> termux.runRuntime(
                             operationId,
                             OperationKind.STOP_BRIDGE,
@@ -2588,7 +2701,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.STOP_SERVER,
                 request,
-                "STOPPING LLM CORE",
+                t("Останавливаю модель", "Stopping the model"),
                 operationId -> NativeLlamaController.stopThen(
                         this,
                         operationId,
@@ -2635,11 +2748,33 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.UPDATE_RUNTIME,
                 json("runtimeFingerprint", runtimeFingerprint),
-                "UPDATING PI AGENT",
+                t("Обновляю агента Pi", "Updating Pi agent"),
                 operationId -> termux.runBash(
                         operationId, OperationKind.UPDATE_RUNTIME, updateScript
                 )
         );
+    }
+
+    /** Called only after Pi confirms creation, including a result recovered on resume. */
+    private void showNewSession() {
+        contextUsage = SessionContextUsage.empty(selectedModel.recommendedContext);
+        smartCompactionAttemptSession = null;
+        smartCompactionAttemptTokens = -1L;
+        deck.setGenerationSpeed(null);
+        planLedger = PlanLedger.empty();
+        prefs.setPlanLedger(planLedger);
+
+        // Only replace the local presentation. Pi retains the previous conversation.
+        clearConsole();
+        // The queue already showed this prompt. Dispatch will not append it again.
+        if (queuedPrompt != null) {
+            append(ConsoleEntry.Channel.USER, displayedPrompt(queuedPrompt, queuedPromptPlanRequested));
+        }
+        transcript.flush();
+        if (deck.activeTab() == TabBarView.TAB_SESSIONS) {
+            onTabSelected(TabBarView.TAB_CONSOLE);
+        }
+        appendStatus(t("Открыта новая сессия.", "A new session is open."));
     }
 
     private void newSession() {
@@ -2652,7 +2787,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     json("sessionId", newSessionId)
             );
             operations.dispatched(operation.operationId);
-            setBusy(true, "OPENING NEW SESSION");
+            setBusy(true, t("Открываю новую сессию", "Opening a new session"));
             armWatchdog(operation.operationId, OperationKind.NEW_SESSION);
         } catch (RuntimeException error) {
             append(ConsoleEntry.Channel.ERROR, readableException(error));
@@ -2731,16 +2866,18 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         });
     }
 
+    private boolean eligibleForIdleCompaction() {
+        return activityStarted && !busy && !verifying && bridgeReady && bridgeConnected
+                && !contextCompacting && !composerHasText && queuedPrompt == null
+                && !pendingRpcPrompt.isPending() && pendingPromptAfterCompaction == null
+                && pendingPromptAfterNewSession == null && contextWarningDialog == null
+                && approvalDialog == null && recoveryDialog == null
+                && prefs.smartCompaction() && prefs.hasSession()
+                && contextUsage != null && contextUsage.shouldSmartCompact();
+    }
+
     private void maybeSmartCompactSession() {
-        if (!prefs.smartCompaction()
-                || busy
-                || !bridgeReady
-                || contextCompacting
-                || !prefs.hasSession()
-                || contextUsage == null
-                || !contextUsage.shouldSmartCompact()) {
-            return;
-        }
+        if (!eligibleForIdleCompaction()) return;
         String session = prefs.ensureSessionId();
         if (session.equals(smartCompactionAttemptSession)
                 && contextUsage.tokens < smartCompactionAttemptTokens + 512L) {
@@ -2773,6 +2910,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
         try {
             operations.requestAbort(active.operationId);
+            if (pendingPing != null) pendingPing.cancel(true);
             OperationRecord control = operations.beginControl(
                     OperationKind.ABORT_AGENT,
                     json("targetOperationId", active.operationId.toString())
@@ -2930,51 +3068,90 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.INSTALL_MODEL,
                 requestMetadata(model.id, false),
-                "INSTALLING PRIVATE GGUF",
+                t("Устанавливаю модель GGUF", "Installing GGUF model"),
                 operationId -> nativeModels.installAsync(
                         model,
                         modelDownloads,
-                        new NativeModelStore.Listener() {
-                            @Override
-                            public void onProgress(int percent) {
-                                if (percent % 10 == 0) runOnUiThread(() -> {
-                                    installationPercent = percent;
-                                    refreshUi();
-                                });
-                            }
-
-                            @Override
-                            public void onComplete(boolean valid, String error) {
-                                JSONObject output = new JSONObject();
-                                put(output, "schemaVersion", 1);
-                                put(output, "ok", valid);
-                                if (valid) {
-                                    put(output, "state", "READY");
-                                    put(output, "modelId", model.id);
-                                    put(output, "sha256", model.sha256);
-                                } else {
-                                    JSONObject failure = new JSONObject();
-                                    put(failure, "code", "NATIVE_MODEL_INSTALL_FAILED");
-                                    put(failure, "message", error);
-                                    put(output, "error", failure);
-                                }
-                                CommandResult result = new CommandResult(
-                                        operationId,
-                                        OperationKind.INSTALL_MODEL,
-                                        output.toString(),
-                                        "",
-                                        valid ? 0 : 2,
-                                        0,
-                                        valid ? "" : error
-                                );
-                                runOnUiThread(() -> handleCommandResult(result, false));
-                            }
-                        }
+                        installListener(model, operationId)
                 )
         );
     }
 
+    private NativeModelStore.Listener installListener(ModelSpec model, OperationId operationId) {
+        return new NativeModelStore.Listener() {
+            @Override
+            public void onProgress(int percent) {
+                if (percent % 10 == 0) runOnUiThread(() -> {
+                    installationPercent = percent;
+                    refreshUi();
+                });
+            }
+
+            @Override
+            public void onComplete(boolean valid, String error) {
+                JSONObject output = new JSONObject();
+                put(output, "schemaVersion", 1);
+                put(output, "ok", valid);
+                if (valid) {
+                    put(output, "state", "READY");
+                    put(output, "modelId", model.id);
+                    put(output, "sha256", model.sha256);
+                } else {
+                    JSONObject failure = new JSONObject();
+                    put(failure, "code", "NATIVE_MODEL_INSTALL_FAILED");
+                    put(failure, "message", error);
+                    put(output, "error", failure);
+                }
+                CommandResult result = new CommandResult(
+                        operationId,
+                        OperationKind.INSTALL_MODEL,
+                        output.toString(),
+                        "",
+                        valid ? 0 : 2,
+                        0,
+                        valid ? "" : error
+                );
+                runOnUiThread(() -> handleCommandResult(result, false));
+            }
+        };
+    }
+
+    private void pickTarkh() {
+        if (busy || verifying) return;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                .putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(
+                        "content://com.android.externalstorage.documents/document/"
+                                + PIDECK_FOLDER + "%2FTarkh"));
+        try {
+            startActivityForResult(picker, REQUEST_TARKH_PAIR);
+        } catch (RuntimeException error) {
+            toast(t("Системный проводник недоступен", "File picker unavailable"));
+        }
+    }
+
+    private void importTarkh(ModelSpec model, Uri first, Uri second) {
+        if (busy || verifying || !model.isTarkh()) {
+            toast(t("Дождитесь завершения операции", "Wait for the current operation"));
+            return;
+        }
+        updateCapacity();
+        if (nativeModels.usableSpace() < ModelCatalog.requiredStorageForPrivateInstall(model)) {
+            toast(t("Для двух файлов нужно 13,6 ГиБ свободного места", "Free 13.6 GiB for both files"));
+            return;
+        }
+        installationPercent = 0;
+        dispatchOperation(OperationKind.INSTALL_MODEL, requestMetadata(model.id, false),
+                t("Проверяю и устанавливаю Tarkh", "Verifying and installing Tarkh"),
+                op -> nativeModels.installTarkhAsync(model, getContentResolver(), first, second,
+                        installListener(model, op)));
+    }
+
     private void verifyModel(ModelSpec model) {
+        if (model.isTarkh()) { pickTarkh(); return; }
         if (busy || verifying) return;
         if (modelDownloads.state(model).isActive()) return;
         verifying = true;
@@ -3106,7 +3283,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
      */
     private void reportModelSizeMismatch(ModelSpec model, long actualBytes) {
         FailureCardView.Failure failure = new FailureCardView.Failure(
-                t("ФАЙЛ НЕ ПОДХОДИТ", "WRONG FILE"),
+                t("Файл не подходит", "Wrong file"),
                 t("Это не ", "This is not ") + model.title,
                 t("Ожидается ", "Expected ") + model.humanSize()
                         + t(", выбрано ", ", selected ") + ModelSpec.humanBytes(actualBytes)
@@ -3135,7 +3312,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                         "Android did not give the app access to the shared GGUF copy.")
                 : detail;
         FailureCardView.Failure failure = new FailureCardView.Failure(
-                t("НУЖЕН ДОСТУП", "ACCESS NEEDED"),
+                t("Нужен доступ", "Access needed"),
                 t("Модель видна, но закрыта Android", "The model is visible but Android blocks it"),
                 explanation + t(" Это бывает после переустановки: пакет тот же, "
                                 + "но Linux UID приложения уже другой. Файл не повреждён и не удалён.",
@@ -3158,6 +3335,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void confirmDownload(ModelSpec model) {
+        if (model.isTarkh()) { pickTarkh(); return; }
         if (busy || verifying) {
             toast(t("Дождитесь завершения текущей операции", "Wait for the current operation to finish"));
             return;
@@ -3177,40 +3355,42 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 : t("\n\nWi‑Fi/нетарифицируемая сеть обнаружена.",
                         "\n\nWi‑Fi/unmetered network detected.");
         boolean allowMetered = isMetered();
-        new AlertDialog.Builder(this)
-                .setTitle(t("Загрузить ", "Download ") + model.title + "?")
-                .setMessage(modelNote(model) + "\n\n" + model.humanSize() + " · " + model.repo
-                        + t("\nМесто для установки: ", "\nSpace needed to install: ")
-                        + humanBytes(ModelCatalog.requiredStorageForFreshInstall(model))
-                        + t(" · свободно ", " · free ") + humanBytes(available)
-                        + t("\nIncoming будет сохранён в Download/PiDeck/incoming, "
-                                + "затем проверен и скопирован в приватный PiDeck store.",
-                        "\nThe incoming file will be saved to Download/PiDeck/incoming, "
-                                + "then verified and copied into the private PiDeck store.")
-                        + networkNote)
-                .setNegativeButton(t("Отмена", "Cancel"), null)
-                .setPositiveButton(
-                        allowMetered
-                                ? t("По мобильной сети", "Over mobile data")
-                                : t("Загрузить", "Download"),
-                        (dialog, which) -> {
-                    selectedModel = model;
-                    modelSelectionRequired = false;
-                    prefs.setSelectedModelId(model.id);
-                    prefs.setModelVerified(model, false);
-                    prefs.setPrivateModelInstalled(model, false);
-                    verificationFault = "";
-                    try {
-                        modelDownloads.start(model, allowMetered);
-                        append(ConsoleEntry.Channel.SYSTEM,
-                                t("Hugging Face download запущен: ", "Hugging Face download started: ")
-                                        + model.title + " · " + model.humanSize());
-                    } catch (RuntimeException error) {
-                        append(ConsoleEntry.Channel.ERROR, "DownloadManager: " + readableException(error));
-                    }
-                    refreshUi();
-                })
-                .show();
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Загрузить ", "Download ") + model.title + "?")
+                        .setMessage(modelNote(model) + "\n\n" + model.humanSize() + " · " + model.repo
+                                + t("\nМесто для установки: ", "\nSpace needed to install: ")
+                                + humanBytes(ModelCatalog.requiredStorageForFreshInstall(model))
+                                + t(" · свободно ", " · free ") + humanBytes(available)
+                                + t("\nIncoming будет сохранён в Download/PiDeck/incoming, "
+                                        + "затем проверен и скопирован в приватный PiDeck store.",
+                                "\nThe incoming file will be saved to Download/PiDeck/incoming, "
+                                        + "then verified and copied into the private PiDeck store.")
+                                + networkNote)
+                        .setNegativeButton(t("Отмена", "Cancel"), null)
+                        .setPositiveButton(
+                                allowMetered
+                                        ? t("По мобильной сети", "Over mobile data")
+                                        : t("Загрузить", "Download"),
+                                (dialog, which) -> {
+                            selectedModel = model;
+                            modelSelectionRequired = false;
+                            prefs.setSelectedModelId(model.id);
+                            prefs.setModelVerified(model, false);
+                            prefs.setPrivateModelInstalled(model, false);
+                            verificationFault = "";
+                            try {
+                                modelDownloads.start(model, allowMetered);
+                                append(ConsoleEntry.Channel.SYSTEM,
+                                        t("Hugging Face download запущен: ", "Hugging Face download started: ")
+                                                + model.title + " · " + model.humanSize());
+                            } catch (RuntimeException error) {
+                                append(ConsoleEntry.Channel.ERROR, "DownloadManager: " + readableException(error));
+                            }
+                            refreshUi();
+                        }),
+                deck.style()
+        );
     }
 
     /**
@@ -3289,28 +3469,31 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             toast(t("Дождитесь завершения текущей операции", "Wait for the current operation to finish"));
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle(t("Удалить incoming source?", "Delete the incoming source?"))
-                .setMessage(t("Будет удалена только общая копия ", "Only the shared copy ")
-                        + modelDownloads.fileFor(model).getAbsolutePath()
-                        + t(". Приватная read-only GGUF, Pi и проекты останутся.",
-                                " will be deleted. The private read-only GGUF, Pi and projects stay."))
-                .setNegativeButton(t("Отмена", "Cancel"), null)
-                .setPositiveButton(t("Удалить", "Delete"), (dialog, which) -> {
-                    prefs.setModelVerified(model, false);
-                    boolean deleted = modelDownloads.delete(model);
-                    if (deleted) {
-                        append(ConsoleEntry.Channel.SYSTEM,
-                                t("Shared incoming source для ", "Shared incoming source for ") + model.title
-                                        + t(" удалён.", " deleted."));
-                    } else {
-                        append(ConsoleEntry.Channel.ERROR,
-                                t("Android не разрешил удалить ", "Android did not allow deleting ")
-                                        + model.fileName + ".");
-                    }
-                    refreshUi();
-                })
-                .show();
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Удалить incoming source?", "Delete the incoming source?"))
+                        .setMessage(t("Будет удалена только общая копия ", "Only the shared copy ")
+                                + modelDownloads.fileFor(model).getAbsolutePath()
+                                + t(". Приватная read-only GGUF, Pi и проекты останутся.",
+                                        " will be deleted. The private read-only GGUF, Pi and projects stay."))
+                        .setNegativeButton(t("Отмена", "Cancel"), null)
+                        .setPositiveButton(t("Удалить", "Delete"), (dialog, which) -> {
+                            prefs.setModelVerified(model, false);
+                            boolean deleted = modelDownloads.delete(model);
+                            if (deleted) {
+                                append(ConsoleEntry.Channel.SYSTEM,
+                                        t("Shared incoming source для ", "Shared incoming source for ") + model.title
+                                                + t(" удалён.", " deleted."));
+                            } else {
+                                append(ConsoleEntry.Channel.ERROR,
+                                        t("Android не разрешил удалить ", "Android did not allow deleting ")
+                                                + model.fileName + ".");
+                            }
+                            refreshUi();
+                        }),
+                deck.style(),
+                true
+        );
     }
 
     /** ЯДРО now owns the model matrix and the core controls; boot steps deep-link into it. */
@@ -3328,6 +3511,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         state.autostartCore = prefs.autostartCore();
         state.coreIdleTimeoutMinutes = prefs.coreIdleTimeoutMinutes();
         state.thermalPacing = prefs.thermalPacing();
+        state.tarkhContext = selectedModel.isTarkh() ? selectedModel.recommendedContext : 0;
         state.smartCompaction = prefs.smartCompaction();
         state.language = uiLanguage;
 
@@ -3493,9 +3677,19 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         ));
         state.info.add(new CoreRootView.InfoRow(
                 "pi runtime",
-                prefs.isCoreReady() ? t("готов", "ready") : t("не установлен", "not installed"),
+                prefs.isCoreReady()
+                        ? (detectedPiVersion.isBlank() ? t("готов", "ready") : detectedPiVersion)
+                        : t("не установлен", "not installed"),
                 prefs.isCoreReady() ? palette.ok : palette.warn
         ));
+        JSONObject installedPackages = prefs.runtimePackages();
+        if (installedPackages.length() > 0) {
+            state.info.add(new CoreRootView.InfoRow(
+                    "Node.js / Python",
+                    installedPackages.optString("nodejs", "—") + " / "
+                            + installedPackages.optString("python", "—"), palette.text
+            ));
+        }
         state.info.add(new CoreRootView.InfoRow(
                 t("llm сервер", "llm server"),
                 serverReady ? "127.0.0.1:8080" : t("остановлен", "stopped"),
@@ -3555,8 +3749,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         ));
 
         if (serverReady) {
-            state.stopCoreLabel = t("Остановить ядро · освободить ", "Stop core · free ")
-                    + humanBytes(selectedModel.estimatedPeakBytes());
+            state.stopCoreLabel = t("Остановить ядро", "Stop core");
             state.onStopCore = this::stopServer;
         }
         deck.renderCore(state);
@@ -3573,11 +3766,9 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         boolean fits = totalRam >= model.minimumAvailableMiB * 1_048_576L;
         boolean recommended = model.equals(recommendedModel);
 
-        String meta = speedProfile(model) + " · " + model.humanSize()
+        String meta = (model.isTarkh() ? t("Эксперимент · i8mm", "Experimental · i8mm") : speedProfile(model))
+                + " · " + model.humanSize()
                 + t(" · контекст ", " · context ") + model.recommendedContext;
-        if (recommended) {
-            meta += t(" · рекомендуем", " · recommended");
-        }
 
         ModelLifecycle.Facts facts = new ModelLifecycle.Facts();
         facts.fits = fits;
@@ -3693,6 +3884,13 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             }
         }
 
+        if (model.isTarkh() && !privateReady && stage != ModelLifecycle.Stage.INSTALLING && fits) {
+            state = t("Выделите оба файла · M-Compact и qwen4_ple.tarkh", "Select both files · M-Compact and qwen4_ple.tarkh");
+            actionLabel = t("Установить и выбрать", "Install and select");
+            action = this::pickTarkh;
+            secondaryLabel = null;
+            secondary = null;
+        }
         if (busy || verifying) {
             action = null;
             secondary = null;
@@ -3703,6 +3901,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 state,
                 stateColor,
                 selected,
+                recommended,
                 fits,
                 percent,
                 actionLabel,
@@ -3716,7 +3915,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private void showModelDetails(ModelSpec model) {
         updateCapacity();
         long requiredStorage = nativeModels.isInstalled(model) ? 0
-                : modelDownloads.isDownloaded(model)
+                : model.isTarkh() || modelDownloads.isDownloaded(model)
                 ? ModelCatalog.requiredStorageForPrivateInstall(model)
                 : ModelCatalog.requiredStorageForFreshInstall(model);
         String details = modelNote(model)
@@ -3730,20 +3929,22 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 + "\n" + t("Контекст в приложении: ", "In-app context: ") + model.recommendedContext
                 + "\n" + t("Файл для подключения: ", "File to attach: ") + model.fileName
                 + "\n" + t("Лицензия: ", "License: ") + model.licenseSpdx;
-        new AlertDialog.Builder(this)
-                .setTitle(model.title)
-                .setMessage(details)
-                .setPositiveButton(t("Закрыть", "Close"), null)
-                .setNeutralButton(t("Страница модели", "Model page"), (dialog, which) -> {
-                    Intent intent = new Intent(Intent.ACTION_VIEW,
-                            Uri.parse("https://huggingface.co/" + model.repo));
-                    try {
-                        startActivity(intent);
-                    } catch (android.content.ActivityNotFoundException error) {
-                        toast(t("Браузер не установлен", "No browser installed"));
-                    }
-                })
-                .show();
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(model.title)
+                        .setMessage(details)
+                        .setPositiveButton(t("Закрыть", "Close"), null)
+                        .setNeutralButton(t("Страница модели", "Model page"), (dialog, which) -> {
+                            Intent intent = new Intent(Intent.ACTION_VIEW,
+                                    Uri.parse("https://huggingface.co/" + model.repo));
+                            try {
+                                startActivity(intent);
+                            } catch (android.content.ActivityNotFoundException error) {
+                                toast(t("Браузер не установлен", "No browser installed"));
+                            }
+                        }),
+                deck.style()
+        );
     }
 
     /** Keep the recommendation stable while its selected model already occupies native RAM. */
@@ -3827,23 +4028,41 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void renameSession(String id, String currentTitle) {
+        DeckStyle dialogStyle = deck.style();
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(
+                dialogStyle.dp(22), dialogStyle.dp(10), dialogStyle.dp(22), dialogStyle.dp(4)
+        );
         android.widget.EditText input = new android.widget.EditText(this);
         input.setSingleLine(true);
         input.setText(currentTitle);
         input.setSelectAllOnFocus(true);
-        new AlertDialog.Builder(this)
-                .setTitle(t("Название сессии", "Session name"))
-                .setMessage(t(
-                        "Название хранится только на этом телефоне.",
-                        "The name is kept on this phone only."
-                ))
-                .setView(input)
-                .setNegativeButton(t("Отмена", "Cancel"), null)
-                .setPositiveButton(t("Сохранить", "Save"), (dialog, which) -> {
-                    prefs.setSessionAlias(id, input.getText().toString());
-                    renderSessionsRoot();
-                })
-                .show();
+        input.setTextColor(palette.text);
+        input.setHintTextColor(palette.muted);
+        input.setTextSize(14.5f * dialogStyle.textScale());
+        input.setPadding(
+                dialogStyle.dp(14), dialogStyle.dp(12), dialogStyle.dp(14), dialogStyle.dp(12)
+        );
+        input.setBackground(dialogStyle.outlined(palette.cardFill, palette.accent, 7));
+        container.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Название сессии", "Session name"))
+                        .setMessage(t(
+                                "Название хранится только на этом телефоне.",
+                                "The name is kept on this phone only."
+                        ))
+                        .setView(container)
+                        .setNegativeButton(t("Отмена", "Cancel"), null)
+                        .setPositiveButton(t("Сохранить", "Save"), (dialog, which) -> {
+                            prefs.setSessionAlias(id, input.getText().toString());
+                            renderSessionsRoot();
+                        }),
+                dialogStyle
+        );
     }
 
     private void archiveSession(String id) {
@@ -3880,38 +4099,45 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private void confirmClearSessions() {
         if (!canClearSessions()) return;
-        new AlertDialog.Builder(this)
-                .setTitle(t("Удалить все сессии?", "Delete all sessions?"))
-                .setMessage(t(
-                        "История всех сессий, включая текущую и архив, будет удалена без "
-                                + "возможности восстановления. Откроется пустая сессия.",
-                        "All session history, including the current session and archive, will be "
-                                + "permanently deleted. An empty session will open."
-                ))
-                .setNegativeButton(t("Отмена", "Cancel"), null)
-                .setPositiveButton(t("Удалить всё", "Delete all"), (dialog, which) -> {
-                    // A turn can start while the confirmation is open: check again at commit.
-                    if (!canClearSessions()) return;
-                    dispatchOperation(
-                            OperationKind.CLEAR_SESSIONS,
-                            json("confirmDelete", true),
-                            t("Удаляю историю сессий", "Deleting session history"),
-                            operationId -> {
-                                clearingSessionHistory = true;
-                                clearedHistoryBridgeInstance = observedBridgeInstance;
-                                bridgeReady = false;
-                                try {
-                                    termux.runRuntime(operationId, OperationKind.CLEAR_SESSIONS,
-                                            "clear-sessions", "{\"confirmDelete\":true}");
-                                } catch (RuntimeException error) {
-                                    clearingSessionHistory = false;
-                                    clearedHistoryBridgeInstance = null;
-                                    throw error;
-                                }
-                            }
-                    );
-                })
-                .show();
+        String preview = archivedSessionCount >= 0 && sessionsFault.isEmpty()
+                ? t("В списке " + sessionCount + " · в архиве " + archivedSessionCount,
+                    "In list " + sessionCount + " · archived " + archivedSessionCount) + "\n\n"
+                : "";
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Удалить все сессии?", "Delete all sessions?"))
+                        .setMessage(preview + t(
+                                "История всех сессий, включая текущую и архив, будет удалена без "
+                                        + "возможности восстановления. Откроется пустая сессия.",
+                                "All session history, including the current session and archive, will be "
+                                        + "permanently deleted. An empty session will open."
+                        ))
+                        .setNegativeButton(t("Отмена", "Cancel"), null)
+                        .setPositiveButton(t("Удалить всё", "Delete all"), (dialog, which) -> {
+                            // A turn can start while the confirmation is open: check again at commit.
+                            if (!canClearSessions()) return;
+                            dispatchOperation(
+                                    OperationKind.CLEAR_SESSIONS,
+                                    json("confirmDelete", true),
+                                    t("Удаляю историю сессий", "Deleting session history"),
+                                    operationId -> {
+                                        clearingSessionHistory = true;
+                                        clearedHistoryBridgeInstance = observedBridgeInstance;
+                                        bridgeReady = false;
+                                        try {
+                                            termux.runRuntime(operationId, OperationKind.CLEAR_SESSIONS,
+                                                    "clear-sessions", "{\"confirmDelete\":true}");
+                                        } catch (RuntimeException error) {
+                                            clearingSessionHistory = false;
+                                            clearedHistoryBridgeInstance = null;
+                                            throw error;
+                                        }
+                                    }
+                            );
+                        }),
+                deck.style(),
+                true
+        );
     }
 
     private boolean canClearSessions() {
@@ -4003,6 +4229,11 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             ) + readableException(error));
             return;
         }
+        // Pi owns the complete history. Replace the visible tail when switching.
+        clearConsole();
+        contextUsage = SessionContextUsage.empty(selectedModel.recommendedContext);
+        smartCompactionAttemptSession = null;
+        smartCompactionAttemptTokens = -1L;
         onTabSelected(TabBarView.TAB_CONSOLE);
         JSONArray recent = recentMessages(id);
         append(ConsoleEntry.Channel.SYSTEM,
@@ -4019,6 +4250,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             append("user".equals(message.optString("role"))
                     ? ConsoleEntry.Channel.USER : ConsoleEntry.Channel.AGENT, text);
         }
+        transcript.flush();
         if (serverReady) main.post(this::restartBridge);
     }
 
@@ -4076,6 +4308,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private void setBusy(boolean value, String label) {
         busy = value;
+        idleCompaction.refresh();
         busyPhase = value && label != null ? label : "";
         deck.setBusy(value, label);
         deck.setStopAvailable(value && isStoppable(operations.active()));
@@ -4227,7 +4460,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         dispatchOperation(
                 OperationKind.START_BRIDGE,
                 request,
-                "STARTING PI RPC BRIDGE",
+                t("Подключаюсь к Pi", "Connecting to Pi"),
                 operationId -> {
                     JSONObject input = runtimeRequest(operationId);
                     put(input, "token", bridgeTokenStore.getOrCreate());
@@ -4252,10 +4485,49 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private void restartBridge() {
         if (busy || !serverReady) return;
+        if (bridgeConnected && rpc != null && runtimeAssetsCurrent()) {
+            OperationId operationId = OperationId.create();
+            String sessionId = prefs.ensureSessionId();
+            String systemPrompt = prefs.systemPrompt();
+            SystemPromptSettings.Mode systemPromptMode = prefs.systemPromptMode();
+            JSONObject body = runtimeRequest(operationId);
+            put(body, "modelId", selectedModel.id);
+            put(body, "accessProfile", accessProfile.wireName());
+            put(body, "autonomousUntilMs", accessProfile == AccessProfile.AUTONOMOUS
+                    ? prefs.autonomousUntilMs() : 0L);
+            put(body, "agentMode", agentMode.wireName());
+            put(body, "sessionId", sessionId);
+            put(body, "systemPromptMode", systemPromptMode.wireName());
+            put(body, "systemPrompt", systemPrompt);
+            setBusy(true, t("Обновляю параметры Pi", "Updating Pi settings"));
+            io.execute(() -> {
+                try {
+                    rpc.reconfigure(body);
+                    runOnUiThread(() -> {
+                        bridgeReady = true;
+                        bridgeConnected = true;
+                        bridgeFault = "";
+                        setBusy(false, null);
+                        appendStatus(t("Pi готов · ", "Pi is ready · ") + accessProfile.label);
+                    });
+                } catch (Exception ignored) {
+                    runOnUiThread(() -> {
+                        setBusy(false, null);
+                        restartBridgeViaTermux();
+                    });
+                }
+            });
+            return;
+        }
+        restartBridgeViaTermux();
+    }
+
+    private void restartBridgeViaTermux() {
+        if (busy || !serverReady) return;
         dispatchOperation(
                 OperationKind.STOP_BRIDGE,
                 json("startBridgeAfter", true),
-                "RESTARTING PI BRIDGE",
+                t("Переподключаюсь к Pi", "Reconnecting to Pi"),
                 operationId -> termux.runRuntime(
                         operationId,
                         OperationKind.STOP_BRIDGE,
@@ -4362,7 +4634,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                     && active.state != OperationState.UNKNOWN) {
                                 operations.timeout(active.operationId);
                                 busy = true;
-                                deck.setBusy(true, "OPERATION STATE // UNKNOWN");
+                                deck.setBusy(true, t("Уточняю состояние задачи", "Checking task status"));
                             }
                             if (approvalDialog != null) approvalDialog.dismiss();
                             deck.dismissDecision();
@@ -4392,13 +4664,13 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             prefs.setBridgeCursor(instanceId, 0L);
         }
         bridgeConnected = true;
-        JSONObject sessionStats = state.optJSONObject("sessionStats");
+        JSONObject sessionStats = selectedModel.matchesRuntime(state) ? state.optJSONObject("sessionStats") : null;
         contextUsage = SessionContextUsage.parse(
                 sessionStats == null ? null : sessionStats.optJSONObject("contextUsage"),
                 selectedModel.recommendedContext
         );
         contextCompacting = state.optBoolean("compacting", false);
-        boolean sameModel = selectedModel.id.equals(state.optString("modelId"));
+        boolean sameModel = selectedModel.matchesRuntime(state);
         boolean sameProfile = accessProfile.wireName().equals(state.optString("accessProfile"));
         boolean sameAgentMode = agentMode.wireName().equals(state.optString("agentMode", "agent"));
         String prompt = prefs.systemPrompt();
@@ -4430,7 +4702,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         JSONObject server = state.optJSONObject("server");
         serverReady = server != null
                 && "READY".equals(server.optString("state"))
-                && selectedModel.id.equals(server.optString("modelId"));
+                && selectedModel.matchesRuntime(server);
 
         OperationRecord active = operations.active();
         boolean sessionTransitionPending = active != null
@@ -4508,7 +4780,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                                             + "was not retried automatically."
                             ));
                 } else {
-                    setBusy(true, "OPERATION STATE // JOURNAL CATCH-UP");
+                    setBusy(true, t("Восстанавливаю события задачи", "Restoring task events"));
                 }
             } else if ((active.kind == OperationKind.AGENT_TURN
                     || active.kind == OperationKind.NEW_SESSION
@@ -4516,7 +4788,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     && !active.state.isTerminal()
                     && active.state != OperationState.UNKNOWN) {
                 operations.timeout(active.operationId);
-                setBusy(true, "OPERATION STATE // UNKNOWN");
+                setBusy(true, t("Уточняю состояние задачи", "Checking task status"));
             }
         } else if (!contextCompacting && inferenceActive) {
             setInferenceActive(false, "");
@@ -4525,7 +4797,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         if (bridgeReady && bridgeConnected && queuedPrompt != null) {
             main.post(this::dispatchQueuedPrompt);
         }
-        main.postDelayed(this::maybeSmartCompactSession, 750L);
+        idleCompaction.refresh();
     }
 
     private void handleBridgeGap(String instanceId, long earliestReceived) {
@@ -4536,7 +4808,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         OperationRecord active = operations.active();
         if (active != null && !active.state.isTerminal()) {
             operations.timeout(active.operationId);
-            setBusy(true, "EVENT GAP // RECONCILE");
+            setBusy(true, t("Проверяю пропущенные события", "Checking missing events"));
         }
         append(ConsoleEntry.Channel.ERROR,
                 t(
@@ -4600,8 +4872,22 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
     }
 
+    private void showPrefill(BridgeEvent event) {
+        if (!selectedModel.isTarkh() || event.operationId == null
+                || !event.operationId.equals(operations.activeOperationId()) || !busy) return;
+        String label = PrefillStatus.label(event.payload, selectedModel.recommendedContext, uiLanguage);
+        if (label == null) return;
+        inferencePhase = label;
+        deck.setExecutionLabel(label);
+        deck.setGenerationProgress(label);
+    }
+
     private void handleBridgeEvent(BridgeEvent event, RpcCompletion completion) {
         if (ignoreClearedHistory(event.bridgeInstanceId)) return;
+        if (android.util.Log.isLoggable("PiDeckPerf", android.util.Log.DEBUG)) {
+            String marker = event.timingMarker();
+            if (marker != null) android.util.Log.d("PiDeckPerf", marker);
+        }
         observedBridgeInstance = event.bridgeInstanceId;
         if (event.operationId != null
                 && stallState != null
@@ -4617,7 +4903,10 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             default -> true;
         };
         switch (event.type) {
+            case DIAGNOSTIC -> showPrefill(event);
             case BRIDGE_READY -> {
+                // Journal replay may include another window or the previous model.
+                if (!selectedModel.matchesRuntime(event.payload)) break;
                 bridgeConnected = true;
                 bridgeReady = true;
                 bridgeFault = "";
@@ -4630,6 +4919,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     )
             );
             case PI_STARTED -> {
+                // Journal replay may include another window or the previous model.
+                if (!selectedModel.matchesRuntime(event.payload)) break;
                 bridgeReady = true;
                 main.post(this::dispatchQueuedPrompt);
             }
@@ -4707,8 +4998,9 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     transcript.save(deck.entries());
                     // The row is what makes a long turn legible, so it moves on every event.
                     turnPhase = TurnPhase.TOOL;
-                    deck.setExecutionLabel(verb + " " + argument);
-                    setInferenceActive(true, TurnPhase.TOOL.progressLabel(uiLanguage, verb + " " + argument));
+                    String operation = dev.pideck.app.ui.TraceFeedView.operation(verb, argument, uiLanguage);
+                    deck.setExecutionLabel(operation);
+                    setInferenceActive(true, TurnPhase.TOOL.progressLabel(uiLanguage, operation));
                 }
             }
             case TOOL_CALL_COMPLETED -> {
@@ -4737,12 +5029,12 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 }
             }
             case SESSION_STATS_CHANGED -> {
-                contextUsage = SessionContextUsage.parse(
-                        event.payload.optJSONObject("contextUsage"),
-                        selectedModel.recommendedContext
-                );
+                JSONObject usage = event.payload.optJSONObject("contextUsage");
+                if (selectedModel.isTarkh() && usage != null
+                        && usage.optInt("contextWindow", -1) != selectedModel.recommendedContext) break;
+                contextUsage = SessionContextUsage.parse(usage, selectedModel.recommendedContext);
                 refreshUi();
-                main.post(this::maybeSmartCompactSession);
+                idleCompaction.refresh();
             }
             case CONTEXT_COMPACTION_STARTED -> {
                 contextCompacting = true;
@@ -4858,17 +5150,11 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 } catch (RuntimeException ignored) {
                     prefs.startNewSession();
                 }
-                appendStatus(t("Открыта новая сессия.", "A new session is open."));
-                contextUsage = SessionContextUsage.empty(selectedModel.recommendedContext);
-                smartCompactionAttemptSession = null;
-                smartCompactionAttemptTokens = -1L;
-                deck.setGenerationSpeed(null);
+                showNewSession();
                 String pending = pendingPromptAfterNewSession;
                 boolean pendingPlan = pendingPlanAfterNewSession;
                 pendingPromptAfterNewSession = null;
                 pendingPlanAfterNewSession = false;
-                planLedger = PlanLedger.empty();
-                prefs.setPlanLedger(planLedger);
                 if (pending != null) main.post(() -> sendPromptNow(pending, pendingPlan));
             } else {
                 pendingPromptAfterNewSession = null;
@@ -4953,7 +5239,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             setInferenceActive(false, "");
         }
         if (record.kind == OperationKind.AGENT_TURN) {
-            main.postDelayed(this::maybeSmartCompactSession, 750L);
+            idleCompaction.refresh();
         }
     }
 
@@ -4975,6 +5261,10 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 return;
             }
             showPlanDecision(event, approvalId, decision);
+            return;
+        }
+        if (decision != null && "ping".equals(decision.optString("kind"))) {
+            showPingDecision(event, approvalId, decision.optString("host"));
             return;
         }
         if (accessProfile != AccessProfile.CONFIRM_CHANGES) {
@@ -5016,6 +5306,65 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             currentApprovalId = null;
         });
         approvalDialog.show();
+        DeckDialogs.apply(approvalDialog, deck.style());
+    }
+
+    private boolean canPing(BridgeEvent event, String host) {
+        OperationRecord active = operations.active();
+        return active != null && active.kind == OperationKind.AGENT_TURN
+                && active.operationId.equals(event.operationId) && !active.state.isTerminal()
+                && active.state != OperationState.ABORT_REQUESTED
+                && !active.request.optBoolean("planRequested", false)
+                && agentMode == AgentMode.AGENT && accessProfile != AccessProfile.READ_ONLY
+                && (accessProfile != AccessProfile.AUTONOMOUS || prefs.accessProfile() == accessProfile)
+                && AndroidPing.validHost(host) && (pendingPing == null || pendingPing.isDone());
+    }
+
+    private void showPingDecision(BridgeEvent event, String id, String host) {
+        // Leave 15 seconds for the bounded command and RPC delivery after the decision.
+        long remaining = event.payload.optLong("expiresAtEpochMs") - System.currentTimeMillis() - 15_000L;
+        if (!canPing(event, host) || remaining <= 0) {
+            sendApproval(event, false);
+            return;
+        }
+        long deadline = SystemClock.elapsedRealtime() + Math.min(remaining, 30_000L);
+        currentApprovalId = id;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(t("Проверить пинг до ", "Ping ") + host + "?")
+                .setMessage(t(
+                        "PI//DECK отправит 4 пакета ICMP через сеть приложения. Если VPN включён только для Termux, проверка пройдёт вне этого VPN.",
+                        "PI//DECK will send 4 ICMP packets on its own network. A VPN covering only Termux will not carry this traffic."))
+                .setNegativeButton(t("Запретить", "Deny"), (d, w) -> sendApproval(event, false))
+                .setPositiveButton(t("Разрешить один раз", "Allow once"), (d, w) -> {
+                    if (!id.equals(currentApprovalId) || !canPing(event, host)
+                            || SystemClock.elapsedRealtime() >= deadline) {
+                        sendApproval(event, false);
+                        return;
+                    }
+                    UiLanguage language = uiLanguage;
+                    pendingPing = io.submit(() -> {
+                        if (SystemClock.elapsedRealtime() >= deadline) {
+                            deliverApproval(event, false, null);
+                            return;
+                        }
+                        String result = AndroidPing.run(host, language);
+                        if (!Thread.currentThread().isInterrupted()) deliverApproval(event, true, result);
+                    });
+                })
+                .setOnCancelListener(d -> sendApproval(event, false))
+                .create();
+        Runnable expire = () -> { if (dialog.isShowing()) dialog.cancel(); };
+        dialog.setOnDismissListener(d -> {
+            main.removeCallbacks(expire);
+            if (approvalDialog == dialog) {
+                approvalDialog = null;
+                currentApprovalId = null;
+            }
+        });
+        approvalDialog = dialog;
+        dialog.show();
+        DeckDialogs.apply(dialog, deck.style());
+        main.postDelayed(expire, Math.min(remaining, 30_000L));
     }
 
     private void showPlanDecision(
@@ -5104,22 +5453,22 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void sendApproval(BridgeEvent event, boolean confirmed) {
-        io.execute(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("approvalId", event.payload.getString("approvalId"));
-                payload.put("confirmed", confirmed);
-                rpc.command(event.operationId, "APPROVAL_DECISION", payload);
-            } catch (Exception error) {
-                runOnUiThread(() -> append(
-                        ConsoleEntry.Channel.ERROR,
-                        t(
-                                "Approval не доставлен; bridge применит deny по timeout.",
-                                "The approval was not delivered; the bridge will deny it on timeout."
-                        )
-                ));
-            }
-        });
+        io.execute(() -> deliverApproval(event, confirmed, null));
+    }
+
+    private void deliverApproval(BridgeEvent event, boolean confirmed, String pingResult) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("approvalId", event.payload.getString("approvalId"));
+            payload.put("confirmed", confirmed);
+            if (pingResult != null) payload.put("pingResult", pingResult);
+            rpc.command(event.operationId, "APPROVAL_DECISION", payload);
+        } catch (Exception error) {
+            runOnUiThread(() -> append(ConsoleEntry.Channel.ERROR, t(
+                    "Не удалось передать ответ. По истечении срока запрос будет отклонён.",
+                    "Could not deliver the response. The request will expire."
+            )));
+        }
     }
 
     private void failRpcDispatch(OperationId operationId, Exception error) {
@@ -5135,7 +5484,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
         if (!ownsUi) return;
         if (!definitive) {
-            setBusy(true, "OPERATION STATE // UNKNOWN");
+            setBusy(true, t("Уточняю состояние задачи", "Checking task status"));
             append(ConsoleEntry.Channel.SYSTEM,
                     t(
                             "Bridge мог принять RPC-команду, но подтверждение потеряно. "
@@ -5200,25 +5549,28 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             return;
         }
         if (target == AccessProfile.AUTONOMOUS) {
-            new AlertDialog.Builder(this)
-                    .setTitle(target == accessProfile
-                            ? t("Продлить AUTONOMOUS?", "Extend AUTONOMOUS?")
-                            : t("Включить AUTONOMOUS?", "Enable AUTONOMOUS?"))
-                    .setMessage(t(
-                            "Агент может выполнять shell-команды и изменять любые файлы, "
-                                    + "доступные пользователю Termux. Workspace-ограничение не является "
-                                    + "системной песочницей. Доступ истечёт через 30 минут; "
-                                    + "уже начатая задача не будет оборвана.",
-                            "The agent may run shell commands and modify any files available "
-                                    + "to the Termux user. The workspace boundary is not an OS sandbox. "
-                                    + "Access expires after 30 minutes; a task already in progress is not interrupted."
-                    ))
-                    .setNegativeButton(t("Отмена", "Cancel"), null)
-                    .setPositiveButton(t(
-                            "Понимаю риск", "I understand the risk"
-                    ), (dialog, which) ->
-                            applyAccessProfile(target))
-                    .show();
+            DeckDialogs.show(
+                    new AlertDialog.Builder(this)
+                            .setTitle(target == accessProfile
+                                    ? t("Продлить AUTONOMOUS?", "Extend AUTONOMOUS?")
+                                    : t("Включить AUTONOMOUS?", "Enable AUTONOMOUS?"))
+                            .setMessage(t(
+                                    "Агент может выполнять shell-команды и изменять любые файлы, "
+                                            + "доступные пользователю Termux. Workspace-ограничение не является "
+                                            + "системной песочницей. Доступ истечёт через 30 минут; "
+                                            + "уже начатая задача не будет оборвана.",
+                                    "The agent may run shell commands and modify any files available "
+                                            + "to the Termux user. The workspace boundary is not an OS sandbox. "
+                                            + "Access expires after 30 minutes; a task already in progress is not interrupted."
+                            ))
+                            .setNegativeButton(t("Отмена", "Cancel"), null)
+                            .setPositiveButton(t(
+                                    "Понимаю риск", "I understand the risk"
+                            ), (dialog, which) ->
+                                    applyAccessProfile(target)),
+                    deck.style(),
+                    true
+            );
             return;
         }
         applyAccessProfile(target);
@@ -5271,13 +5623,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void showOperationDiagnostics() {
-        new AlertDialog.Builder(this)
-                .setTitle(t("Последние операции", "Recent operations"))
-                .setMessage(DiagnosticReport.operationSummary(operationStore.list()))
-                .setNegativeButton(t("Закрыть", "Close"), null)
-                .setPositiveButton(t("Экспорт JSON", "Export JSON"), (dialog, which) ->
-                        exportDiagnosticReport())
-                .show();
+        DeckDialogs.show(
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Последние операции", "Recent operations"))
+                        .setMessage(DiagnosticReport.operationSummary(operationStore.list()))
+                        .setNegativeButton(t("Закрыть", "Close"), null)
+                        .setPositiveButton(t("Экспорт JSON", "Export JSON"), (dialog, which) ->
+                                exportDiagnosticReport()),
+                deck.style()
+        );
     }
 
     private void exportDiagnosticReport() {
@@ -5429,6 +5783,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private JSONObject runtimeRequest(OperationId operationId) {
         JSONObject value = new JSONObject();
+        if (selectedModel.isTarkh()) put(value, "tarkhContext", selectedModel.recommendedContext);
         put(value, "schemaVersion", 1);
         put(value, "operationId", operationId.toString());
         return value;
@@ -5501,10 +5856,16 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         String value = rawArgs.trim();
         try {
             JSONObject parsed = new JSONObject(value);
-            for (String key : new String[]{"path", "file", "filePath", "command", "pattern", "query"}) {
+            for (String key : new String[]{"path", "file", "filePath", "command", "pattern", "query", "host",
+                    "request", "location", "capability"}) {
                 String candidate = parsed.optString(key, "");
                 if (!candidate.isBlank()) {
                     value = candidate;
+                    if (key.equals("request") && candidate.matches("(?i)^https?://.*")) {
+                        android.net.Uri url = android.net.Uri.parse(candidate);
+                        String host = url.getHost();
+                        value = host == null ? "" : url.getScheme() + "://" + host;
+                    }
                     break;
                 }
             }

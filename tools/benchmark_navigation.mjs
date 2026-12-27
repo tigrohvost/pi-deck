@@ -13,7 +13,7 @@ if (!modules || !baselineRef || !output) throw new Error("Usage: benchmark_navig
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const source = "app/src/main/assets/runtime/pideck-code-nav.ts";
 const pkg = join(resolve(modules), "@earendil-works/pi-coding-agent");
-assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"))).version, "0.82.1");
+assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"))).version, "1.12.0");
 const area = mkdtempSync(join(pkg, "pideck-nav-benchmark-"));
 const project = mkdtempSync(join(tmpdir(), "pideck-nav-fixture-"));
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -66,7 +66,7 @@ try {
     const report = { schemaVersion: 1, createdAt: new Date().toISOString(),
         scope: "Host code_nav latency only; no model inference or handset claim",
         environment: { platform: platform(), arch: arch(), cpu: cpus()[0]?.model, node: process.version,
-            ripgrep: execFileSync("rg", ["--version"], { encoding: "utf8" }).split("\n")[0], pi: "0.82.1" },
+            ripgrep: execFileSync("rg", ["--version"], { encoding: "utf8" }).split("\n")[0], pi: "1.12.0" },
         baselineCommit: commit, baselineSourceSha256: sha(before), candidateSourceSha256: sha(after),
         fixture: { bytes: statSync(fixture).size, sha256: fixtureSha256, matchingLines: 1_024,
             description: "one text file, matches at the beginning, nonmatching filler; warm OS cache" },

@@ -32,7 +32,7 @@ REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 MODEL_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]+$")
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ARTIFACT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$")
-# Pi 0.82.1 subtracts this fixed hosted-model safety margin before every
+# Pi 1.12.0 subtracts this fixed hosted-model safety margin before every
 # provider request. Local llama.cpp already enforces its real context window,
 # so the generated Pi model descriptor compensates for the fixed subtraction.
 PI_CONTEXT_SAFETY_TOKENS = 4096
@@ -40,8 +40,14 @@ PI_CONTEXT_CONTRACT_VERSION = 3
 # LicenseRef-LFM-Open-1.0: LFM Open License v1.0, reviewed 2026-08-07 — Apache-2.0-derived,
 # full use below a $10M annual-revenue threshold; see docs/model-admission.md.
 ALLOWED_LICENSES = {"Apache-2.0", "MIT", "LicenseRef-LFM-Open-1.0"}
+TARKH_ID = "qwen4-tarkh"
+TARKH_WINDOWS = (4096, 8192, 12288, 16384)
+TARKH_DEFAULT_CONTEXT = 16384
+TARKH_FILE = "Qwen4-35B-A3B-Tarkh-v2-M.tarkh"
+TARKH_SHA256 = "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"
 SERVER_FLAVOR_BUILDS = {
-    "stock": "b10092",
+    "tarkh": "tarkh-2.4.2",
+    "stock": "b13159",
     "nanbeige42": "nanbeige42-c6640a1",
     "k2horizon": "k2horizon-35999d1-p2",
     "prism": "prism-842b188",
@@ -65,7 +71,17 @@ def load_catalog() -> dict[str, Any]:
     return catalog
 
 
-def model_by_id(model_id: str) -> dict[str, Any]:
+def tarkh_context(request: dict[str, Any]) -> int | None:
+    if request.get("modelId") == TARKH_ID:
+        size = request.get("tarkhContext", TARKH_DEFAULT_CONTEXT)
+        if type(size) is int and size in TARKH_WINDOWS:
+            return size
+    elif "tarkhContext" not in request:
+        return None
+    raise PiDeckError("INVALID_CONTEXT", "Unsupported Tarkh context")
+
+
+def model_by_id(model_id: str, request: dict[str, Any] | None = None) -> dict[str, Any]:
     if not MODEL_ID_PATTERN.fullmatch(model_id):
         raise PiDeckError("UNKNOWN_MODEL", "Unknown model ID")
     matches = [
@@ -77,6 +93,14 @@ def model_by_id(model_id: str) -> dict[str, Any]:
         raise PiDeckError("UNKNOWN_MODEL", f"Model is not present exactly once: {model_id}")
     model = matches[0]
     validate_model(model)
+    if model_id == TARKH_ID and model["runtime"]["recommendedContext"] != TARKH_DEFAULT_CONTEXT:
+        raise PiDeckError("INVALID_CATALOG", "Unexpected Tarkh default")
+    if request is not None:
+        if request.get("modelId") != model_id:
+            raise PiDeckError("WRONG_MODEL", "Context belongs to a different model")
+        size = tarkh_context(request)
+        if size is not None:
+            return {**model, "runtime": {**model["runtime"], "recommendedContext": size}}
     return model
 
 
@@ -101,7 +125,16 @@ def validate_model(model: dict[str, Any]) -> None:
         raise PiDeckError("INVALID_CATALOG", "Model entry misses a critical field") from error
     if (
         not isinstance(file_name, str)
-        or not ARTIFACT_PATTERN.fullmatch(file_name)
+        or (server_flavor == "tarkh") != (model.get("id") == TARKH_ID)
+        or (server_flavor != "tarkh" and not ARTIFACT_PATTERN.fullmatch(file_name))
+        or (server_flavor == "tarkh" and (
+            (file_name, byte_count, sha256) != (TARKH_FILE, 8544550912, TARKH_SHA256)
+            or model.get("status") != "CANDIDATE" or context not in TARKH_WINDOWS
+            or type(runtime.get("maximumTestedContext")) is not int
+            or runtime["maximumTestedContext"] != max(TARKH_WINDOWS)
+            or runtime.get("requiresJinja") is not False or runtime.get("serverArgs") != []
+            or runtime.get("parallelSlots") != 1 or runtime.get("reasoningMode") != "off"
+        ))
         or not isinstance(byte_count, int)
         or byte_count <= 0
         or not isinstance(sha256, str)
@@ -131,16 +164,46 @@ def pi_advertised_context_window(model: dict[str, Any]) -> int:
     return int(model["runtime"]["recommendedContext"]) + PI_CONTEXT_SAFETY_TOKENS
 
 
+ADAPTIVE_THINKING_ARCHITECTURES = frozenset({"qwen3.5", "qwen35", "minicpm5", "nanbeige"})
+
+
 def adaptive_thinking_enabled(model: dict[str, Any]) -> bool:
-    """Only Qwen's chat template accepts Pi's request-local thinking switches."""
+    """Chat templates that accept Pi's request-local enable_thinking/preserve_thinking switches."""
     runtime = model.get("runtime") if isinstance(model, dict) else None
     source = model.get("source") if isinstance(model, dict) else None
     return (
         isinstance(runtime, dict)
         and runtime.get("reasoningMode") == "on"
         and isinstance(source, dict)
-        and source.get("architecture") == "qwen3.5"
+        and source.get("architecture") in ADAPTIVE_THINKING_ARCHITECTURES
     )
+
+
+def adaptive_reasoning_budget_enabled(model: dict[str, Any]) -> bool:
+    """Stock b13159 reasoning models accept per-request reasoning_budget_tokens without breaking KV cache."""
+    runtime = model.get("runtime") if isinstance(model, dict) else None
+    return (
+        isinstance(runtime, dict)
+        and runtime.get("reasoningMode") == "on"
+        and runtime.get("serverFlavor") == "stock"
+        and runtime.get("minimumLlamaCppVersion") == "b13159"
+    )
+
+
+def deep_reasoning_budget(model: dict[str, Any], default: int = 256) -> int:
+    """Extracts the catalog's configured --reasoning-budget for complex coding turns."""
+    runtime = model.get("runtime") if isinstance(model, dict) else None
+    args = runtime.get("serverArgs") if isinstance(runtime, dict) else None
+    if isinstance(args, list):
+        for index, item in enumerate(args):
+            if item == "--reasoning-budget" and index + 1 < len(args):
+                try:
+                    value = int(str(args[index + 1]))
+                    if 0 <= value <= 4096:
+                        return value
+                except ValueError:
+                    pass
+    return default
 
 
 PRISM_PREFIX_ARTIFACTS = {
@@ -168,9 +231,29 @@ def stable_tool_choice_prefix(model: dict[str, Any]) -> bool:
     if _verified_prism_prefix(model):
         return True
     verified = {
+        "qwen3.5-0.8b": (
+            "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf",
+            "stock", "b13159",
+        ),
+        "lfm3-1.7b-qad": (
+            "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+            "stock", "b13159",
+        ),
         "lfm2.5-2.6b-qad": (
             "a247afd6414918eac8e520a9e6137dc271235461ecbe1180462221d5b8d40b03",
-            "stock", "b10092",
+            "stock", "b13159",
+        ),
+        "minicpm5-2b": (
+            "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+            "stock", "b13159",
+        ),
+        "nanbeige4.3-3b": (
+            "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8",
+            "stock", "b13159",
+        ),
+        "qwen3.5-4b-q4_0": (
+            "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb",
+            "stock", "b13159",
         ),
         "k2-horizon-3.7b": (
             "f8dce940ec3e45be3e884a203b0eb3dee4ba57eb23fc63d0e210cdade2ca48ec",
@@ -178,7 +261,7 @@ def stable_tool_choice_prefix(model: dict[str, Any]) -> bool:
         ),
         "qwen3.8-4b-distill": (
             "dec96e8cf2e11b613bb46513dec485377f9ca5a351e71712ee0e244f287c6790",
-            "stock", "b10092",
+            "stock", "b13159",
         ),
     }
     if not isinstance(model, dict):
@@ -193,7 +276,7 @@ def stable_tool_choice_prefix(model: dict[str, Any]) -> bool:
     )
 
 
-CROSS_SESSION_PREFIX_RUNTIMES = frozenset({("stock", "b10092")})
+CROSS_SESSION_PREFIX_RUNTIMES = frozenset({("stock", "b13159")})
 
 
 def cross_session_prefix(model: dict[str, Any]) -> bool:

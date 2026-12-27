@@ -6,9 +6,32 @@ from pathlib import Path
 import runpy
 import sys
 import traceback
+import unittest
 
 result = {"runner": "pytest", "version": None, "selected": None,
           "passed": 0, "failed": 0, "skipped": 0, "status": "infra_error"}
+
+
+def _is_sync_unittest_case(value: object) -> bool:
+    if not inspect.isclass(value) or not issubclass(value, unittest.TestCase):
+        return False
+    if value is unittest.TestCase:
+        return False
+    async_base = getattr(unittest, "IsolatedAsyncioTestCase", None)
+    if async_base is not None and issubclass(value, async_base):
+        return False
+    if getattr(value, "pytestmark", None):
+        return False
+    for attr_name in dir(value):
+        if not attr_name.startswith("test"):
+            continue
+        method = getattr(value, attr_name, None)
+        if not callable(method):
+            continue
+        if (inspect.iscoroutinefunction(method) or inspect.isgeneratorfunction(method)
+                or inspect.isasyncgenfunction(method) or getattr(method, "pytestmark", None)):
+            return False
+    return True
 
 
 def fallback(target: Path, expression: str) -> int:
@@ -24,6 +47,7 @@ def fallback(target: Path, expression: str) -> int:
             return 2
     root = Path.cwd().resolve()
     tests = []
+    unittest_cases = []
     for file in sorted(files):
         if not file.resolve().is_relative_to(root):
             print("test file resolves outside workspace")
@@ -35,8 +59,18 @@ def fallback(target: Path, expression: str) -> int:
             return 2
         namespace = runpy.run_path(str(file))
         for name, value in sorted(namespace.items()):
-            if (name.startswith("Test") and inspect.isclass(value)) or (
-                    name == "pytestmark"):
+            if name == "pytestmark":
+                print("test classes and pytest marks require pytest")
+                return 2
+            if inspect.isclass(value) and issubclass(value, unittest.TestCase):
+                if value is unittest.TestCase:
+                    continue
+                if not _is_sync_unittest_case(value):
+                    print(f"{file.name}:{name}: unsupported async/marked unittest class")
+                    return 2
+                unittest_cases.append(value)
+                continue
+            if name.startswith("Test") and inspect.isclass(value):
                 print("test classes and pytest marks require pytest")
                 return 2
             if not name.startswith("test_") or not callable(value):
@@ -48,8 +82,14 @@ def fallback(target: Path, expression: str) -> int:
                 print(f"{file.name}:{name}: unsupported offline test semantics")
                 return 2
             tests.append((file, name, value))
-    result["selected"] = len(tests)
-    if not tests:
+    suite = unittest.TestSuite()
+    if unittest_cases:
+        loader = unittest.defaultTestLoader
+        for case_cls in unittest_cases:
+            suite.addTests(loader.loadTestsFromTestCase(case_cls))
+    total_selected = len(tests) + suite.countTestCases()
+    result["selected"] = total_selected
+    if total_selected == 0:
         result["status"] = "no_tests"
         print("no tests ran in offline zero-fixture fallback")
         return 5
@@ -68,9 +108,37 @@ def fallback(target: Path, expression: str) -> int:
             print(f"1 failed, {result['passed']} passed in offline zero-fixture fallback")
             return 1
         result["passed"] += 1
+    if suite.countTestCases() > 0:
+        runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, failfast=True)
+        outcome = runner.run(suite)
+        case_failed = len(outcome.failures) + len(outcome.errors)
+        case_skipped = len(outcome.skipped)
+        case_passed = max(0, outcome.testsRun - case_failed - case_skipped)
+        result["passed"] += case_passed
+        result["failed"] += case_failed
+        result["skipped"] += case_skipped
+        if case_failed > 0 or not outcome.wasSuccessful():
+            result["status"] = "failed"
+            return 1
+    if result["passed"] == 0:
+        result["status"] = "no_tests"
+        return 5
     result["status"] = "passed"
     print(f"{result['passed']} passed in offline zero-fixture fallback")
     return 0
+
+
+def add_project_path(target: Path, root: Path) -> None:
+    # A workspace can contain several projects, each with its own tests/ and src/.
+    # Prefer the tested project over a same-named package at workspace level.
+    current = target if target.is_dir() else target.parent
+    while current != root and current.is_relative_to(root):
+        if current.name in ("tests", "test"):
+            project = current.parent
+            if project != root and ((project / "src").is_dir() or (project / "pyproject.toml").is_file()):
+                sys.path.insert(0, str(project))
+            break
+        current = current.parent
 
 
 def main() -> int:
@@ -86,7 +154,9 @@ def main() -> int:
     except ModuleNotFoundError as error:
         if error.name != "pytest":
             raise
+        add_project_path(target, root)
         return fallback(target, expression)
+    add_project_path(target, root)
     result["version"] = pytest.__version__
     errors = []
 

@@ -84,6 +84,13 @@ public final class ModelCatalog {
         return value;
     }
 
+    public ModelCatalog withTarkhContext(int context) {
+        if (!TarkhFiles.supportsContext(context)) throw new IllegalArgumentException("Invalid context");
+        List<ModelSpec> profiles = new ArrayList<>(models.size());
+        for (ModelSpec model : models) profiles.add(model.withTarkhContext(context));
+        return new ModelCatalog(catalogVersion, profiles);
+    }
+
     public String catalogVersion() {
         return catalogVersion;
     }
@@ -165,6 +172,7 @@ public final class ModelCatalog {
     }
 
     public static long requiredStorageForFreshInstall(ModelSpec model) {
+        if (model.isTarkh()) return 2L * TarkhFiles.TOTAL + 512L * MIB;
         long safety = Math.max(512L * MIB, model.bytes / 5L);
         try {
             return Math.addExact(Math.multiplyExact(model.bytes, 3L), safety);
@@ -175,6 +183,7 @@ public final class ModelCatalog {
 
     /** Additional free bytes needed once the complete incoming artifact already exists. */
     public static long requiredStorageForPrivateInstall(ModelSpec model) {
+        if (model.isTarkh()) return TarkhFiles.TOTAL + 512L * MIB;
         return model.bytes + Math.max(256L * MIB, model.bytes / 10L);
     }
 

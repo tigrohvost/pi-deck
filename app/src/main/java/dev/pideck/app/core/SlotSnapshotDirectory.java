@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
  */
 public final class SlotSnapshotDirectory {
     public static final String NAME = "llama-slots";
-    public static final int KEEP = 4;
+    public static final int KEEP = 12;
 
     private SlotSnapshotDirectory() {
     }

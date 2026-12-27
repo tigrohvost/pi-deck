@@ -134,11 +134,11 @@ public final class Palette {
                 0xFFBF616A,          // error       nord11
                 0xFFD08E96,          // errorText   nord11 lifted
                 0xFFECEFF4,          // text        nord6
-                0xFF8A97B0,          // muted       between nord3 and nord4
-                0xFF6C7893,          // hint
+                0xFFAFBBD0,          // muted       between nord3 and nord4
+                0xFFABB7CC,          // hint
                 0xFF353C49,          // cardFill      between nord0 and nord1
                 0xFF3F4756,          // cardFillHover nord1 lifted
-                0xFFB8C2D4,          // textSecondary between nord4 and nord6
+                0xFFCED7E6,          // textSecondary between nord4 and nord6
                 0xFF3B4252,          // strokeFaint   nord1
                 0xFF4C566A,          // traceIdle     nord3
                 0xFF2E3440,
@@ -166,10 +166,10 @@ public final class Palette {
                 0xFFC9566E,          // was FF4F74
                 0xFFDB8494,
                 0xFFC3D2D8,          // was DAE9EE
-                0xFF6A808A,          // was 718B96
-                0xFF465C66,
-                0xFF070B10,          // cardFill      the deck scheme keeps rows on the background
-                0xFF0B1119,          // cardFillHover panel
+                0xFF91A7B3,          // was 718B96
+                0xFF8299A4,
+                0xFF0F1821,          // cardFill
+                0xFF182631,          // cardFillHover
                 0xFFC3D2D8,          // textSecondary already dim enough to double as body
                 0xFF1D2A33,          // strokeFaint   stroke
                 0xFF334552,          // traceIdle     between stroke and muted
@@ -194,6 +194,11 @@ public final class Palette {
      */
     public int fill(int role, float mix, int alpha) {
         return withAlpha(blend(panel, role, mix), alpha);
+    }
+
+    /** Background pulled gently toward {@code role}, for badges and inline code that sit on cards. */
+    public int surfaceTint(int role, float mix) {
+        return blend(background, role, mix);
     }
 
     public static int withAlpha(int color, int alpha) {

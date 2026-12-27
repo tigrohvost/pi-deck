@@ -80,6 +80,26 @@ public class PaletteTest {
             assertContrast(
                     palette.id + " text on cardFillHover", palette.text, palette.cardFillHover, 7.0
             );
+            assertContrast(
+                    palette.id + " text on selected accent wash",
+                    palette.text, palette.fill(palette.accent, 0.06f, 0xFF), 7.0
+            );
+            assertContrast(
+                    palette.id + " text on warn card wash",
+                    palette.text, palette.fill(palette.warn, 0.05f, 0xFF), 7.0
+            );
+            assertContrast(
+                    palette.id + " accent badge label",
+                    palette.accent, palette.surfaceTint(palette.accent, 0.12f), 4.5
+            );
+            assertContrast(
+                    palette.id + " ok badge label",
+                    palette.ok, palette.surfaceTint(palette.ok, 0.12f), 4.5
+            );
+            assertContrast(
+                    palette.id + " warn badge label",
+                    palette.warn, palette.surfaceTint(palette.warn, 0.12f), 4.5
+            );
         }
     }
 
@@ -118,12 +138,13 @@ public class PaletteTest {
     @Test
     public void everyLabelColorStaysReadableOnItsPanel() {
         for (Palette palette : List.of(Palette.nord(), Palette.deck())) {
+            assertContrast(palette.id + " hint", palette.hint, palette.panel, 4.5);
             assertContrast(palette.id + " accent", palette.accent, palette.panel, 3.0);
             assertContrast(palette.id + " accentAlt", palette.accentAlt, palette.panel, 3.0);
             assertContrast(palette.id + " ok", palette.ok, palette.panel, 3.0);
             assertContrast(palette.id + " warn", palette.warn, palette.panel, 3.0);
             assertContrast(palette.id + " errorText", palette.errorText, palette.panel, 3.0);
-            assertContrast(palette.id + " muted", palette.muted, palette.panel, 3.0);
+            assertContrast(palette.id + " muted", palette.muted, palette.panel, 4.5);
 
             assertContrast(palette.id + " accent on row", palette.accent, palette.cardFill, 3.0);
             assertContrast(
@@ -131,7 +152,7 @@ public class PaletteTest {
             );
             assertContrast(palette.id + " ok on row", palette.ok, palette.cardFill, 3.0);
             assertContrast(palette.id + " warn on row", palette.warn, palette.cardFill, 3.0);
-            assertContrast(palette.id + " muted on row", palette.muted, palette.cardFill, 3.0);
+            assertContrast(palette.id + " muted on row", palette.muted, palette.cardFill, 4.5);
         }
     }
 

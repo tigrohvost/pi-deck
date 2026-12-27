@@ -54,7 +54,7 @@ public final class LivePromptDeviceTest {
         UiAutomation automation = instrumentation.getUiAutomation();
         AccessibilityNodeInfo console = waitFor(
                 automation,
-                node -> textEquals("КОНСОЛЬ", node.getText())
+                node -> textEquals("Консоль", node.getText())
         );
         assertTrue(clickNodeOrParent(console));
 

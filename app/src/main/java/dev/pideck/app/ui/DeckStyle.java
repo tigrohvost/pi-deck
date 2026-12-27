@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.provider.Settings;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.TextView;
 
@@ -58,6 +59,27 @@ public final class DeckStyle {
         return textScale;
     }
 
+    public Typeface sansTypeface() {
+        return sans;
+    }
+
+    public Typeface sansMediumTypeface() {
+        return sansMedium;
+    }
+
+    public Typeface monoTypeface() {
+        return mono;
+    }
+
+    public Typeface monoMediumTypeface() {
+        return monoMedium;
+    }
+
+    /** Light tactile confirmation that respects system haptics without needing VIBRATE permission. */
+    public void hapticTick(View view) {
+        if (view != null) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+
     /** «Дека готова», «Сессии», «Ядро». */
     public TextView screenTitle(String value) {
         return build(value, sansMedium, 24f, 1.2f, -0.01f, palette.text, false);
@@ -65,47 +87,47 @@ public final class DeckStyle {
 
     /** Heading of a decision or failure card. */
     public TextView cardTitle(String value) {
-        return build(value, sansMedium, 16f, 1.3f, 0f, palette.text, false);
+        return build(value, sansMedium, 16f, 1.14f, 0f, palette.text, false);
     }
 
     /** List row or scenario headline. */
     public TextView rowTitle(String value) {
-        return build(value, sansMedium, 14.5f, 1.4f, 0f, palette.text, false);
+        return build(value, sansMedium, 15f, 1.12f, 0f, palette.text, false);
     }
 
     /** Human replies and agent answers. */
     public TextView body(String value) {
-        return build(value, sans, 14.5f, 1.55f, 0f, palette.text, false);
+        return build(value, sans, 16f, 1.15f, 0f, palette.text, false);
     }
 
     /** Explanations inside cards. */
     public TextView bodySecondary(String value) {
-        return build(value, sans, 13.5f, 1.5f, 0f, palette.textSecondary, false);
+        return build(value, sans, 14f, 1.12f, 0f, palette.textSecondary, false);
     }
 
     /** Footnotes: «Агент видит только…». */
     public TextView caption(String value) {
-        return build(value, sans, 12.5f, 1.45f, 0f, palette.muted, false);
+        return build(value, sans, 13f, 1.1f, 0f, palette.muted, false);
     }
 
-    /** «МОДЕЛЬ», «С ЧЕГО НАЧАТЬ» — the smallest type the deck draws. */
+    /** Legacy mono* names are UI roles. Only literal code opts in to monoTypeface(). */
     public TextView monoLabel(String value, int color) {
-        return build(value, monoMedium, 11f, 1.2f, 0.18f, color, true);
+        return build(value, sansMedium, 12f, 1.08f, 0f, color, false);
     }
 
     /** Tool trace lines and their metadata. */
     public TextView monoTrace(String value, int color) {
-        return build(value, mono, 11.5f, 1.5f, 0f, color, false);
+        return build(value, sans, 13f, 1.12f, 0f, color, false);
     }
 
     /** Paths, sizes, status line. */
     public TextView monoMeta(String value, int color) {
-        return build(value, mono, 12f, 1.4f, 0f, color, false);
+        return build(value, sans, 13f, 1.12f, 0f, color, false);
     }
 
     /** Button faces. */
     public TextView monoButton(String value, int color) {
-        return build(value, monoMedium, 12.5f, 1.2f, 0.12f, color, true);
+        return build(value, sansMedium, 14f, 1.1f, 0f, color, false);
     }
 
     /** π//DECK in the header. */
@@ -115,7 +137,7 @@ public final class DeckStyle {
 
     /** A label at an explicit size, for the few places the ramp does not cover. */
     public TextView monoAt(String value, float sizeSp, int color, boolean upper) {
-        return build(value, monoMedium, sizeSp, 1.2f, 0.1f, color, upper);
+        return build(value, sansMedium, Math.max(12f, sizeSp), 1.1f, 0f, color, false);
     }
 
     private TextView build(
@@ -170,6 +192,56 @@ public final class DeckStyle {
         return drawable;
     }
 
+    /** Leading accent stripe whose outer corners match {@link #stripedCard(int, float)}. */
+    public GradientDrawable leftStripe(int color, float radiusDp) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        float radius = dpf(radiusDp);
+        drawable.setCornerRadii(new float[]{radius, radius, 0f, 0f, 0f, 0f, radius, radius});
+        return drawable;
+    }
+
+    /** Compact status pill (e.g. RECOMMENDED, SELECTED, CURRENT) with subtle tint and hairline border. */
+    public TextView badge(String label, int color) {
+        TextView view = monoLabel(label, color);
+        view.setSingleLine(true);
+        view.setBackground(outlined(
+                palette.surfaceTint(color, 0.12f),
+                Palette.withAlpha(color, 0x55),
+                10
+        ));
+        view.setPadding(dp(8), dp(3), dp(8), dp(3));
+        return view;
+    }
+
+    /**
+     * Compact tactile action button inside cards (model download/select, secondary file attach):
+     * visibly distinct from plain labels while keeping a 48 dp minimum touch height.
+     */
+    public TextView cardActionButton(String label, int color, boolean emphasized, Runnable action) {
+        TextView view = monoAt(label, 13f, color, false);
+        view.setGravity(android.view.Gravity.CENTER);
+        int fill = emphasized
+                ? palette.surfaceTint(color, 0.12f)
+                : palette.background;
+        int pressedFill = palette.surfaceTint(color, 0.22f);
+        int border = emphasized
+                ? Palette.withAlpha(color, 0x77)
+                : palette.stroke;
+        int inset = dp(4);
+        view.setBackground(new android.graphics.drawable.InsetDrawable(
+                pressable(fill, pressedFill, border, 12),
+                0, inset, 0, inset
+        ));
+        view.setPadding(dp(10), dp(8) + inset, dp(10), dp(8) + inset);
+        view.setMinHeight(dp(MIN_TOUCH_DP));
+        clickable(view, () -> {
+            hapticTick(view);
+            action.run();
+        });
+        return view;
+    }
+
     /**
      * Pressed feedback for rows and cards. Android draws the pressed entry of the list, so the
      * 180 ms the spec asks for is the platform's own state transition rather than an animator.
@@ -192,11 +264,14 @@ public final class DeckStyle {
     /** Primary button: accent fill, background-coloured text, 1 dp travel when pressed. */
     public TextView primaryButton(String label, Runnable action) {
         TextView view = monoButton(label, palette.background);
-        view.setBackground(round(palette.accent, 5));
+        view.setBackground(round(palette.accent, 12));
         view.setGravity(android.view.Gravity.CENTER);
-        view.setPadding(dp(14), dp(15), dp(14), dp(15));
+        view.setPadding(dp(16), dp(12), dp(16), dp(12));
         view.setMinHeight(dp(MIN_TOUCH_DP));
-        clickable(view, action);
+        clickable(view, () -> {
+            hapticTick(view);
+            action.run();
+        });
         view.setOnTouchListener((target, event) -> {
             switch (event.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN -> {
@@ -222,13 +297,16 @@ public final class DeckStyle {
         view.setBackground(pressable(
                 palette.fill(color, 0.05f, 0x00),
                 Palette.withAlpha(color, 0x22),
-                color,
-                5
+                Palette.withAlpha(color, 0x80),
+                12
         ));
         view.setGravity(android.view.Gravity.CENTER);
-        view.setPadding(dp(14), dp(14), dp(14), dp(14));
+        view.setPadding(dp(16), dp(12), dp(16), dp(12));
         view.setMinHeight(dp(MIN_TOUCH_DP));
-        clickable(view, action);
+        clickable(view, () -> {
+            hapticTick(view);
+            action.run();
+        });
         return view;
     }
 
@@ -249,7 +327,10 @@ public final class DeckStyle {
         view.setGravity(android.view.Gravity.CENTER);
         view.setPadding(dp(12), dp(8) + inset, dp(12), dp(8) + inset);
         view.setMinHeight(dp(MIN_TOUCH_DP));
-        clickable(view, action);
+        clickable(view, () -> {
+            hapticTick(view);
+            action.run();
+        });
         return view;
     }
 

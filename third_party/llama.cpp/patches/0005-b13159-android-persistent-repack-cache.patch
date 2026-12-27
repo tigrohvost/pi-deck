@@ -1,0 +1,771 @@
+PI//DECK: persistent file-backed CPU weight repack cache for Android cold-start speedup.
+When PIDECK_REPACK_CACHE_DIR and PIDECK_REPACK_CACHE_KEY are set, CPU_REPACK buffers map
+a 16 KiB-headered file keyed by CPU ISA features, cache key, and exact tensor/kernel
+layout signatures. Cache hits mmap read-only and skip raw GGUF read/repack; cache misses
+repack directly into the file-backed mapping, advise MADV_DONTNEED on consumed source GGUF
+pages, and atomically fsync + fchmod(0400) + rename + mprotect(PROT_READ) on completion.
+Any OS/storage error fails open cleanly to upstream RAM repacking. Math is unchanged.
+
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -9,6 +9,7 @@
+ // GGML internal header
+ 
+ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
++bool ggml_backend_cpu_repack_buffer_is_cached(ggml_backend_buffer_t buffer);
+ 
+ template <int K> constexpr int QK_0() {
+     if constexpr (K == 1) {
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -11,11 +11,26 @@
+ 
+ #include "arch-fallback.h"
+ 
++#include <atomic>
+ #include <cmath>
+ #include <cstring>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
++#include "ggml-alloc.h"
+ #include "repack.h"
+ 
+ #if defined(__GNUC__)
+@@ -4550,6 +4565,7 @@
+ class tensor_traits_base : public ggml::cpu::tensor_traits {
+   public:
+     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
++    virtual uint64_t layout_signature() const = 0;
+ };
+ 
+ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
+@@ -4923,6 +4939,13 @@
+                        (int) NB_COLS, (int) INTER_SIZE);
+         return ggml::cpu::repack::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(t, data, data_size);
+     }
++
++    uint64_t layout_signature() const override {
++        return ((uint64_t) (sizeof(BLOC_TYPE) & 0xFFFFu))
++             | (((uint64_t) (INTER_SIZE & 0xFFFFu)) << 16)
++             | (((uint64_t) (NB_COLS & 0xFFFFu)) << 32)
++             | (((uint64_t) ((uint32_t) PARAM_TYPE & 0xFFFFu)) << 48);
++    }
+ };
+ 
+ }  // namespace ggml::cpu::repack
+@@ -5209,6 +5232,592 @@
+     GGML_UNUSED(buft);
+ }
+ 
++#if defined(__unix__) || defined(__APPLE__)
++namespace {
++
++constexpr uint64_t PIDECK_REPACK_HEADER_MAGIC      = 0x31304B4350524450ULL; // "PDRPCK01"
++constexpr uint64_t PIDECK_REPACK_COMPLETED_MAGIC   = 0x454E4F444B435052ULL; // "RPCKDONE"
++constexpr uint32_t PIDECK_REPACK_FORMAT_VERSION    = 1u;
++constexpr uint32_t PIDECK_REPACK_ENDIAN_PROBE      = 0x01020304u;
++constexpr size_t   PIDECK_REPACK_HEADER_SIZE       = 16384u; // 16 KiB aligned for Android 16 KB pages & TENSOR_ALIGNMENT
++constexpr size_t   PIDECK_REPACK_DEFAULT_MIN_BYTES = 16ULL * 1024ULL * 1024ULL;
++
++struct pideck_repack_header {
++    uint64_t magic;
++    uint32_t version;
++    uint32_t endian_probe;
++    uint64_t cpu_features;
++    uint64_t layout_hash_lo;
++    uint64_t layout_hash_hi;
++    uint64_t data_size;
++    uint64_t n_tensors;
++    uint64_t alignment;
++    uint64_t completed_magic;
++};
++
++static_assert(sizeof(pideck_repack_header) == 72, "unexpected pideck_repack_header layout");
++static_assert(sizeof(pideck_repack_header) <= PIDECK_REPACK_HEADER_SIZE, "header exceeds 16 KiB");
++static_assert((PIDECK_REPACK_HEADER_SIZE % TENSOR_ALIGNMENT) == 0, "header must preserve TENSOR_ALIGNMENT");
++
++struct pideck_hash128 {
++    uint64_t lo = 0xcbf29ce484222325ULL;
++    uint64_t hi = 0x84222325cbf29ce4ULL;
++
++    void update_bytes(const void * data, size_t len) {
++        const auto * bytes = static_cast<const uint8_t *>(data);
++        for (size_t i = 0; i < len; ++i) {
++            lo ^= bytes[i];
++            lo *= 0x100000001b3ULL;
++            hi ^= (uint64_t) bytes[i] ^ (lo >> 32);
++            hi *= 0x9e3779b97f4a7c15ULL;
++            hi ^= hi >> 27;
++        }
++    }
++
++    void update_u64(uint64_t value) {
++        update_bytes(&value, sizeof(value));
++    }
++
++    void update_str(const char * text) {
++        const size_t len = text ? strlen(text) : 0;
++        update_u64((uint64_t) len);
++        if (len > 0) {
++            update_bytes(text, len);
++        }
++    }
++
++    void finalize() {
++        auto mix = [](uint64_t z) -> uint64_t {
++            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++            return z ^ (z >> 31);
++        };
++        lo = mix(lo ^ (hi >> 1));
++        hi = mix(hi ^ (lo << 1));
++    }
++};
++
++static uint64_t pideck_repack_cpu_features() {
++    uint64_t bits = 0;
++    if (ggml_cpu_has_avx2())        { bits |= (1ULL << 0); }
++    if (ggml_cpu_has_avx512())      { bits |= (1ULL << 1); }
++    if (ggml_cpu_has_neon())        { bits |= (1ULL << 2); }
++    if (ggml_cpu_has_dotprod())     { bits |= (1ULL << 3); }
++    if (ggml_cpu_has_matmul_int8()) { bits |= (1ULL << 4); }
++    if (ggml_cpu_has_sve())         { bits |= (1ULL << 5); }
++    if (ggml_cpu_has_vxe())         { bits |= (1ULL << 6); }
++    if (ggml_cpu_has_riscv_v())     { bits |= (1ULL << 7); }
++    if (ggml_cpu_has_sme())         { bits |= (1ULL << 8); }
++    if (ggml_cpu_has_sme2())        { bits |= (1ULL << 9); }
++#if defined(__aarch64__)
++    bits |= (1ULL << 16);
++#endif
++#if defined(__x86_64__)
++    bits |= (1ULL << 17);
++#endif
++#if defined(__ARM_FEATURE_DOTPROD)
++    bits |= (1ULL << 18);
++#endif
++#if defined(__ARM_FEATURE_MATMUL_INT8)
++    bits |= (1ULL << 19);
++#endif
++#if defined(__ARM_FEATURE_SVE)
++    bits |= (1ULL << 20);
++#endif
++#if defined(__AVX2__)
++    bits |= (1ULL << 21);
++#endif
++#if defined(__AVX512F__)
++    bits |= (1ULL << 22);
++#endif
++#if defined(__riscv_zvfh)
++    bits |= (1ULL << 23);
++#endif
++    bits |= ((uint64_t) (ggml_cpu_get_sve_cnt() & 0xFFFFu)) << 32;
++    bits |= ((uint64_t) (ggml_cpu_get_rvv_vlen() & 0xFFFFu)) << 48;
++    return bits;
++}
++
++static bool pideck_valid_cache_key(const char * key) {
++    if (key == nullptr || key[0] == '\0') {
++        return false;
++    }
++    const size_t len = strlen(key);
++    if (len == 0 || len > 96) {
++        return false;
++    }
++    if (strcmp(key, ".") == 0 || strcmp(key, "..") == 0 || strstr(key, "..") != nullptr) {
++        return false;
++    }
++    for (size_t i = 0; i < len; ++i) {
++        const unsigned char c = static_cast<unsigned char>(key[i]);
++        const bool ok = (c >= 'a' && c <= 'z')
++                     || (c >= 'A' && c <= 'Z')
++                     || (c >= '0' && c <= '9')
++                     || c == '.' || c == '_' || c == '-';
++        if (!ok) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static size_t pideck_repack_min_bytes() {
++    const char * raw = std::getenv("PIDECK_REPACK_CACHE_MIN_BYTES");
++    if (raw == nullptr || raw[0] == '\0') {
++        return PIDECK_REPACK_DEFAULT_MIN_BYTES;
++    }
++    char * end = nullptr;
++    errno = 0;
++    unsigned long long parsed = std::strtoull(raw, &end, 10);
++    if (errno != 0 || end == raw || *end != '\0') {
++        return PIDECK_REPACK_DEFAULT_MIN_BYTES;
++    }
++    return (size_t) parsed;
++}
++
++struct pideck_repack_buffer_context {
++    void * map_addr = nullptr;
++    size_t map_size = 0;
++    size_t data_size = 0;
++    int    fd = -1;
++    bool   cache_hit = false;
++    bool   read_only = false;
++    bool   committed = false;
++    bool   failed = false;
++    std::string tmp_path;
++    std::string final_path;
++    pideck_repack_header header = {};
++    std::mutex mu;
++    std::unordered_set<const struct ggml_tensor *> pending_tensors;
++};
++
++static int pideck_fsync_retry(int fd) {
++    while (fsync(fd) != 0) {
++        if (errno == EINTR) {
++            continue;
++        }
++        return -1;
++    }
++    return 0;
++}
++
++static void pideck_repack_buffer_free(ggml_backend_buffer_t buffer) {
++    auto * ctx = static_cast<pideck_repack_buffer_context *>(buffer->context);
++    if (ctx == nullptr) {
++        return;
++    }
++    if (ctx->fd >= 0) {
++        close(ctx->fd);
++        ctx->fd = -1;
++    }
++    if (!ctx->committed && !ctx->tmp_path.empty()) {
++        unlink(ctx->tmp_path.c_str());
++    }
++    if (ctx->map_addr != nullptr && ctx->map_addr != MAP_FAILED && ctx->map_size > 0) {
++        munmap(ctx->map_addr, ctx->map_size);
++    }
++    delete ctx;
++    buffer->context = nullptr;
++}
++
++static void * pideck_repack_buffer_get_base(ggml_backend_buffer_t buffer) {
++    auto * ctx = static_cast<pideck_repack_buffer_context *>(buffer->context);
++    return static_cast<uint8_t *>(ctx->map_addr) + PIDECK_REPACK_HEADER_SIZE;
++}
++
++static void pideck_repack_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
++    auto * ctx = static_cast<pideck_repack_buffer_context *>(buffer->context);
++    if (ctx == nullptr || ctx->read_only || ctx->cache_hit) {
++        return;
++    }
++    memset(static_cast<uint8_t *>(ctx->map_addr) + PIDECK_REPACK_HEADER_SIZE, value, ctx->data_size);
++}
++
++static void pideck_repack_commit_locked(pideck_repack_buffer_context * ctx) {
++    if (ctx->committed || ctx->failed || ctx->fd < 0) {
++        return;
++    }
++    auto abort_commit = [&](const char * step, int err) {
++        fprintf(stderr, "pideck repack cache: %s failed (%s); continuing in memory\n",
++                step, strerror(err));
++        if (ctx->fd >= 0) {
++            close(ctx->fd);
++            ctx->fd = -1;
++        }
++        if (!ctx->tmp_path.empty()) {
++            unlink(ctx->tmp_path.c_str());
++            ctx->tmp_path.clear();
++        }
++        ctx->failed = true;
++    };
++
++    uint8_t * data_base = static_cast<uint8_t *>(ctx->map_addr) + PIDECK_REPACK_HEADER_SIZE;
++    if (msync(data_base, ctx->data_size, MS_SYNC) != 0 && errno != EINVAL) {
++        abort_commit("msync(data)", errno);
++        return;
++    }
++
++    pideck_repack_header committed_header = ctx->header;
++    committed_header.completed_magic = PIDECK_REPACK_COMPLETED_MAGIC;
++    memcpy(ctx->map_addr, &committed_header, sizeof(committed_header));
++
++    if (msync(ctx->map_addr, PIDECK_REPACK_HEADER_SIZE, MS_SYNC) != 0 && errno != EINVAL) {
++        abort_commit("msync(header)", errno);
++        return;
++    }
++    if (pideck_fsync_retry(ctx->fd) != 0) {
++        abort_commit("fsync", errno);
++        return;
++    }
++    (void) fchmod(ctx->fd, 0400);
++    if (close(ctx->fd) != 0) {
++        int err = errno;
++        ctx->fd = -1;
++        abort_commit("close", err);
++        return;
++    }
++    ctx->fd = -1;
++
++    if (rename(ctx->tmp_path.c_str(), ctx->final_path.c_str()) != 0) {
++        abort_commit("rename", errno);
++        return;
++    }
++    ctx->tmp_path.clear();
++    if (mprotect(ctx->map_addr, ctx->map_size, PROT_READ) == 0) {
++        ctx->read_only = true;
++    }
++    (void) madvise(ctx->map_addr, ctx->map_size, MADV_SEQUENTIAL);
++    ctx->committed = true;
++    fprintf(stderr, "pideck repack cache: saved %s (%.2f MiB, %llu tensors)\n",
++            ctx->final_path.c_str(),
++            (double) ctx->data_size / (1024.0 * 1024.0),
++            (unsigned long long) ctx->header.n_tensors);
++}
++
++static void pideck_repack_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
++                                            const void * data, size_t offset, size_t size) {
++    auto * ctx = static_cast<pideck_repack_buffer_context *>(buffer->context);
++    if (ctx != nullptr && ctx->cache_hit) {
++        GGML_ASSERT(offset == 0);
++        GGML_ASSERT(size == ggml_nbytes(tensor));
++        return;
++    }
++
++    ggml_backend_cpu_repack_buffer_set_tensor(buffer, tensor, data, offset, size);
++
++    if (ctx != nullptr) {
++        std::lock_guard<std::mutex> lock(ctx->mu);
++        ctx->pending_tensors.erase(tensor);
++        if (!ctx->committed && !ctx->failed && ctx->pending_tensors.empty()) {
++            pideck_repack_commit_locked(ctx);
++        }
++    }
++}
++
++static bool pideck_repack_bind_tensors(
++        ggml_backend_buffer_t buffer,
++        struct ggml_tensor ** tensors,
++        int n_tensors,
++        std::unordered_set<const struct ggml_tensor *> * track_pending) {
++    struct ggml_tallocr tallocr = ggml_tallocr_new(buffer);
++    for (int i = 0; i < n_tensors; ++i) {
++        struct ggml_tensor * t = tensors[i];
++        if (t->data == nullptr) {
++            if (t->view_src == nullptr) {
++                if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
++                    return false;
++                }
++                if (track_pending != nullptr) {
++                    track_pending->insert(t);
++                }
++            } else if (t->buffer == nullptr) {
++                if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
++                    return false;
++                }
++            }
++        } else if (t->view_src != nullptr && t->buffer == nullptr) {
++            if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static ggml_backend_buffer_t pideck_repack_alloc_ram_fallback(
++        ggml_backend_buffer_type_t buft,
++        struct ggml_tensor ** tensors,
++        int n_tensors,
++        size_t total_data_size) {
++    ggml_backend_buffer_t buffer = ggml_backend_cpu_repack_buffer_type_alloc_buffer(buft, total_data_size);
++    if (buffer == nullptr) {
++        return nullptr;
++    }
++    if (!pideck_repack_bind_tensors(buffer, tensors, n_tensors, nullptr)) {
++        ggml_backend_buffer_free(buffer);
++        return nullptr;
++    }
++    return buffer;
++}
++
++static std::atomic<uint64_t> pideck_repack_tmp_seq{0};
++
++} // namespace
++
++static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer_n(
++        ggml_backend_buffer_type_t buft,
++        struct ggml_tensor ** tensors,
++        int n_tensors) {
++    const size_t alignment = ggml_backend_cpu_repack_buffer_type_get_alignment(buft);
++    size_t total_data_size = 0;
++    size_t n_alloc_tensors = 0;
++
++    for (int i = 0; i < n_tensors; ++i) {
++        struct ggml_tensor * t = tensors[i];
++        if (t->data == nullptr && t->view_src == nullptr) {
++            const size_t this_size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
++            if (this_size > SIZE_MAX - total_data_size) {
++                return nullptr;
++            }
++            total_data_size += this_size;
++            n_alloc_tensors++;
++        }
++    }
++
++    if (total_data_size == 0 || n_alloc_tensors == 0) {
++        return nullptr;
++    }
++
++    const char * cache_dir = std::getenv("PIDECK_REPACK_CACHE_DIR");
++    const char * cache_key = std::getenv("PIDECK_REPACK_CACHE_KEY");
++    if (cache_dir == nullptr || cache_dir[0] == '\0'
++            || strlen(cache_dir) > 512
++            || !pideck_valid_cache_key(cache_key)
++            || total_data_size < pideck_repack_min_bytes()
++            || total_data_size > (size_t) INT64_MAX - PIDECK_REPACK_HEADER_SIZE) {
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    struct stat dir_st = {};
++    if (stat(cache_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    const uint64_t cpu_features = pideck_repack_cpu_features();
++    pideck_hash128 hash;
++    hash.update_u64(PIDECK_REPACK_HEADER_MAGIC);
++    hash.update_u64(PIDECK_REPACK_FORMAT_VERSION);
++    hash.update_u64(PIDECK_REPACK_ENDIAN_PROBE);
++    hash.update_u64((uint64_t) sizeof(void *));
++    hash.update_u64((uint64_t) alignment);
++    hash.update_u64(cpu_features);
++    hash.update_str(cache_key);
++    hash.update_u64((uint64_t) n_alloc_tensors);
++    hash.update_u64((uint64_t) total_data_size);
++
++    size_t cur_offset = 0;
++    for (int i = 0; i < n_tensors; ++i) {
++        struct ggml_tensor * t = tensors[i];
++        if (t->data != nullptr || t->view_src != nullptr) {
++            continue;
++        }
++        const auto * traits = static_cast<const ggml::cpu::repack::tensor_traits_base *>(
++                ggml_repack_get_optimal_repack_type(t));
++        if (traits == nullptr) {
++            return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++        }
++        const size_t alloc_size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
++        hash.update_str(t->name);
++        hash.update_u64((uint64_t) t->type);
++        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++            hash.update_u64((uint64_t) t->ne[d]);
++            hash.update_u64((uint64_t) t->nb[d]);
++        }
++        hash.update_u64((uint64_t) cur_offset);
++        hash.update_u64((uint64_t) ggml_nbytes(t));
++        hash.update_u64((uint64_t) alloc_size);
++        hash.update_u64(traits->layout_signature());
++        cur_offset += alloc_size;
++    }
++    hash.finalize();
++
++    pideck_repack_header expected_header = {};
++    expected_header.magic           = PIDECK_REPACK_HEADER_MAGIC;
++    expected_header.version         = PIDECK_REPACK_FORMAT_VERSION;
++    expected_header.endian_probe    = PIDECK_REPACK_ENDIAN_PROBE;
++    expected_header.cpu_features    = cpu_features;
++    expected_header.layout_hash_lo  = hash.lo;
++    expected_header.layout_hash_hi  = hash.hi;
++    expected_header.data_size       = (uint64_t) total_data_size;
++    expected_header.n_tensors       = (uint64_t) n_alloc_tensors;
++    expected_header.alignment       = (uint64_t) alignment;
++    expected_header.completed_magic = 0;
++
++    char hash_hex[17];
++    snprintf(hash_hex, sizeof(hash_hex), "%016llx", (unsigned long long) hash.hi);
++    std::string final_path = std::string(cache_dir) + "/repack-" + cache_key + "-" + hash_hex + ".bin";
++    const size_t map_size = PIDECK_REPACK_HEADER_SIZE + total_data_size;
++
++    const struct ggml_backend_buffer_i iface = {
++        /* .free_buffer   = */ pideck_repack_buffer_free,
++        /* .get_base      = */ pideck_repack_buffer_get_base,
++        /* .init_tensor   = */ ggml_backend_cpu_repack_buffer_init_tensor,
++        /* .memset_tensor = */ nullptr,
++        /* .set_tensor    = */ pideck_repack_buffer_set_tensor,
++        /* .get_tensor    = */ nullptr,
++        /* .set_tensor_2d = */ nullptr,
++        /* .get_tensor_2d = */ nullptr,
++        /* .cpy_tensor    = */ nullptr,
++        /* .clear         = */ pideck_repack_buffer_clear,
++        /* .reset         = */ nullptr,
++        /* .set_tensor_n  = */ nullptr,
++        /* .get_tensor_n  = */ nullptr,
++        /* .cpy_tensor_n  = */ nullptr,
++    };
++
++    // Fast path: attempt read-only mmap of an existing verified cache file.
++    int ro_fd = open(final_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    if (ro_fd >= 0) {
++        struct stat st = {};
++        pideck_repack_header disk_header = {};
++        const bool valid_file = fstat(ro_fd, &st) == 0
++                && S_ISREG(st.st_mode)
++                && (uint64_t) st.st_size == (uint64_t) map_size
++                && pread(ro_fd, &disk_header, sizeof(disk_header), 0) == (ssize_t) sizeof(disk_header)
++                && disk_header.magic == expected_header.magic
++                && disk_header.version == expected_header.version
++                && disk_header.endian_probe == expected_header.endian_probe
++                && disk_header.cpu_features == expected_header.cpu_features
++                && disk_header.layout_hash_lo == expected_header.layout_hash_lo
++                && disk_header.layout_hash_hi == expected_header.layout_hash_hi
++                && disk_header.data_size == expected_header.data_size
++                && disk_header.n_tensors == expected_header.n_tensors
++                && disk_header.alignment == expected_header.alignment
++                && disk_header.completed_magic == PIDECK_REPACK_COMPLETED_MAGIC;
++        if (valid_file) {
++            void * mapped = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, ro_fd, 0);
++            close(ro_fd);
++            if (mapped != MAP_FAILED) {
++                (void) madvise(mapped, map_size, MADV_SEQUENTIAL);
++                (void) utimensat(AT_FDCWD, final_path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
++                auto * ctx = new pideck_repack_buffer_context();
++                ctx->map_addr   = mapped;
++                ctx->map_size   = map_size;
++                ctx->data_size  = total_data_size;
++                ctx->cache_hit  = true;
++                ctx->read_only  = true;
++                ctx->committed  = true;
++                ctx->final_path = final_path;
++                ctx->header     = disk_header;
++                ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, iface, ctx, total_data_size);
++                if (buffer == nullptr) {
++                    munmap(mapped, map_size);
++                    delete ctx;
++                    return nullptr;
++                }
++                if (!pideck_repack_bind_tensors(buffer, tensors, n_tensors, nullptr)) {
++                    ggml_backend_buffer_free(buffer);
++                    return nullptr;
++                }
++                fprintf(stderr, "pideck repack cache: hit %s (%.2f MiB, %zu tensors)\n",
++                        final_path.c_str(),
++                        (double) total_data_size / (1024.0 * 1024.0),
++                        n_alloc_tensors);
++                return buffer;
++            }
++        } else {
++            close(ro_fd);
++            // Only remove a broken regular cache file; never unlink a symlink target.
++            struct stat lstat_st = {};
++            if (lstat(final_path.c_str(), &lstat_st) == 0 && S_ISREG(lstat_st.st_mode)) {
++                unlink(final_path.c_str());
++            }
++        }
++    } else if (errno == ELOOP) {
++        // Refuse symlink attacks at the cache path; fall back safely to RAM.
++        fprintf(stderr, "pideck repack cache: refusing symlink at %s; using RAM\n", final_path.c_str());
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    // Cache miss: create a private temp file, preallocate blocks, and mmap RW for direct repacking.
++    const uint64_t seq = pideck_repack_tmp_seq.fetch_add(1, std::memory_order_relaxed);
++    std::string tmp_path = final_path + ".tmp." + std::to_string((long long) getpid()) + "." + std::to_string((unsigned long long) seq);
++    int rw_fd = open(tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (rw_fd < 0) {
++        fprintf(stderr, "pideck repack cache: open(%s) failed (%s); using RAM\n", tmp_path.c_str(), strerror(errno));
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    int alloc_err = posix_fallocate(rw_fd, 0, (off_t) map_size);
++    if (alloc_err == EOPNOTSUPP || alloc_err == EINVAL) {
++        alloc_err = (ftruncate(rw_fd, (off_t) map_size) == 0) ? 0 : errno;
++    }
++    if (alloc_err != 0) {
++        close(rw_fd);
++        unlink(tmp_path.c_str());
++        fprintf(stderr, "pideck repack cache: preallocate(%.2f MiB) failed (%s); using RAM\n",
++                (double) map_size / (1024.0 * 1024.0), strerror(alloc_err));
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    void * mapped = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, rw_fd, 0);
++    if (mapped == MAP_FAILED) {
++        int err = errno;
++        close(rw_fd);
++        unlink(tmp_path.c_str());
++        fprintf(stderr, "pideck repack cache: mmap(%s) failed (%s); using RAM\n", tmp_path.c_str(), strerror(err));
++        return pideck_repack_alloc_ram_fallback(buft, tensors, n_tensors, total_data_size);
++    }
++
++    memset(mapped, 0, sizeof(pideck_repack_header));
++    auto * ctx = new pideck_repack_buffer_context();
++    ctx->map_addr   = mapped;
++    ctx->map_size   = map_size;
++    ctx->data_size  = total_data_size;
++    ctx->fd         = rw_fd;
++    ctx->cache_hit  = false;
++    ctx->read_only  = false;
++    ctx->committed  = false;
++    ctx->tmp_path   = tmp_path;
++    ctx->final_path = final_path;
++    ctx->header     = expected_header;
++
++    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, iface, ctx, total_data_size);
++    if (buffer == nullptr) {
++        close(rw_fd);
++        unlink(tmp_path.c_str());
++        munmap(mapped, map_size);
++        delete ctx;
++        return nullptr;
++    }
++    if (!pideck_repack_bind_tensors(buffer, tensors, n_tensors, &ctx->pending_tensors)) {
++        ggml_backend_buffer_free(buffer);
++        return nullptr;
++    }
++    fprintf(stderr, "pideck repack cache: miss %s (%.2f MiB, %zu tensors)\n",
++            final_path.c_str(),
++            (double) total_data_size / (1024.0 * 1024.0),
++            n_alloc_tensors);
++    return buffer;
++}
++
++bool ggml_backend_cpu_repack_buffer_is_cached(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr
++            || buffer->buft != ggml_backend_cpu_repack_buffer_type()
++            || buffer->iface.free_buffer != pideck_repack_buffer_free) {
++        return false;
++    }
++    auto * ctx = static_cast<pideck_repack_buffer_context *>(buffer->context);
++    return ctx != nullptr && ctx->cache_hit;
++}
++#else
++bool ggml_backend_cpu_repack_buffer_is_cached(ggml_backend_buffer_t buffer) {
++    GGML_UNUSED(buffer);
++    return false;
++}
++#endif
++
+ namespace ggml::cpu::repack {
+ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
+@@ -5263,7 +5872,11 @@
+         /* .iface    = */ {
+                            /* .get_name             = */ ggml_backend_cpu_repack_buffer_type_get_name,
+                            /* .alloc_buffer         = */ ggml_backend_cpu_repack_buffer_type_alloc_buffer,
++#if defined(__unix__) || defined(__APPLE__)
++                           /* .alloc_buffer_n       = */ ggml_backend_cpu_repack_buffer_type_alloc_buffer_n,
++#else
+                            /* .alloc_buffer_n       = */ nullptr,
++#endif
+                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
+                            /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
+                            /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -786,6 +786,11 @@
+     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
+         return (void *)ggml_backend_cpu_set_threadpool;
+     }
++#ifdef GGML_USE_CPU_REPACK
++    if (strcmp(name, "ggml_backend_cpu_repack_buffer_is_cached") == 0) {
++        return (void *)ggml_backend_cpu_repack_buffer_is_cached;
++    }
++#endif
+ 
+     return NULL;
+ 
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,11 +10,17 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
+ 
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -1607,7 +1613,9 @@
+                 }
+             }
+ 
+-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
++            const char * repack_cache_dir = std::getenv("PIDECK_REPACK_CACHE_DIR");
++            const bool has_repack_cache = repack_cache_dir != nullptr && repack_cache_dir[0] != '\0';
++            const size_t prefetch_size = prefetch && use_mmap && !has_repack_cache ? -1 : 0;
+ 
+             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                     lazy.for_file(idx));
+@@ -1861,6 +1869,21 @@
+         });
+     }
+ 
++    using repack_is_cached_t = bool (*)(ggml_backend_buffer_t);
++    repack_is_cached_t repack_is_cached_fn = nullptr;
++    if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
++        if (auto * cpu_reg = ggml_backend_dev_backend_reg(cpu_dev)) {
++            repack_is_cached_fn = reinterpret_cast<repack_is_cached_t>(
++                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_is_cached"));
++        }
++    }
++    const char * repack_cache_dir = std::getenv("PIDECK_REPACK_CACHE_DIR");
++    const bool has_repack_cache = repack_cache_dir != nullptr && repack_cache_dir[0] != '\0';
++#if defined(__unix__) || defined(__APPLE__)
++    const long raw_page_size = sysconf(_SC_PAGESIZE);
++    const size_t page_size = raw_page_size > 0 ? static_cast<size_t>(raw_page_size) : 0;
++#endif
++
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+@@ -1879,6 +1902,11 @@
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++        if (!check_tensors && repack_is_cached_fn && cur->buffer && repack_is_cached_fn(cur->buffer)) {
++            size_done += n_size;
++            continue;
++        }
++
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
+         if (from_mapping) {
+@@ -1916,6 +1944,17 @@
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++#if defined(__unix__) || defined(__APPLE__)
++                if (has_repack_cache && cur->buffer && !ggml_backend_buffer_is_host(cur->buffer) && page_size > 0) {
++                    const uintptr_t raw_start  = reinterpret_cast<uintptr_t>(data);
++                    const uintptr_t raw_end    = raw_start + n_size;
++                    const uintptr_t page_start = (raw_start + page_size - 1) & ~(page_size - 1);
++                    const uintptr_t page_end   = raw_end & ~(page_size - 1);
++                    if (page_end > page_start) {
++                        (void) madvise(reinterpret_cast<void *>(page_start), page_end - page_start, MADV_DONTNEED);
++                    }
++                }
++#endif
+             }
+         } else {
+             const auto & file = files.at(weight->idx);

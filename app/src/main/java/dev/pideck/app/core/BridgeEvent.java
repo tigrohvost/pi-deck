@@ -59,6 +59,22 @@ public final class BridgeEvent {
         this.payload = payload;
     }
 
+    /** Debug timing at the Pi bridge, before Android polling. Never include raw payloads or IDs. */
+    public String timingMarker() {
+        switch (type) {
+            case TURN_ACCEPTED, TURN_STARTED, MODEL_THINKING_STARTED, MODEL_OUTPUT_DELTA,
+                    TOOL_CALL_REQUESTED, TOOL_CALL_STARTED, TOOL_CALL_COMPLETED,
+                    TURN_COMPLETED, TURN_FAILED, TURN_ABORTED -> { }
+            default -> { return null; }
+        }
+        try {
+            long epochMs = java.time.Instant.parse(timestamp).toEpochMilli();
+            return type.name() + " " + epochMs;
+        } catch (java.time.DateTimeException | ArithmeticException invalidTime) {
+            return null;
+        }
+    }
+
     public static BridgeEvent parse(JSONObject value) throws JSONException {
         if (value.getInt("schemaVersion") != 1) {
             throw new JSONException("Unsupported bridge event schema");

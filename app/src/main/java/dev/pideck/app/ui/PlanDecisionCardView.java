@@ -2,6 +2,7 @@ package dev.pideck.app.ui;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.view.Gravity;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -50,70 +51,64 @@ public final class PlanDecisionCardView extends LinearLayout {
 
         LinearLayout card = new LinearLayout(context);
         card.setOrientation(VERTICAL);
-        card.setBackground(style.outlined(palette.panel, palette.accentAlt, 8));
+        card.setBackground(style.outlined(
+                palette.panel, palette.stroke, 16
+        ));
         card.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(16));
         addView(card, matchWidth());
 
-        card.addView(style.monoLabel("PLAN // READ-ONLY COMPLETE", palette.accentAlt));
+        card.addView(style.monoLabel(selected.pick("План готов", "Plan ready"), palette.accent));
         TextView title = style.cardTitle(selected.pick(
                 "Выполнить этот план?", "Execute this plan?"
         ));
         LayoutParams titleLp = matchWidth();
-        titleLp.topMargin = style.dp(13);
+        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        titleLp.topMargin = style.dp(8);
         card.addView(title, titleLp);
 
         if (!decision.goal.isBlank()) {
-            TextView goal = style.bodySecondary("«" + decision.goal + "»");
+            TextView goal = style.bodySecondary(decision.goal);
             LayoutParams goalLp = matchWidth();
-            goalLp.topMargin = style.dp(10);
+            goalLp.topMargin = style.dp(8);
             card.addView(goal, goalLp);
         }
 
         LinearLayout list = new LinearLayout(context);
         list.setOrientation(VERTICAL);
-        list.setBackground(style.round(palette.background, 5));
-        list.setPadding(style.dp(13), style.dp(11), style.dp(13), style.dp(11));
+        list.setBackground(style.round(palette.background, 14));
+        list.setPadding(style.dp(12), style.dp(12), style.dp(12), style.dp(12));
         for (int index = 0; index < decision.steps.size(); index++) {
-            TextView row = style.monoTrace(
-                    (index + 1) + ".  " + decision.steps.get(index),
-                    palette.textSecondary
-            );
-            row.setMaxLines(2);
-            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout stepRow = new LinearLayout(context);
+            stepRow.setOrientation(HORIZONTAL);
+            stepRow.setGravity(Gravity.TOP);
+            TextView num = style.rowTitle((index + 1) + ".");
+            num.setTextColor(palette.accent);
+            LayoutParams number = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            number.setMarginEnd(style.dp(8));
+            stepRow.addView(num, number);
+            TextView row = style.bodySecondary(decision.steps.get(index));
+            stepRow.addView(row, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             LayoutParams rowLp = matchWidth();
-            if (index > 0) rowLp.topMargin = style.dp(7);
-            list.addView(row, rowLp);
+            if (index > 0) rowLp.topMargin = style.dp(8);
+            list.addView(stepRow, rowLp);
         }
         LayoutParams listLp = matchWidth();
-        listLp.topMargin = style.dp(13);
+        listLp.topMargin = style.dp(12);
         card.addView(list, listLp);
 
-        LinearLayout actions = new LinearLayout(context);
-        actions.setOrientation(HORIZONTAL);
-        TextView execute = style.primaryButton(
-                selected.pick("Выполнить", "Execute"),
-                () -> listener.onDecision(decision.approvalId, true)
-        );
-        actions.addView(execute, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView cancel = style.outlinedButton(
-                selected.pick("Отмена", "Cancel"),
-                palette.textSecondary,
-                () -> listener.onDecision(decision.approvalId, false)
-        );
-        LayoutParams cancelLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        cancelLp.leftMargin = style.dp(9);
-        actions.addView(cancel, cancelLp);
-        LayoutParams actionsLp = matchWidth();
-        actionsLp.topMargin = style.dp(14);
-        card.addView(actions, actionsLp);
-
         TextView note = style.caption(selected.pick(
-                "Планирование ничего не меняло. Решение истекает через 2 минуты; права на запись не расширяются.",
-                "Planning changed nothing. This decision expires in 2 minutes; write permissions do not expand."
+                "Пока ничего не изменилось. На подтверждение есть 2 минуты. Права на запись останутся прежними.",
+                "Nothing has changed yet. You have 2 minutes to approve. Write permissions stay the same."
         ));
         LayoutParams noteLp = matchWidth();
-        noteLp.topMargin = style.dp(10);
-        addView(note, noteLp);
+        noteLp.topMargin = style.dp(12);
+        card.addView(note, noteLp);
+
+        DecisionCardView.addActions(card, style,
+                style.primaryButton(selected.pick("Выполнить план", "Run plan"),
+                        () -> listener.onDecision(decision.approvalId, true)),
+                style.outlinedButton(selected.pick("Не выполнять", "Skip this plan"),
+                        palette.textSecondary, () -> listener.onDecision(decision.approvalId, false)));
     }
 
     private LayoutParams matchWidth() {

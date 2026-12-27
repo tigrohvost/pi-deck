@@ -5,11 +5,16 @@
  * the APK instead of trusting arbitrary packages from the user's Pi configuration. Requests are
  * bounded, abort-aware, and limited to fixed search/weather endpoints.
  */
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const USER_AGENT = "PI-DECK/0.3 (+https://github.com/)";
 const REQUEST_TIMEOUT_MS = 20_000;
+const EXA_REQUEST_ID = 1;
+const SEARCH_PAUSE_MS = 60_000;
+type SearchProvider = "Exa" | "DuckDuckGo";
+// Only the next permitted timestamps are retained. No failed query or response is saved.
+const pausedUntil: Record<SearchProvider, number> = { Exa: 0, DuckDuckGo: 0 };
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_QUERY_CHARS = 500;
 const MAX_RESULTS = 5;
@@ -17,6 +22,9 @@ const MAX_SNIPPET_CHARS = 520;
 const MAX_PAGE_CHARS = 8_000;
 const MAX_RESEARCH_PAGE_CHARS = 2_800;
 const RESEARCH_CACHE_TTL_MS = 10 * 60 * 1_000;
+const PAGE_CACHE_TTL_MS = 60_000;
+const MAX_PAGE_CACHE_ENTRIES = 16;
+const WEATHER_CACHE_TTL_MS = 5 * 60 * 1_000;
 const MAX_RESEARCH_CACHE_ENTRIES = 32;
 /**
  * Low on purpose. The fallback tells a third party which URL is being read, so it must fire
@@ -45,20 +53,54 @@ type ResearchResult = {
 };
 
 const researchCache = new Map<string, { expiresAt: number; result: ResearchResult }>();
+const pageCache = new Map<string, { expiresAt: number; page: PageResult }>();
 
 function requestSignal(signal?: AbortSignal): AbortSignal {
 	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-async function boundedResponseText(response: Response): Promise<string> {
+// Exa can leave the MCP stream open after its answer. Only dispatch a complete
+// SSE event for this request. Never treat a partial JSON line as a result.
+function exaEventReader() {
+	const decoder = new TextDecoder();
+	let pending = "";
+	let data: string[] = [];
+	return (chunk: Uint8Array): string | undefined => {
+		const lines = decoder.decode(chunk, { stream: true }).split("\n");
+		for (let i = 0; i + 1 < lines.length; i++) {
+			const line = (pending + lines[i]).replace(/\r$/, "");
+			pending = "";
+			if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+			if (line !== "" || !data.length) continue;
+			const value = data.join("\n");
+			data = [];
+			let message;
+			try { message = JSON.parse(value); } catch { continue; }
+			if (message?.jsonrpc !== "2.0" || message.id !== EXA_REQUEST_ID) continue;
+			if (message.error || message.result?.isError === true) return "data: " + JSON.stringify(message);
+			if (!Array.isArray(message.result?.content)) continue;
+			// Keep the normal Exa parser as the single source of snippet and URL rules.
+			if (message.result.content.some((item: { type?: string; text?: string }) =>
+				item?.type === "text" && typeof item.text === "string" && item.text.trim())) {
+				return "data: " + JSON.stringify(message);
+			}
+		}
+		pending += lines[lines.length - 1];
+	};
+}
+
+async function boundedResponseText(response: Response, provider?: SearchProvider): Promise<string> {
 	const declared = Number(response.headers.get("content-length"));
 	if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+		void response.body?.cancel().catch(() => {});
 		throw new Error("Network response exceeds the PI//DECK size limit");
 	}
 	if (!response.body) return "";
 
 	const reader = response.body.getReader();
+	const event = provider === "Exa" && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get("content-type") || "")
+		? exaEventReader() : undefined;
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	while (true) {
@@ -69,6 +111,11 @@ async function boundedResponseText(response: Response): Promise<string> {
 		if (total > MAX_RESPONSE_BYTES) {
 			await reader.cancel();
 			throw new Error("Network response exceeds the PI//DECK size limit");
+		}
+		const answer = event?.(value);
+		if (answer !== undefined) {
+			void reader.cancel().catch(() => {});
+			return answer;
 		}
 		chunks.push(value);
 	}
@@ -82,23 +129,52 @@ async function boundedResponseText(response: Response): Promise<string> {
 	return new TextDecoder().decode(merged);
 }
 
+function pauseSearch(provider: SearchProvider, response: Response): Error {
+	const now = Date.now();
+	const value = response.headers.get("Retry-After")?.trim() ?? "";
+	const until = /^\d+$/.test(value) ? now + Number(value) * 1_000
+		: /^[a-z]{3,},? /i.test(value) ? Date.parse(value) : NaN;
+	// Parallel lookups may receive different instructions. Keep the longer wait.
+	pausedUntil[provider] = Math.max(pausedUntil[provider],
+		Number.isSafeInteger(until) && until > now ? until : now + SEARCH_PAUSE_MS);
+	return new Error(`${provider} temporarily unavailable (HTTP ${response.status})`);
+}
+
 async function fetchText(
 	url: string,
 	init: RequestInit,
-	signal?: AbortSignal,
+	signal: AbortSignal,
+	provider?: SearchProvider,
 ): Promise<string> {
+	signal.throwIfAborted();
+	if (provider && Date.now() < pausedUntil[provider]) {
+		throw new Error(`${provider} temporarily unavailable, retry later`);
+	}
 	const response = await fetch(url, {
 		...init,
 		headers: {
 			"User-Agent": USER_AGENT,
 			...init.headers,
 		},
-		signal: requestSignal(signal),
+		signal,
 	});
+	signal.throwIfAborted();
+	if (provider === "Exa" && (response.status === 403 || response.status === 429)) {
+		void response.body?.cancel().catch(() => {});
+		throw pauseSearch(provider, response);
+	}
 	if (!response.ok) {
+		void response.body?.cancel().catch(() => {});
 		throw new Error(`Network request failed with HTTP ${response.status}`);
 	}
-	return boundedResponseText(response);
+	const body = await boundedResponseText(response, provider);
+	signal.throwIfAborted();
+	if (provider === "DuckDuckGo" && response.status === 202
+		&& (/<form\b[^>]*\sid\s*=\s*["']challenge-form["']/i.test(body)
+			|| /<div\b[^>]*\sclass\s*=\s*["']anomaly-modal(?:__[-\w]+)?[\s"']/i.test(body))) {
+		throw pauseSearch(provider, response);
+	}
+	return body;
 }
 
 function compact(value: string, maximum = MAX_SNIPPET_CHARS): string {
@@ -108,12 +184,34 @@ function compact(value: string, maximum = MAX_SNIPPET_CHARS): string {
 		: `${normalized.slice(0, maximum - 1).trimEnd()}…`;
 }
 
-function safeHttpUrl(value: string): string | undefined {
+function isPrivateOrLocalHost(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (!host || host === "localhost" || host.endsWith(".localhost")
+		|| host.endsWith(".local") || host.endsWith(".internal")) {
+		return true;
+	}
+	if (host === "::" || host === "::1" || host.startsWith("fe80:")
+		|| host.startsWith("fc") || host.startsWith("fd") || host.startsWith("::ffff:")) {
+		return true;
+	}
+	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+	if (ipv4) {
+		const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+		if (a === 0 || a === 10 || a === 127) return true;
+		if (a === 169 && b === 254) return true;
+		if (a === 192 && b === 168) return true;
+		if (a === 172 && b >= 16 && b <= 31) return true;
+		if (a === 100 && b >= 64 && b <= 127) return true;
+	}
+	return false;
+}
+
+export function safeHttpUrl(value: string): string | undefined {
 	try {
 		const url = new URL(value);
-		return url.protocol === "http:" || url.protocol === "https:"
-			? url.toString()
-			: undefined;
+		if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+		if (isPrivateOrLocalHost(url.hostname)) return undefined;
+		return url.toString();
 	} catch {
 		return undefined;
 	}
@@ -126,12 +224,15 @@ function exaPayload(body: string): string {
 		if (!raw) continue;
 		try {
 			const parsed = JSON.parse(raw) as {
+				id?: unknown;
 				result?: {
 					content?: Array<{ type?: string; text?: string }>;
 					isError?: boolean;
 				};
 				error?: { message?: string };
 			};
+			// Do not resurrect a foreign event when the server closes the stream.
+			if (parsed.id !== undefined && parsed.id !== EXA_REQUEST_ID) continue;
 			if (parsed.error) throw new Error(parsed.error.message || "Search provider error");
 			if (parsed.result?.isError) {
 				throw new Error(
@@ -181,7 +282,7 @@ function parseExaResults(value: string): SearchResult[] {
 		.slice(0, MAX_RESULTS);
 }
 
-async function searchExa(query: string, signal?: AbortSignal): Promise<SearchResult[]> {
+async function searchExa(query: string, signal: AbortSignal): Promise<SearchResult[]> {
 	const body = await fetchText(
 		"https://mcp.exa.ai/mcp",
 		{
@@ -192,7 +293,7 @@ async function searchExa(query: string, signal?: AbortSignal): Promise<SearchRes
 			},
 			body: JSON.stringify({
 				jsonrpc: "2.0",
-				id: 1,
+				id: EXA_REQUEST_ID,
 				method: "tools/call",
 				params: {
 					name: "web_search_exa",
@@ -207,11 +308,18 @@ async function searchExa(query: string, signal?: AbortSignal): Promise<SearchRes
 			}),
 		},
 		signal,
+		"Exa",
 	);
 	return parseExaResults(exaPayload(body));
 }
 
-function decodeHtml(value: string): string {
+function safeCodePoint(code: number, fallback: string): string {
+	return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+		? String.fromCodePoint(code)
+		: fallback;
+}
+
+export function decodeHtml(value: string): string {
 	const named: Record<string, string> = {
 		amp: "&",
 		apos: "'",
@@ -223,10 +331,10 @@ function decodeHtml(value: string): string {
 	};
 	return value
 		.replace(/<[^>]+>/g, " ")
-		.replace(/&#(\d+);/g, (_match, decimal: string) =>
-			String.fromCodePoint(Number(decimal)))
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hexadecimal: string) =>
-			String.fromCodePoint(Number.parseInt(hexadecimal, 16)))
+		.replace(/&#(\d+);/g, (match, decimal: string) =>
+			safeCodePoint(Number(decimal), match))
+		.replace(/&#x([0-9a-f]+);/gi, (match, hexadecimal: string) =>
+			safeCodePoint(Number.parseInt(hexadecimal, 16), match))
 		.replace(/&([a-z]+);/gi, (match, name: string) => named[name.toLowerCase()] ?? match);
 }
 
@@ -270,7 +378,7 @@ function parseDuckDuckGoResults(html: string): SearchResult[] {
 	return results;
 }
 
-async function searchDuckDuckGo(query: string, signal?: AbortSignal): Promise<SearchResult[]> {
+async function searchDuckDuckGo(query: string, signal: AbortSignal): Promise<SearchResult[]> {
 	const url = new URL("https://html.duckduckgo.com/html/");
 	url.searchParams.set("q", query);
 	const body = await fetchText(
@@ -283,11 +391,12 @@ async function searchDuckDuckGo(query: string, signal?: AbortSignal): Promise<Se
 			},
 		},
 		signal,
+		"DuckDuckGo",
 	);
 	return parseDuckDuckGoResults(body);
 }
 
-async function webSearch(query: string, signal?: AbortSignal): Promise<{
+async function webSearch(query: string, signal: AbortSignal): Promise<{
 	provider: string;
 	results: SearchResult[];
 }> {
@@ -295,26 +404,11 @@ async function webSearch(query: string, signal?: AbortSignal): Promise<{
 		const results = await searchExa(query, signal);
 		if (results.length > 0) return { provider: "Exa", results };
 	} catch (error) {
-		if (signal?.aborted) throw error;
+		if (signal.aborted) throw error;
 	}
 	const results = await searchDuckDuckGo(query, signal);
 	if (results.length === 0) throw new Error("Web search returned no results");
 	return { provider: "DuckDuckGo", results };
-}
-
-function formatSearchResults(provider: string, results: SearchResult[]): string {
-	const lines = [`Провайдер поиска: ${provider}. Найдено: ${results.length}.`];
-	for (let index = 0; index < results.length; index++) {
-		const result = results[index];
-		lines.push(
-			"",
-			`${index + 1}. ${result.title}`,
-			`URL: ${result.url}`,
-		);
-		if (result.snippet) lines.push(`Фрагмент: ${result.snippet}`);
-	}
-	lines.push("", "Сформулируй ответ пользователю по этим данным и укажи использованные URL.");
-	return lines.join("\n");
 }
 
 /**
@@ -362,7 +456,7 @@ function boundPage(text: string): { text: string; truncated: boolean } {
  * records that trade, and the direct path is always attempted first so the common case never
  * leaves the deck's own fixed endpoint set.
  */
-async function readPage(target: string, signal?: AbortSignal): Promise<{
+async function readPage(target: string, signal: AbortSignal): Promise<{
 	provider: string;
 	title: string;
 	text: string;
@@ -393,7 +487,7 @@ async function readPage(target: string, signal?: AbortSignal): Promise<{
 		}
 		directFailure = "the page carried too little readable text";
 	} catch (error) {
-		if (signal?.aborted) throw error;
+		if (signal.aborted) throw error;
 		directFailure = error instanceof Error ? error.message : String(error);
 	}
 
@@ -474,9 +568,9 @@ function cacheGet(key: string): ResearchResult | undefined {
 	};
 }
 
-function cachePut(key: string, result: ResearchResult): void {
+function cachePut(key: string, result: ResearchResult, ttlMs = RESEARCH_CACHE_TTL_MS): void {
 	researchCache.delete(key);
-	researchCache.set(key, { expiresAt: Date.now() + RESEARCH_CACHE_TTL_MS, result });
+	researchCache.set(key, { expiresAt: Date.now() + ttlMs, result });
 	while (researchCache.size > MAX_RESEARCH_CACHE_ENTRIES) {
 		const oldest = researchCache.keys().next().value as string | undefined;
 		if (oldest === undefined) break;
@@ -484,55 +578,99 @@ function cachePut(key: string, result: ResearchResult): void {
 	}
 }
 
-async function researchUrl(target: string, signal?: AbortSignal): Promise<ResearchResult> {
-	const key = `url:${target}`;
-	const cached = cacheGet(key);
-	if (cached) return cached;
-	const page = await readPage(target, signal);
-	const result = {
+// Cache only bounded page text. Each query selects its own excerpts. Do not share
+// in-flight fetches: one tool call must never cancel a different caller's request.
+async function loadPage(target: string, signal: AbortSignal) {
+	signal.throwIfAborted();
+	const hit = pageCache.get(target);
+	if (hit && hit.expiresAt > Date.now()) {
+		return { page: hit.page, cached: true };
+	}
+	pageCache.delete(target);
+	return { page: await readPage(target, signal), cached: false };
+}
+
+function rememberPage(target: string, page: PageResult): void {
+	pageCache.delete(target);
+	pageCache.set(target, { page, expiresAt: Date.now() + PAGE_CACHE_TTL_MS });
+	if (pageCache.size > MAX_PAGE_CACHE_ENTRIES) {
+		const oldest = pageCache.keys().next().value;
+		if (oldest !== undefined) pageCache.delete(oldest);
+	}
+}
+
+async function researchUrl(target: string, signal: AbortSignal): Promise<ResearchResult> {
+	const { page, cached } = await loadPage(target, signal);
+	signal.throwIfAborted();
+	if (!cached) rememberPage(target, page);
+	return {
 		text: formatPage(target, page),
 		details: {
 			mode: "url",
 			provider: page.provider,
 			characters: page.text.length,
 			truncated: page.truncated,
-			cached: false,
+			cached,
 		},
 	};
-	cachePut(key, result);
-	return result;
 }
+
+const VERIFY = /сравн|сопостав|провер|свер[ьик]|подтвер|верифиц|фактчек|нескольк|compar|contrast|verif|corroborat|confirm|check|validat|\b(?:vs|versus|two|multiple)\b|(?:дв[ауе]\p{L}*|2)\s+(?:независим\p{L}*\s+)?(?:источник|sources)/iu;
 
 async function researchQuery(
 	query: string,
 	maxSources: number,
-	signal?: AbortSignal,
+	signal: AbortSignal,
+	verify: boolean,
+	caller?: AbortSignal,
 ): Promise<ResearchResult> {
 	const key = `query:${maxSources}:${query.toLocaleLowerCase()}`;
 	const cached = cacheGet(key);
-	if (cached) return cached;
+	if (cached && (!verify || cached.details.readCount === maxSources)) return cached;
 	const search = await webSearch(query, signal);
-	const selected = search.results.slice(0, maxSources);
+	const seen = new Set<string>();
+	const unique = search.results.filter(({ url }) => {
+		const key = url.split("#", 1)[0];
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+	const selected = unique.slice(0, maxSources);
+	// A successful page starts the grace period. Verification keeps the whole deadline.
+	const grace = !verify && selected.length > 1 ? new AbortController() : undefined;
+	const pageSignal = grace ? AbortSignal.any([signal, grace.signal]) : signal;
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	const pages = await Promise.all(selected.map(async (item) => {
 		try {
-			const page = await readPage(item.url, signal);
-			return { item, page };
+			const { page, cached } = await loadPage(item.url, pageSignal);
+			if (grace && !timer && !pageSignal.aborted) timer = setTimeout(() => grace.abort(), 1500);
+			return { item, page, cached };
 		} catch (error) {
-			if (signal?.aborted) throw error;
+			caller?.throwIfAborted();
 			return {
 				item,
-				error: error instanceof Error ? error.message : String(error),
+				error: pageSignal.aborted ? "Истекло время ожидания" : String(error),
 			};
 		}
-	}));
+	})).finally(() => clearTimeout(timer));
+	caller?.throwIfAborted();
+	const readCount = pages.filter((entry) => entry.page !== undefined).length;
+	if (!readCount) signal.throwIfAborted();
+	const expected = verify ? maxSources : selected.length;
+	const partial = readCount < expected;
 	const lines = [
-		`Запрос: ${query}`,
-		`Провайдер поиска: ${search.provider}. Прочитано источников: ${selected.length}.`,
+		`Провайдер поиска: ${search.provider}. Прочитано источников: ${readCount} из ${expected}.`,
 	];
+	if (partial) lines.push("Неполный результат. Укажи ограничение в ответе.");
+	// Keep the links together before the phone trims the middle of long excerpts.
+	pages.forEach(({ item, page }, i) =>
+		lines.push(`[${i + 1}] ${page ? "URL" : "Не прочитано"}: ${item.url}`));
+	lines.push(`Запрос: ${query}`);
 	for (let index = 0; index < pages.length; index++) {
 		const entry = pages[index];
-		lines.push("", `Источник ${index + 1}: ${entry.item.title}`, `URL: ${entry.item.url}`);
-		if ("page" in entry) {
+		lines.push("", `Источник ${index + 1}: ${entry.item.title}`);
+		if (entry.page) {
+			if (!entry.cached) rememberPage(entry.item.url, entry.page);
 			lines.push(
 				`Способ чтения: ${entry.page.provider}.`,
 				"",
@@ -543,25 +681,29 @@ async function researchQuery(
 			if (entry.item.snippet) lines.push(`Поисковый фрагмент: ${entry.item.snippet}`);
 		}
 	}
-	const remaining = search.results.slice(selected.length, MAX_RESULTS);
+	const remaining = unique.slice(selected.length, MAX_RESULTS);
 	if (remaining.length > 0) {
 		lines.push("", "Дополнительные результаты:");
 		for (const item of remaining) {
 			lines.push(`- ${item.title} — ${item.url}${item.snippet ? ` — ${item.snippet}` : ""}`);
 		}
 	}
-	lines.push("", "Ответь по прочитанным данным и укажи использованные URL.");
+	lines.push("", readCount === 0
+		? "Страницы прочитать не удалось. Используй только результаты поиска и укажи это ограничение в ответе."
+		: "Ответь по прочитанным данным и укажи использованные URL.");
 	const result = {
 		text: lines.join("\n"),
 		details: {
 			mode: "query",
 			provider: search.provider,
-			resultCount: search.results.length,
-			readCount: selected.length,
+			resultCount: unique.length,
+			partial,
+			readCount,
+			attemptedCount: selected.length,
 			cached: false,
 		},
 	};
-	cachePut(key, result);
+	if (readCount > 0 && !partial) cachePut(key, result);
 	return result;
 }
 
@@ -582,7 +724,7 @@ async function jsonRequest(url: URL, signal?: AbortSignal): Promise<any> {
 	const body = await fetchText(
 		url.toString(),
 		{ method: "GET", headers: { "Accept": "application/json" } },
-		signal,
+		requestSignal(signal),
 	);
 	try {
 		return JSON.parse(body);
@@ -611,19 +753,63 @@ function number(value: unknown, suffix: string): string {
 		: "нет данных";
 }
 
-async function lookupWeather(location: string, signal?: AbortSignal): Promise<string> {
-	const geocoding = new URL("https://geocoding-api.open-meteo.com/v1/search");
-	geocoding.searchParams.set("name", location);
-	geocoding.searchParams.set("count", "1");
-	geocoding.searchParams.set("language", "ru");
-	geocoding.searchParams.set("format", "json");
-	const placeData = await jsonRequest(geocoding, signal);
-	const place = Array.isArray(placeData?.results) ? placeData.results[0] : undefined;
-	if (
-		!place
-		|| typeof place.latitude !== "number"
-		|| typeof place.longitude !== "number"
-	) {
+/** Generates normalized fallbacks when a small model passes an inflected Russian city name (e.g. "в Москве"). */
+export function weatherLocationCandidates(location: string): string[] {
+	const cleaned = location
+		.trim()
+		.replace(/^(?:в|во|in|at)\s+/iu, "")
+		.replace(/^[«"'(\s]+|[»"').,;:!?\s]+$/gu, "")
+		.trim();
+	const result: string[] = [];
+	const push = (value: string) => {
+		const normalized = value.trim();
+		if (normalized && !result.includes(normalized)) result.push(normalized);
+	};
+	push(cleaned || location.trim());
+	if (cleaned.length >= 5 && /[а-яё]/iu.test(cleaned)) {
+		if (/е$/iu.test(cleaned)) {
+			push(`${cleaned.slice(0, -1)}а`);
+			push(cleaned.slice(0, -1));
+		} else if (/и$/iu.test(cleaned)) {
+			push(`${cleaned.slice(0, -1)}ь`);
+			push(`${cleaned.slice(0, -1)}я`);
+		}
+	}
+	return result;
+}
+
+async function geocodePlace(location: string, signal?: AbortSignal): Promise<any> {
+	const candidates = weatherLocationCandidates(location);
+	for (const candidate of candidates) {
+		for (const language of ["ru", "en"] as const) {
+			const geocoding = new URL("https://geocoding-api.open-meteo.com/v1/search");
+			geocoding.searchParams.set("name", candidate);
+			geocoding.searchParams.set("count", "1");
+			geocoding.searchParams.set("language", language);
+			geocoding.searchParams.set("format", "json");
+			const placeData = await jsonRequest(geocoding, signal);
+			const place = Array.isArray(placeData?.results) ? placeData.results[0] : undefined;
+			if (
+				place
+				&& typeof place.latitude === "number"
+				&& typeof place.longitude === "number"
+			) {
+				return place;
+			}
+			// Only try English language fallback on the first candidate to keep latency bounded.
+			if (candidate !== candidates[0]) break;
+		}
+	}
+	return undefined;
+}
+
+async function lookupWeather(location: string, signal?: AbortSignal): Promise<ResearchResult> {
+	const cacheKey = `weather:${location.toLocaleLowerCase()}`;
+	const cached = cacheGet(cacheKey);
+	if (cached) return cached;
+
+	const place = await geocodePlace(location, signal);
+	if (!place) {
 		throw new Error(`Место не найдено: ${location}`);
 	}
 
@@ -664,10 +850,17 @@ async function lookupWeather(location: string, signal?: AbortSignal): Promise<st
 		);
 	}
 	lines.push(`URL: ${forecastUrl.toString()}`);
-	return lines.join("\n");
+	const result: ResearchResult = {
+		text: lines.join("\n"),
+		details: { provider: "Open-Meteo", location, cached: false },
+	};
+	cachePut(cacheKey, result, WEATHER_CACHE_TTL_MS);
+	return result;
 }
 
 export default function pideckWebTools(pi: ExtensionAPI) {
+	let verify = false;
+	pi.on?.("before_agent_start", ({ prompt }) => { verify = VERIFY.test(prompt); });
 	pi.registerTool({
 		name: "web_research",
 		label: "Web research",
@@ -687,6 +880,7 @@ export default function pideckWebTools(pi: ExtensionAPI) {
 			})),
 		}),
 		async execute(_toolCallId, params, signal) {
+			signal?.throwIfAborted();
 			const request = String(params.request ?? "").trim();
 			if (!request || request.length > MAX_URL_CHARS) {
 				throw new Error("Web research request is empty or too long");
@@ -699,9 +893,14 @@ export default function pideckWebTools(pi: ExtensionAPI) {
 			const maxSources = Number.isInteger(requestedSources)
 				? Math.max(1, Math.min(2, requestedSources))
 				: 2;
+			// One deadline covers search, page reads, and any fallback.
+			const deadline = requestSignal(signal);
 			const result = target
-				? await researchUrl(target, signal)
-				: await researchQuery(request, maxSources, signal);
+				? await researchUrl(target, deadline)
+				: await researchQuery(request, maxSources, deadline,
+					verify || VERIFY.test(request) || Number(params.maxSources) === 2, signal);
+			signal?.throwIfAborted();
+			if (!result.details.partial) deadline.throwIfAborted();
 			return {
 				content: [{ type: "text", text: result.text }],
 				details: result.details,
@@ -727,9 +926,10 @@ export default function pideckWebTools(pi: ExtensionAPI) {
 			if (!location || location.length > 160) {
 				throw new Error("Weather location is empty or too long");
 			}
+			const result = await lookupWeather(location, signal);
 			return {
-				content: [{ type: "text", text: await lookupWeather(location, signal) }],
-				details: { provider: "Open-Meteo", location },
+				content: [{ type: "text", text: result.text }],
+				details: result.details,
 			};
 		},
 	});

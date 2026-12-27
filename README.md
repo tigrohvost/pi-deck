@@ -2,132 +2,103 @@
 
 # π//DECK
 
-**A local AI coding assistant for Android**
+**An on-device coding agent for Android**
 
-[English](README.md) · [Русский](README.ru.md)
+English · [Русский](README.ru.md)
 
-[![build](https://img.shields.io/github/actions/workflow/status/tigrohvost/pi-deck/build.yml?branch=main)](https://github.com/tigrohvost/pi-deck/actions/workflows/build.yml)
-[![license](https://img.shields.io/github/license/tigrohvost/pi-deck)](LICENSE)
+**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha33](CHANGELOG.md)
 
-[Download signed APK (0.3.0-alpha21)](https://github.com/tigrohvost/pi-deck/releases/download/v0.3.0-alpha21/pi-deck.apk) · [Published releases](https://github.com/tigrohvost/pi-deck/releases)
+Android 8+ · arm64 · Termux from F-Droid · English and Russian
 
 </div>
 
-PI//DECK runs the language model on your phone. It can explain a project, find
-code, edit files and run checks through [Pi](https://github.com/earendil-works/pi)
-and Termux. No cloud model or root is required.
+Ask π//DECK to trace a function, fix a bug or run a project's tests. The language model runs on your phone. [Pi](https://github.com/earendil-works/pi) works with your files and tools in Termux. Inspect tool calls, approve changes or stop a task. No root or cloud model is required.
 
-## The interface
+[Get started](#get-started) · [Models](#models) · [Qwen4](#qwen4) · [Access and privacy](#access-and-privacy) · [Development](#development)
 
-| Code response and telemetry | Three model profiles | Appearance and core settings |
+| Console | Core | Sessions |
 |:--:|:--:|:--:|
-| <img src="docs/screenshots/2026-11-console.png" alt="Code response, speed history, phone RAM and battery-temperature graphs, with status beside context" width="250"> | <img src="docs/screenshots/2026-11-models.png" alt="The compact three-model catalog" width="250"> | <img src="docs/screenshots/2026-11-settings.png" alt="Core settings and appearance controls" width="250"> |
+| <img src="docs/screenshots/alpha32-console.png" alt="A page lookup, the model’s answer and live phone metrics" width="250"> | <img src="docs/screenshots/alpha32-core.png" alt="Qwen4 in Agent mode with a 16K context window" width="250"> | <img src="docs/screenshots/alpha32-sessions.png" alt="Title search with the current conversation above earlier sessions" width="250"> |
 
-The full-width top strip shows generation speed, **whole-phone used RAM** and
-**battery temperature**. Its subdued graphs retain two minutes of history,
-sampled every two seconds, including while the native core runs in the
-background. `≈` marks a text-based speed estimate; an unavailable reading is
-`—`. Battery temperature is not CPU temperature.
+- **Console** shows the answer and tool calls. Tap a call to inspect its arguments. **Plan** asks for a plan on the next message. The graphs cover two minutes of generation speed, phone-wide RAM use and battery temperature.
+- **Core** lets you switch models, choose **Chat** for answers without tools or **Agent** for project work, and adjust access, language, theme and text size.
+- **Sessions** lets you filter recent conversations by title and resume one. **+ New** keeps the previous conversation in history. To clear the history, choose **Clear all** above the search field and confirm. This permanently deletes the active session and the archive too.
 
-Core status and context share one row. The Stop button stays inside the
-composer, including with the keyboard open. Model actions sit side by side;
-the information icon opens model details. Both Russian and English interfaces
-and two colour schemes are available.
+## Get started
 
-## What it can do
+You need an arm64 phone with Android 8 or later (API 26), internet access for setup and enough storage for the model. The APK contains the inference engines. Model weights are a separate download.
 
-- Chat locally, explain code and answer questions about a project.
-- Search files and symbols, read relevant code and make targeted edits.
-- Check syntax and run supported project tests, reporting failures and limits.
-- Make a plan before acting; request access according to the chosen profile.
-- Keep sessions, show tool activity, queue a prompt and stop the current task.
-- Use explicit web-search and weather tools when network access is allowed.
+1. Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (0.118.0 or later) and open it once. π//DECK checks the F-Droid signature.
+2. Install and open **pi-deck.apk**. Tap **Grant link** to allow the Termux `RUN_COMMAND` permission.
+3. Tap **Copy + open**. Review the generated command, paste it into Termux and run it. Grant the requested storage access, return to π//DECK and tap **Test link**.
+4. Review **Agent access**. Tap **Allow access**, then **Install core** to set up Pi, Node.js, Python and Git in Termux.
+5. In **Core**, download the recommended model or select a matching GGUF file. Follow the prompts to verify and install it. For Qwen4, use the [two-file import](#qwen4).
+6. In Termux, place a copy of your project under `~/.pideck/workspace/`. Choose **Agent** in **Core** and try this in **Console**.
 
-Models can make mistakes. Tool access uses the Termux user's permissions;
-local inference does **not** make tool execution an operating-system sandbox.
-Web tools send network requests even though model inference remains local.
-See the [security model](docs/security-model.md).
+> Find the project's entry point. Show the file and line number, then explain what happens at startup. Leave the files unchanged.
 
-## Three models
+**Upgrading?** Install over the existing app with the same signing key. Uninstalling π//DECK removes its private model copies. See the [upgrade notes](docs/release-process.md).
 
-| Role | Model / quantization | Weight file | Evidence and trade-off |
-| --- | --- | ---: | --- |
-| Fast, simple tasks | Qwen3.5 0.8B Q4_0 | 537 MiB | Small profile for short answers and limited memory |
-| Recommended balance | LFM2.5 2.6B QAD Q4_0 | 1.49 GiB | Around 16 tok/s in earlier SM-S918B tests; reading, editing and tests checked |
-| Larger, slower option | Bonsai 2 9B PTQ1_0 | 1.86 GiB | Around 3.3 tok/s with a fan; exact output, navigation and a small repair checked |
+## Models
 
-The app recommends LFM2.5 when RAM and storage allow it, otherwise Qwen 0.8B.
-Bonsai is selected manually. More parameters do not guarantee a better answer
-on every task. These are text-only profiles; their `EXPERIMENTAL`/`CANDIDATE`
-labels remain because the full 28-task admission suite has not been completed.
+The [catalog](app/src/main/assets/models-v2.json) has nine text profiles. π//DECK recommends LFM2.5 when memory and storage allow, otherwise Qwen3.5 0.8B. Open **Core → Other models** for the full list. These profiles are experimental and results vary by device.
 
-A model card shows RAM requirements, installation space and the source.
-Download a model or attach an existing GGUF with the expected name; the app
-checks its SHA-256 and installs a private copy. Storage must accommodate both
-copies. Removing other profiles from the catalog does not delete their weights.
+| Starting point | Model | Installed weights |
+|---|---|---:|
+| Limited memory | Qwen3.5 0.8B Q4_0 | 537 MiB |
+| Everyday project work | LFM2.5 2.6B QAD Q4_0 | 1.48 GiB |
+| Larger model, manual import | Qwen4 35B-A3B · Tarkh M-Compact | 13.02 GiB |
 
-[November measurements and new-model research](docs/audit-2026-11-15.md) include
-LFM3, Spark and the search for local Qwen4 weights. Experimental research
-runtimes are not shipped as replacements for the app's pinned runtime.
+π//DECK checks the files against their expected SHA-256 hashes and installs a private copy. Allow space for both the original download and the private copy, plus installation overhead.
 
-## How it works
+### Qwen4
 
-1. **Android app:** interface, permissions and model management. Inference runs
-   in its foreground service with pinned llama.cpp or the Bonsai Prism runtime.
-2. **Termux:** Pi, Python, shell tools, workspace and sessions.
-3. **Local bridge:** authenticated HTTP on `127.0.0.1` connects the two sides.
-   GGUF weights stay in app-private storage after verification.
+Qwen4 runs on Tarkh 2.4.2. It requires an arm64 CPU with i8mm support and substantial free RAM. The two files and their installed copies together take about 26 GiB.
 
-Prompt caching, CPU affinity and separate generation/prefill thread settings
-reduce repeated work. Bonsai 9B uses microbatch 256: a controlled SM-S918B
-comparison improved prompt-processing throughput by about 9%, with unchanged
-generation speed. Results depend on the device, context and temperature.
+1. Download `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` and `qwen4_ple.tarkh` from the [pinned third-party conversion](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2/tree/864e589c3ff1877f57b3a18b12765739a320ed2a) into `Download/PiDeck/Tarkh/`.
+2. In **Core**, open the Qwen4 model card, tap **Install and select** and select **both files at once**.
 
-When switching models, the app reserves a cache slot for the selected model’s
-most recent saved prefix. The agent also skips previously delivered events
-when streaming a long session. [Performance measurements](docs/performance-2026-11-22.md)
+The default window is **16K**. You can switch to 4K, 8K or 12K in **Core**. Changing the size restarts the active engine. Updates preserve your selection. The window includes instructions, history, tool results and the reply. [Context and memory notes in Russian](docs/alpha31.md)
 
-## Getting started
+## Access and privacy
 
-Requires Android 8+ (API 26), arm64, [Termux from F-Droid](https://f-droid.org/packages/com.termux/)
-and enough RAM/storage for the chosen model. The current test device is a
-Samsung SM-S918B with 12 GB RAM and Android 16.
+**Confirm changes** is the default. Review commands and edits before approving them. Denying a request or letting it expire stops further tool calls for that task. Earlier changes remain in place.
 
-1. Install Termux and PI//DECK. Grant the requested Termux command permission.
-2. Use **Copy + open** in setup, paste the generated command into Termux and
-   run it to enable the connection and shared storage.
-3. Tap **Install core**. The app installs the pinned Pi runtime and tools;
-   the existing workspace `AGENTS.md` is preserved.
-4. In **Core**, download a model or attach its GGUF, then verify/install it.
-5. Send a prompt. If the model is cold, the app starts it and queues the prompt.
+- **Read only** disables shell commands and file edits. Web tools remain available.
+- **Autonomous** grants 30 minutes of access for ordinary commands and edits without individual prompts. Commands run with Termux permissions and can reach files outside the workspace.
+- Web search, page retrieval and weather tools send queries, URLs or place names to external services. Termux commands can also send data over the network. Choose **Chat** to disable agent tools.
 
-Choose **Agent** for tools or **Chat** for direct answers. Core settings also
-control access, text size, theme, autostart and idle shutdown. See
-[signing and upgrade guidance](docs/release-process.md) when changing APK sources.
+[Security model](docs/security-model.md)
 
-## Development and validation
+## Development
 
-JDK 21 is required. Native binaries are reproduced from pinned sources with
-`tools/vendor_llama_android.sh` (NDK 27.1 for stock, 28.2 for sidecars; CMake
-3.22.1). They are not committed to Git.
+The Android app (version code 41) runs the model and stores verified weights. Pi 1.12.0 manages tools and sessions in Termux. An authenticated bridge connects them over `127.0.0.1`.
+
+The agent can open a single requested page without a separate model call to choose a tool. If a second source is slow, ordinary searches flag partial results. Explicit two-source requests keep the full time budget. [Implementation notes in Russian](docs/alpha32.md)
+
+Run the runtime and tooling tests from the repository root with Python 3 and Node.js 22.19 or later.
 
 ```sh
-./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/runtime
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/tools
-python3 tools/validate_benchmark.py
+python3 -B -m unittest discover -s tests/runtime
+python3 -B -m unittest discover -s tests/tools
+node --test tests/extensions/*.test.mjs
 ```
 
-The November audit includes 248 JVM tests, 153 runtime tests, 79 tooling tests,
-phone UI/lifecycle checks, real agent prompts and inference measurements.
-The build validates every native file's size, SHA-256 and 16 KB ELF alignment.
-GitHub Actions builds signed APKs on `main`; tags publish releases. Native
-builds are cached by their source/manifest inputs and revalidated on cache hits.
+For a local Gradle build, use JDK 21 and Android SDK Platform 35. The native libraries are excluded from Git. On Linux x86-64, set `ANDROID_HOME` to the SDK directory. The build uses two NDK versions. The [Tarkh installer](tools/vendor_tarkh_android.sh) extracts the i8mm library from a pinned upstream APK. Gradle checks the libraries against the [native manifest](app/src/main/assets/native-runtime.json).
 
-[Audit and limits](docs/audit-2026-11-15.md) · [Changelog](CHANGELOG.md) ·
-[Architecture](docs/architecture.md) · [Model admission](docs/model-admission.md) ·
-[Release process](docs/release-process.md)
+```sh
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+  "platforms;android-35" "ndk;27.1.12297006" "ndk;28.2.13676358" "cmake;3.22.1"
+export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.1.12297006"
+export PIDECK_NANBEIGE_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
+export PIDECK_K2_NDK_ROOT="$PIDECK_NANBEIGE_NDK_ROOT"
+export PIDECK_PRISM_NDK_ROOT="$PIDECK_NANBEIGE_NDK_ROOT"
+./tools/vendor_llama_android.sh
+./gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+[Changelog](CHANGELOG.md) · [Model admission](docs/model-admission.md) · [Release process](docs/release-process.md) · [Original design guide in Russian](docs/art-bible.ru.md) · [Illustrated PDF, alpha21](output/pdf/pi-deck-art-bible.ru.pdf)
 
 ## License
 
-[MIT](LICENSE). Model weights have their own licenses, linked from their cards.
+The application code is licensed under [MIT](LICENSE). Model weights and third-party components have their own licenses.

@@ -19,8 +19,11 @@ public final class MarkdownBlocks {
 
     public enum SpanKind {
         BOLD,
+        ITALIC,
+        STRIKE,
         CODE,
-        HEADING
+        HEADING,
+        QUOTE
     }
 
     public static final class Block {
@@ -61,8 +64,14 @@ public final class MarkdownBlocks {
 
     private static final Pattern FENCE = Pattern.compile("^\\s{0,3}(```+|~~~+)\\s*([\\w+#.-]*)\\s*$");
     private static final Pattern HEADING = Pattern.compile("^\\s{0,3}(#{1,6})\\s+(.*?)\\s*#*\\s*$");
+    private static final Pattern QUOTE = Pattern.compile("^\\s{0,3}>\\s?(.*)$");
     private static final Pattern BULLET = Pattern.compile("^(\\s*)[-*+]\\s+(.*)$");
-    private static final Pattern INLINE = Pattern.compile("\\*\\*([^*\\n]+?)\\*\\*|`([^`\\n]+)`");
+    private static final Pattern INLINE = Pattern.compile(
+            "\\*\\*([^*\\n]+?)\\*\\*"
+                    + "|~~([^~\\n]+?)~~"
+                    + "|`([^`\\n]+)`"
+                    + "|(?<![*\\w])\\*([^\\s*](?:[^*\\n]*?[^\\s*])?)\\*(?![*\\w])"
+    );
 
     private MarkdownBlocks() {
     }
@@ -120,11 +129,17 @@ public final class MarkdownBlocks {
             if (index > 0) out.append('\n');
             String line = lines[index];
             Matcher heading = HEADING.matcher(line);
+            Matcher quote = QUOTE.matcher(line);
             Matcher bullet = BULLET.matcher(line);
             int lineStart = out.length();
             if (heading.matches()) {
                 appendInline(out, spans, heading.group(2));
                 spans.add(new Span(SpanKind.HEADING, lineStart, out.length()));
+            } else if (quote.matches()) {
+                appendInline(out, spans, quote.group(1));
+                if (out.length() > lineStart) {
+                    spans.add(new Span(SpanKind.QUOTE, lineStart, out.length()));
+                }
             } else if (bullet.matches()) {
                 out.append(bullet.group(1)).append("• ");
                 appendInline(out, spans, bullet.group(2));
@@ -144,9 +159,15 @@ public final class MarkdownBlocks {
             if (matcher.group(1) != null) {
                 out.append(matcher.group(1));
                 spans.add(new Span(SpanKind.BOLD, start, out.length()));
-            } else {
+            } else if (matcher.group(2) != null) {
                 out.append(matcher.group(2));
+                spans.add(new Span(SpanKind.STRIKE, start, out.length()));
+            } else if (matcher.group(3) != null) {
+                out.append(matcher.group(3));
                 spans.add(new Span(SpanKind.CODE, start, out.length()));
+            } else {
+                out.append(matcher.group(4));
+                spans.add(new Span(SpanKind.ITALIC, start, out.length()));
             }
             cursor = matcher.end();
         }

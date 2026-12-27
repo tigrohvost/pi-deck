@@ -92,20 +92,23 @@ public class RuntimeScriptsTest {
         String ready = """
                 PIDECK_LINK_OK
                 {"schemaVersion":1,"ok":true,"state":"READY","layoutReady":true,
-                 "runtimeContractVersion":60,
-                 "versionsCompatible":true,"piVersion":"0.82.1","nodeVersion":"v24.4.1",
-                 "pythonVersion":"3.13","llamaVersion":"b10092"}
+                 "runtimeContractVersion":65,
+                 "versionsCompatible":true,"piVersion":"1.12.0","nodeVersion":"v24.4.1",
+                 "pythonVersion":"3.13","llamaVersion":"b13159"}
                 """.replace("\n ", "");
         assertTrue(RuntimeScripts.isLinkProbeOutput(ready));
         assertTrue(RuntimeScripts.isReadyProbeOutput(ready));
+        String alpha32 = ready.replace("1.12.0", "0.82.1");
+        assertFalse(RuntimeScripts.isReadyProbeOutput(alpha32));
+        assertTrue(RuntimeScripts.canUpdateRuntimeFromProbe(alpha32));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
                 ready.replace("\"state\":\"READY\"", "\"state\":\"NOT_READY\"")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":60", "\"runtimeContractVersion\":57")
+                ready.replace("\"runtimeContractVersion\":65", "\"runtimeContractVersion\":57")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":60,", "")
+                ready.replace("\"runtimeContractVersion\":65,", "")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
                 "noise {\"schemaVersion\":1,\"ok\":true,\"state\":\"READY\"}"
@@ -146,7 +149,7 @@ public class RuntimeScriptsTest {
     }
 
     @Test
-    public void installerPreservesAgentsAndPinsNpmIntegrity() {
+    public void installerPreservesAgentsAndPinsNpmIntegrity() throws Exception {
         Map<String, byte[]> contents = new LinkedHashMap<>();
         contents.put("models-v2.json", "{}".getBytes(StandardCharsets.UTF_8));
         contents.put("compatibility.json", "{}".getBytes(StandardCharsets.UTF_8));
@@ -155,10 +158,17 @@ public class RuntimeScriptsTest {
                 "runtime/pideck-system-prompt.ts",
                 "export default function () {}\n".getBytes(StandardCharsets.UTF_8));
         String script = RuntimeAssetBundle.buildFromContents(contents, true);
-        assertTrue(script.contains("if [ ! -e \"$BASE/workspace/AGENTS.md\" ]"));
-        assertTrue(script.contains("PIDECK_AGENTS_PRESERVED"));
+        assertTrue(script.contains(". \"$RUNTIME/setup-pi.sh\""));
+        String setup = new String(Files.readAllBytes(runtimeRoot().resolve("setup-pi.sh")), java.nio.charset.StandardCharsets.UTF_8);
+        assertBashSyntax(setup);
+        assertTrue(setup.contains(RuntimeAssetBundle.SHIPPED_AGENTS_V2_SHA256));
+        String prepare = Files.readString(runtimeRoot().resolve("prepare-pi.sh"));
+        assertBashSyntax(prepare);
+        assertTrue(prepare.contains("[ \"$ACTUAL_INTEGRITY\" = \"$PI_INTEGRITY\" ]"));
+        assertTrue(setup.contains("if [ ! -e \"$BASE/workspace/AGENTS.md\" ]"));
+        assertTrue(setup.contains("PIDECK_AGENTS_PRESERVED"));
         assertTrue(script.contains("@earendil-works/pi-coding-agent"));
-        assertTrue(script.contains("0.82.1"));
+        assertTrue(script.contains("1.12.0"));
         assertTrue(script.contains("PIDECK_ASSETS"));
         assertTrue(script.contains("PI_INTEGRITY="));
         assertFalse(script.contains("@latest"));
@@ -185,41 +195,38 @@ public class RuntimeScriptsTest {
     }
 
     @Test
+    public void failedPiPreparationKeepsThePreviousRuntime() throws Exception {
+        Path home = temporary.newFolder("pi-upgrade").toPath();
+        Path runtime = Files.createDirectories(home.resolve(".pideck/runtime"));
+        Path manifest = Files.writeString(runtime.resolve("compatibility.json"), "previous");
+        Path entry = Files.createDirectories(runtime.resolve("bin")).resolve("pi");
+        Files.createSymbolicLink(entry, Path.of("../pi/0.82.1/node_modules/.bin/pi"));
+        String script = RuntimeAssetBundle.buildFromContents(Map.of(
+                "runtime/prepare-pi.sh", "exit 32".getBytes(StandardCharsets.UTF_8),
+                "compatibility.json", "new".getBytes(StandardCharsets.UTF_8)
+        ), false);
+        ProcessBuilder command = new ProcessBuilder("bash", "-s").redirectErrorStream(true);
+        command.environment().put("HOME", home.toString());
+        Process process = command.start();
+        // Exercise the embedded decoder and failing preflight without npm, Node, or jq.
+        String shell = "node() { exit 90; }; npm() { exit 90; }; jq() { exit 90; }\n"
+                + "python() { command python3 \"$@\"; }\n" + script;
+        process.getOutputStream().write(shell
+                .getBytes(StandardCharsets.UTF_8));
+        process.getOutputStream().close();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(output, 32, process.waitFor());
+        assertEquals("previous", Files.readString(manifest));
+        assertEquals(Path.of("../pi/0.82.1/node_modules/.bin/pi"), Files.readSymbolicLink(entry));
+    }
+
+    @Test
     public void productionInstallerFitsBinderAndUsesCompressedAssets() throws Exception {
         Map<String, byte[]> contents = new LinkedHashMap<>();
-        for (String relative : List.of(
-                "AGENTS.default.md",
-                "pideck-agent-base-prompt.md",
-                "pideck-benchmark-fixture-v2.json",
-                "pideck-local-cache.ts",
-                "pideck-adaptive-thinking.ts",
-                "pideck-system-prompt.ts",
-                "pideck-hashline-edit.ts",
-                "pideck-syntax-check.ts",
-                "pideck-run-tests.ts",
-                "pideck-test-runner.py",
-                "pideck-context-guard.ts",
-                "pideck-web-tools.ts",
-                "pideck-code-nav.ts",
-                "pideck-tool-router.ts",
-                "pideck-plan-ledger.ts",
-                "pideck-permission-gate.ts",
-                "pideck_runtime/__init__.py",
-                "pideck_runtime/common.py",
-                "pideck_runtime/model_store.py",
-                "pideck_runtime/server_supervisor.py",
-                "pideck_runtime/bridge.py",
-                "pideck_runtime/launcher.py"
-        )) {
-            Path path = runtimeRoot().resolve(relative);
-            contents.put("runtime/" + relative, Files.readAllBytes(path));
-        }
         Path assets = runtimeRoot().getParent();
-        contents.put("models-v2.json", Files.readAllBytes(assets.resolve("models-v2.json")));
-        contents.put(
-                "compatibility.json",
-                Files.readAllBytes(assets.resolve("compatibility.json"))
-        );
+        for (String relative : RuntimeAssetBundle.installedAssets()) {
+            contents.put(relative, Files.readAllBytes(assets.resolve(relative)));
+        }
 
         String script = RuntimeAssetBundle.buildFromContents(contents, true);
         assertTrue(script.contains("gzip.decompress"));
@@ -228,11 +235,37 @@ public class RuntimeScriptsTest {
                         < RuntimeAssetBundle.MAX_INSTALL_SCRIPT_BYTES
         );
         assertBashSyntax(script);
+        assertAssetRoundTrip(contents, script);
+    }
+
+    @Test
+    public void installerPreservesBinaryBytesWhenChoosingASpaceMarker() throws Exception {
+        Map<String, byte[]> contents = Map.of(
+                "runtime/binary.bin", new byte[]{(byte) 0xff, 0, (byte) 0xfe},
+                "runtime/text.txt", "    α        β     ".getBytes(StandardCharsets.UTF_8)
+        );
+        assertAssetRoundTrip(contents, RuntimeAssetBundle.buildFromContents(contents, false));
+    }
+
+    @Test
+    public void installerFallsBackToLiteralBytesWhenEveryMarkerIsUsed() throws Exception {
+        byte[] allBytes = new byte[256];
+        for (int i = 0; i < allBytes.length; i++) allBytes[i] = (byte) i;
+        Map<String, byte[]> contents = Map.of(
+                "runtime/binary.bin", allBytes,
+                "runtime/text.txt", "        spaces    ".getBytes(StandardCharsets.UTF_8)
+        );
+        assertAssetRoundTrip(contents, RuntimeAssetBundle.buildFromContents(contents, true));
+    }
+
+    private void assertAssetRoundTrip(Map<String, byte[]> contents, String script) throws Exception {
         // Execute the production decoder, including binary/Unicode bytes, without package installation.
         Path destination = temporary.newFolder("bundle-roundtrip").toPath();
         Files.createDirectories(destination.resolve("pideck_runtime"));
-        String decode = script.substring(script.indexOf("base64 -d <<'PIDECK_ASSETS'"),
-                script.indexOf("PIDECK_ASSETS\n") + "PIDECK_ASSETS\n".length());
+        int decodeStart = script.indexOf("python -c 'import base64,gzip");
+        String endMarker = "PIDECK_ASSETS.EOF\n";
+        int decodeEnd = script.indexOf(endMarker, decodeStart) + endMarker.length();
+        String decode = script.substring(decodeStart, decodeEnd).replace(" --prepare-pi <<", " <<");
         Path decoder = temporary.newFile("decode-assets.sh").toPath();
         Files.write(decoder, ("python() { command python3 \"$@\"; }\n" + decode).getBytes(StandardCharsets.UTF_8));
         ProcessBuilder builder = new ProcessBuilder("bash", decoder.toString()).redirectErrorStream(true);
@@ -243,6 +276,27 @@ public class RuntimeScriptsTest {
         for (Map.Entry<String, byte[]> entry : contents.entrySet()) {
             String name = entry.getKey().replaceFirst("^runtime/", "");
             assertArrayEquals(name, entry.getValue(), Files.readAllBytes(destination.resolve(name)));
+        }
+    }
+
+    @Test
+    public void base85EncoderMatchesPythonForAllRemainders() throws Exception {
+        for (int length : new int[]{0, 1, 2, 3, 4, 5, 6, 7, 256}) {
+            byte[] input = new byte[length];
+            for (int i = 0; i < length; i++) {
+                input[i] = (byte) ((i * 73 + 19) & 0xFF);
+            }
+            String encoded = RuntimeAssetBundle.encodeBase85(input);
+            assertFalse(encoded.contains("."));
+            Process process = new ProcessBuilder(
+                    "python3",
+                    "-c",
+                    "import base64,sys; sys.stdout.buffer.write(base64.b85decode(sys.argv[1].encode('ascii')))",
+                    encoded
+            ).start();
+            byte[] decoded = process.getInputStream().readAllBytes();
+            assertEquals(0, process.waitFor());
+            assertArrayEquals("length=" + length, input, decoded);
         }
     }
 
@@ -391,7 +445,7 @@ public class RuntimeScriptsTest {
     private static void runWorkspaceInstructions(Path base)
             throws IOException, InterruptedException {
         String script = "set -eu\nBASE=\"$1\"\nRUNTIME=\"$BASE/runtime\"\n"
-                + RuntimeAssetBundle.workspaceInstructionsScript();
+                + new String(Files.readAllBytes(runtimeRoot().resolve("setup-pi.sh")), java.nio.charset.StandardCharsets.UTF_8).split("PI_BINARY=", 2)[0];
         Process process = new ProcessBuilder(
                 "bash", "-s", base.toString()
         ).start();

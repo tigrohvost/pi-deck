@@ -1,13 +1,13 @@
 {
   "schemaVersion": 2,
-  "catalogVersion": "2026-11-15-three-profiles",
+  "catalogVersion": "2026-12-27-tarkh-2.4.2",
   "models": [
     {
       "id": "qwen3.5-0.8b",
       "title": "Qwen3.5 0.8B",
       "tier": "NANO",
       "status": "EXPERIMENTAL",
-      "note": "Быстрый вариант для коротких ответов и простых задач. Для сложных правок лучше выбрать LFM2.5 или Bonsai 2.",
+      "note": "Сверхбыстрый компактный вариант для коротких ответов и телефонов с малым объёмом ОЗУ. Для сложных правок лучше выбрать LFM3 1.7B, LFM2.5 2.6B или MiniCPM5 2B.",
       "license": {
         "spdx": "Apache-2.0",
         "weightsUrl": "https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF",
@@ -38,7 +38,7 @@
       },
       "runtime": {
         "serverFlavor": "stock",
-        "minimumLlamaCppVersion": "b10092",
+        "minimumLlamaCppVersion": "b13159",
         "recommendedContext": 4096,
         "maximumTestedContext": 8192,
         "parallelSlots": 1,
@@ -47,8 +47,7 @@
           "--repeat-penalty",
           "1.05",
           "--cache-ram",
-          "512",
-          "--no-mmap"
+          "512"
         ],
         "chatTemplateMode": "embedded",
         "reasoningMode": "off",
@@ -83,11 +82,92 @@
       }
     },
     {
+      "id": "lfm3-1.7b-qad",
+      "title": "LFM3 1.7B QAD Q4_0",
+      "tier": "NANO",
+      "status": "CANDIDATE",
+      "note": "Новое поколение гибридной архитектуры LiquidAI (дек. 2026) с Q4_0 QAD под Arm i8mm и поддержкой русского языка. Быстрый префилл и декодирование на CPU; нативная поддержка в llama.cpp b13159. Требуется прогон на устройстве.",
+      "license": {
+        "spdx": "LicenseRef-LFM-Open-1.0",
+        "weightsUrl": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
+        "verifiedAt": "2026-12-12T00:00:00Z"
+      },
+      "source": {
+        "repository": "LiquidAI/LFM3-1.7B-GGUF",
+        "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+        "official": true,
+        "provenance": "official",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "lfm3",
+        "upstreamModel": "LiquidAI/LFM3-1.7B",
+        "conversion": {
+          "performedBy": "LiquidAI",
+          "tool": "llama.cpp",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "LFM3-1.7B-QAD-Q4_0.gguf",
+        "bytes": 1049615680,
+        "sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"
+      },
+      "runtime": {
+        "serverFlavor": "stock",
+        "minimumLlamaCppVersion": "b13159",
+        "recommendedContext": 10240,
+        "maximumTestedContext": 10240,
+        "parallelSlots": 1,
+        "requiresJinja": true,
+        "serverArgs": [
+          "--repeat-penalty",
+          "1.1",
+          "--reasoning-budget",
+          "256",
+          "--cache-ram",
+          "512"
+        ],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "on",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 1.0,
+        "topK": 50,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "lfm3-local",
+        "maxTokens": 1536,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 2048,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "unmeasured"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
       "id": "lfm2.5-2.6b-qad",
       "title": "LFM2.5 2.6B QAD Q4_0",
       "tier": "EDGE",
       "status": "EXPERIMENTAL",
-      "note": "Оптимальный баланс скорости и работы с инструментами. На SM-S918B: около 16 токенов/с; проверено чтение, исправление файла и запуск тестов. Полный агентный набор проверок ещё не завершён.",
+      "note": "Проверенный баланс скорости и работы с инструментами. На SM-S918B: около 16 токенов/с; проверено чтение, исправление файла и запуск тестов. С llama.cpp b13159 использует файловый кеш репака и адаптивный бюджет рассуждений.",
       "license": {
         "spdx": "LicenseRef-LFM-Open-1.0",
         "weightsUrl": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF",
@@ -118,7 +198,7 @@
       },
       "runtime": {
         "serverFlavor": "stock",
-        "minimumLlamaCppVersion": "b10092",
+        "minimumLlamaCppVersion": "b13159",
         "recommendedContext": 10240,
         "maximumTestedContext": 10240,
         "parallelSlots": 1,
@@ -129,8 +209,7 @@
           "--reasoning-budget",
           "256",
           "--cache-ram",
-          "512",
-          "--no-mmap"
+          "512"
         ],
         "chatTemplateMode": "embedded",
         "reasoningMode": "on",
@@ -157,6 +236,400 @@
         "minimumAvailableMiB": 3072,
         "measuredPeakRssMiB": null,
         "deviceClass": "Samsung SM-S918B / 12 GiB / Android 16"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
+      "id": "lfm2.5-2.6b-heretic-i1",
+      "title": "LFM2.5 2.6B Heretic i1-Q4_0",
+      "tier": "EDGE",
+      "status": "CANDIDATE",
+      "note": "Отдельная сборка mradermacher из выбранного локального файла.",
+      "license": {
+        "spdx": "LicenseRef-LFM-Open-1.0",
+        "weightsUrl": "https://huggingface.co/mradermacher/LFM-2.5-2.6B-heretic-i1-GGUF",
+        "verifiedAt": "2026-11-19T00:00:00Z"
+      },
+      "source": {
+        "repository": "mradermacher/LFM-2.5-2.6B-heretic-i1-GGUF",
+        "revision": "94dbeed4ed79ea3d05ebb70c8ca7b2d0a371a9ee",
+        "official": false,
+        "provenance": "third-party-conversion",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "lfm2",
+        "upstreamModel": "heretic-org/LFM-2.5-2.6B-heretic",
+        "conversion": {
+          "performedBy": "mradermacher",
+          "tool": "llama.cpp",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "LFM-2.5-2.6B-heretic.i1-Q4_0.gguf",
+        "bytes": 1598024544,
+        "sha256": "5848782967926727b16adf828e896abb028e4b4b1d45ebe80c7a22cf0c9c59e8"
+      },
+      "runtime": {
+        "serverFlavor": "stock",
+        "minimumLlamaCppVersion": "b13159",
+        "recommendedContext": 10240,
+        "maximumTestedContext": 10240,
+        "parallelSlots": 1,
+        "requiresJinja": true,
+        "serverArgs": [
+          "--repeat-penalty",
+          "1.1",
+          "--reasoning-budget",
+          "256",
+          "--cache-ram",
+          "512"
+        ],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "on",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 1.0,
+        "topK": 50,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "lfm2.5-heretic-i1-local",
+        "maxTokens": 1536,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 3072,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "Samsung SM-S918B / 12 GiB / Android 16"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
+      "id": "minicpm5-2b",
+      "title": "MiniCPM5 2B Q4_K_M",
+      "tier": "EDGE",
+      "status": "CANDIDATE",
+      "note": "Новейший агентный кандидат OpenBMB (дек. 2026) с гибридным <think> и нативным XML-парсером инструментов в llama.cpp b13159. min_p=0.0 по рекомендации карточки модели для исключения зацикливаний. Требуется прогон на устройстве.",
+      "license": {
+        "spdx": "Apache-2.0",
+        "weightsUrl": "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF",
+        "verifiedAt": "2026-12-12T00:00:00Z"
+      },
+      "source": {
+        "repository": "openbmb/MiniCPM5-2B-GGUF",
+        "revision": "8ad02b786ab81e33d465e1c80562640c55ab2877",
+        "official": true,
+        "provenance": "official",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "minicpm5",
+        "upstreamModel": "openbmb/MiniCPM5-2B",
+        "conversion": {
+          "performedBy": "openbmb",
+          "tool": "llama.cpp",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "MiniCPM5-2B-Q4_K_M.gguf",
+        "bytes": 1561318368,
+        "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd"
+      },
+      "runtime": {
+        "serverFlavor": "stock",
+        "minimumLlamaCppVersion": "b13159",
+        "recommendedContext": 10240,
+        "maximumTestedContext": 10240,
+        "parallelSlots": 1,
+        "requiresJinja": true,
+        "serverArgs": [
+          "--repeat-penalty",
+          "1.05",
+          "--reasoning-budget",
+          "256",
+          "--cache-ram",
+          "512"
+        ],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "on",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 1.0,
+        "topP": 0.95,
+        "topK": 40,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "minicpm5-local",
+        "maxTokens": 1536,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 3072,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "unmeasured"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
+      "id": "qwen4-tarkh",
+      "title": "Qwen4 35B-A3B · Tarkh M-Compact",
+      "tier": "MAX",
+      "status": "CANDIDATE",
+      "note": "Экспериментальная версия для ARM64 i8mm. При импорте выделите оба файла в папке Download/PiDeck/Tarkh. Нужны веса M-Compact и qwen4_ple.tarkh. После установки требуется около 13 ГиБ места. Высокая нагрузка на память. Движок Tarkh 2.4.2 работает локально, без DFlash.",
+      "license": {
+        "spdx": "Apache-2.0",
+        "weightsUrl": "https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2",
+        "verifiedAt": "2026-12-22T00:00:00Z"
+      },
+      "source": {
+        "repository": "RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2",
+        "revision": "864e589c3ff1877f57b3a18b12765739a320ed2a",
+        "official": false,
+        "provenance": "third-party-conversion",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "qwen4_moe",
+        "upstreamModel": "Qwen/Qwen4-35B-A3B",
+        "conversion": {
+          "performedBy": "RTorney",
+          "tool": "Tarkh",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "Qwen4-35B-A3B-Tarkh-v2-M.tarkh",
+        "bytes": 8544550912,
+        "sha256": "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"
+      },
+      "runtime": {
+        "serverFlavor": "tarkh",
+        "minimumLlamaCppVersion": "tarkh-2.4.2",
+        "recommendedContext": 16384,
+        "maximumTestedContext": 16384,
+        "parallelSlots": 1,
+        "requiresJinja": false,
+        "serverArgs": [],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "off",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "qwen4-tarkh-local",
+        "maxTokens": 768,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 8192,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "unmeasured"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
+      "id": "nanbeige4.3-3b",
+      "title": "Nanbeige4.3 3B Q4_K_M",
+      "tier": "CORE",
+      "status": "CANDIDATE",
+      "note": "Рекурсивная агентная модель (22 слоя × 2 цикла, Apache-2.0) с нативной поддержкой архитектуры nanbeige и preserve_thinking в llama.cpp b13159. Высокая точность на многошаговом кодинге; медленнее LFM/MiniCPM5 на CPU. Требуется прогон на устройстве.",
+      "license": {
+        "spdx": "Apache-2.0",
+        "weightsUrl": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF",
+        "verifiedAt": "2026-12-12T00:00:00Z"
+      },
+      "source": {
+        "repository": "Nanbeige/Nanbeige4.3-3B-GGUF",
+        "revision": "fe50591c889c2beeb957f0bc39a9bec23783846f",
+        "official": true,
+        "provenance": "official",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "nanbeige",
+        "upstreamModel": "Nanbeige/Nanbeige4.3-3B",
+        "conversion": {
+          "performedBy": "Nanbeige",
+          "tool": "llama.cpp",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "Nanbeige4.3-3B-Q4_K_M.gguf",
+        "bytes": 2793675360,
+        "sha256": "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8"
+      },
+      "runtime": {
+        "serverFlavor": "stock",
+        "minimumLlamaCppVersion": "b13159",
+        "recommendedContext": 8192,
+        "maximumTestedContext": 8192,
+        "parallelSlots": 1,
+        "requiresJinja": true,
+        "serverArgs": [
+          "--reasoning-budget",
+          "384",
+          "--cache-ram",
+          "512"
+        ],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "on",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "nanbeige4.3-local",
+        "maxTokens": 2048,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 4096,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "unmeasured"
+      },
+      "benchmark": {
+        "suiteVersion": null,
+        "lastPassedAt": null,
+        "report": null
+      }
+    },
+    {
+      "id": "qwen3.5-4b-q4_0",
+      "title": "Qwen3.5 4B Q4_0",
+      "tier": "CORE",
+      "status": "CANDIDATE",
+      "note": "Сильный русский язык и агентный кодинг в классе 4B с квантизацией Q4_0 для быстрого Arm i8mm репака и адаптивного режима размышлений. Подходит для 8–12 GiB телефонов. Требуется прогон на устройстве.",
+      "license": {
+        "spdx": "Apache-2.0",
+        "weightsUrl": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF",
+        "verifiedAt": "2026-12-12T00:00:00Z"
+      },
+      "source": {
+        "repository": "unsloth/Qwen3.5-4B-GGUF",
+        "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+        "official": false,
+        "provenance": "third-party-conversion",
+        "provenanceStatus": "INCOMPLETE",
+        "architecture": "qwen3.5",
+        "upstreamModel": "Qwen/Qwen3.5-4B",
+        "conversion": {
+          "performedBy": "unsloth",
+          "tool": "llama.cpp",
+          "toolRevision": null,
+          "upstreamRevision": null,
+          "quantizationCommand": null,
+          "buildEnvironment": null,
+          "licenseChain": []
+        }
+      },
+      "artifact": {
+        "file": "Qwen3.5-4B-Q4_0.gguf",
+        "bytes": 2583221408,
+        "sha256": "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb"
+      },
+      "runtime": {
+        "serverFlavor": "stock",
+        "minimumLlamaCppVersion": "b13159",
+        "recommendedContext": 8192,
+        "maximumTestedContext": 8192,
+        "parallelSlots": 1,
+        "requiresJinja": true,
+        "serverArgs": [
+          "--reasoning-budget",
+          "384",
+          "--cache-ram",
+          "512"
+        ],
+        "chatTemplateMode": "embedded",
+        "reasoningMode": "on",
+        "speculative": {
+          "mode": "off",
+          "draftMax": 0
+        }
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0.0,
+        "presencePenalty": 0.0
+      },
+      "agent": {
+        "toolProtocol": "openai",
+        "piProfile": "qwen3.5-local",
+        "maxTokens": 2048,
+        "supportsToolCalls": true,
+        "supportsMultiTurnTools": true
+      },
+      "memory": {
+        "minimumAvailableMiB": 4096,
+        "measuredPeakRssMiB": null,
+        "deviceClass": "unmeasured"
       },
       "benchmark": {
         "suiteVersion": null,

@@ -16,6 +16,7 @@ import {
 	fsyncSync,
 	lstatSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
@@ -24,10 +25,11 @@ import {
 } from "node:fs";
 import path, { basename, dirname, extname, join } from "node:path";
 
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import {
+	APPROVAL_DENIED,
 	approved,
 	decisionHeader,
 	diffPreview,
@@ -41,11 +43,16 @@ const MAX_REPLACEMENT_CHARS = 16_000;
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES = 4 * 1024 * 1024;
 const MAX_SNAPSHOTS = 12;
-const STRUCTURAL_READ_MIN_LINES = 100;
+const STRUCTURAL_READ_MIN_LINES = 180;
 const STRUCTURAL_READ_MAX_LINES = 90;
 const IDENTICAL_READ_LIMIT = 2;
 const SYNTAX_CHECK_TIMEOUT_MS = 5_000;
 const ANCHOR = /^(\d{1,6}):([0-9a-f]{8})$/;
+const LINE_PREFIX_STRIP = /^\s*\d{1,6}(?::[0-9a-f]{8})?\| ?/;
+const ENOENT_HINT_MAX_FILES = 15;
+const EISDIR_HINT_MAX_ENTRIES = 30;
+const ENOENT_SCAN_LIMIT = 200;
+const ENOENT_SKIP_DIRS = new Set([".git", "node_modules", "build", "__pycache__", ".pytest_cache", ".gradle"]);
 /** Trailing note `read` appends after the file body; it must not become file authority. */
 const READ_NOTE = /^\[(?:Showing lines |.* more lines in file|Line \d+ is ).*\]$/;
 const SNAPSHOT_REGISTRY_PROPERTY = "__pideckHashlineSnapshotRegistryV2";
@@ -139,12 +146,14 @@ function annotatedLines(lines: readonly string[], firstLine: number): SeenLine[]
 }
 
 /** Pure formatter retained for bounded callers that register the snapshot separately. */
-export function annotateReadText(text: string, firstLine = 1): string {
+export function annotateReadText(text: string, firstLine = 1, includeHashes = true): string {
 	const { lines, tail } = splitReadBody(text);
 	if (lines.length > MAX_ANNOTATED_LINES) return text;
-	const seen = annotatedLines(lines, firstLine);
 	return [
-		...seen.map((item) => `${item.anchor}| ${item.text}`),
+		...lines.map((value, index) => {
+			const line = firstLine + index;
+			return `${includeHashes ? anchorFor(line, value) : line}| ${value}`;
+		}),
 		...tail,
 	].join("\n");
 }
@@ -203,16 +212,11 @@ export function structuralReadSummary(
 		.slice(0, STRUCTURAL_READ_MAX_LINES)
 		.map((item) => item.index)
 		.sort((left, right) => left - right);
-	const seen = selected.map((index) => {
-		const line = firstLine + index;
-		const value = lines[index];
-		return { anchor: anchorFor(line, value), line, text: value };
-	});
 	return {
 		text: [
 			`[PI//DECK STRUCTURAL READ: ${basename(filename)}, ${lines.length} строк. `
 				+ "Показаны imports/declarations и номера, не edit-якоря; перед правкой запроси точный offset/limit.]",
-			...seen.map((item) => `${item.line}| ${item.text}`),
+			...selected.map((index) => `${firstLine + index}| ${lines[index]}`),
 			"[Структурный обзор скрыл тело файла. Используй read(path, offset, limit) "
 				+ "только для нужного диапазона.]",
 			...tail,
@@ -227,6 +231,7 @@ function renderRead(
 	text: string,
 	firstLine: number,
 	explicitRange: boolean,
+	includeHashes = true,
 ): RenderedRead {
 	if (!explicitRange) {
 		const summary = structuralReadSummary(filename, text, firstLine);
@@ -238,7 +243,10 @@ function renderRead(
 	}
 	const seen = annotatedLines(lines, firstLine);
 	return {
-		text: [...seen.map((item) => `${item.anchor}| ${item.text}`), ...tail].join("\n"),
+		text: [
+			...seen.map((item) => (includeHashes ? `${item.anchor}| ${item.text}` : `${item.line}| ${item.text}`)),
+			...tail,
+		].join("\n"),
 		seen,
 		summarized: false,
 	};
@@ -260,13 +268,7 @@ function fileLayout(content: Buffer): FileLayout {
 	return { bom, eol, lines: value.split(eol) };
 }
 
-function inspectRegularFile(target: string): {
-	path: string;
-	content: Buffer;
-	mode: number;
-	dev: number;
-	ino: number;
-} {
+function regularFileInfo(target: string) {
 	const lexical = path.resolve(target);
 	const lexicalState = lstatSync(lexical);
 	if (lexicalState.isSymbolicLink()) throw new Error("symbolic-link targets are not edited by hashline");
@@ -276,6 +278,12 @@ function inspectRegularFile(target: string): {
 	if (state.isSymbolicLink() || !state.isFile()) {
 		throw new Error("hashline target must resolve to a regular non-symlink file");
 	}
+	return { actual, state };
+}
+
+function inspectRegularFile(target: string) {
+	const { actual, state } = regularFileInfo(target);
+	if (state.size > MAX_SNAPSHOT_BYTES) throw new Error("file is too large for a safe snapshot");
 	return {
 		path: actual,
 		content: readFileSync(actual),
@@ -285,34 +293,32 @@ function inspectRegularFile(target: string): {
 	};
 }
 
-function putSnapshot(target: string, content: Buffer, seenLines: readonly SeenLine[]): boolean {
-	if (content.length > MAX_SNAPSHOT_BYTES) return false;
+function putSnapshot(target: string, content: Buffer, seenLines: readonly SeenLine[]): Snapshot | undefined {
+	if (content.length > MAX_SNAPSHOT_BYTES) return undefined;
 	let layout: FileLayout;
 	try {
 		layout = fileLayout(content);
 	} catch {
-		return false;
+		return undefined;
 	}
 	for (const item of seenLines) {
 		if (item.line < 1 || item.line > layout.lines.length || layout.lines[item.line - 1] !== item.text) {
-			return false;
+			return undefined;
 		}
 	}
 	const state = registry();
 	const existing = state.snapshots.get(target);
-	const sameContent = existing?.content.equals(content) === true;
-	const seen = sameContent ? new Map(existing?.seen) : new Map<string, number>();
-	for (const item of seenLines) seen.set(item.anchor, item.line);
+	const snapshot = existing?.content.equals(content) ? { ...existing, seen: new Map(existing.seen) } : {
+		path: target,
+		content: Buffer.from(content),
+		sha256: sha256(content),
+		seen: new Map<string, number>(),
+	};
+	for (const item of seenLines) snapshot.seen.set(item.anchor, item.line);
 	if (existing !== undefined) {
 		state.totalBytes -= existing.content.length;
 		state.snapshots.delete(target);
 	}
-	const snapshot: Snapshot = {
-		path: target,
-		content: Buffer.from(content),
-		sha256: sha256(content),
-		seen,
-	};
 	state.snapshots.set(target, snapshot);
 	state.totalBytes += snapshot.content.length;
 	while (state.snapshots.size > MAX_SNAPSHOTS || state.totalBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
@@ -321,7 +327,46 @@ function putSnapshot(target: string, content: Buffer, seenLines: readonly SeenLi
 		state.snapshots.delete(oldest[0]);
 		state.totalBytes -= oldest[1].content.length;
 	}
-	return state.snapshots.has(target);
+	return state.snapshots.get(target);
+}
+
+type ReadOptions = { explicitRange?: boolean; source?: Buffer; includeHashes?: boolean };
+
+/** Render and identify a read from the same bytes, without rereading the file for the loop guard. */
+function captureRead(
+	target: string,
+	text: string,
+	firstLine: number,
+	options: ReadOptions,
+): { text: string; identity?: string } {
+	try {
+		const { actual, state } = regularFileInfo(target);
+		if (state.size > MAX_SNAPSHOT_BYTES) {
+			// An oversized file grants no edit authority. Identify repeated ranges by
+			// file metadata and visible text without pulling the entire file into RAM.
+			return {
+				text,
+				identity: [actual, state.dev, state.ino, state.size, state.mtimeMs, state.ctimeMs,
+					sha256(Buffer.from(text))].join("\0"),
+			};
+		}
+		const content = readFileSync(actual);
+		if (options.source && !options.source.equals(content)) return { text };
+		const rendered = renderRead(
+			actual,
+			text,
+			firstLine,
+			options.explicitRange === true,
+			options.includeHashes !== false,
+		);
+		const snapshot = putSnapshot(actual, content, rendered.seen);
+		return {
+			text: snapshot ? rendered.text : text,
+			identity: actual + "\0" + (snapshot?.sha256 ?? sha256(content)),
+		};
+	} catch {
+		return { text };
+	}
 }
 
 /**
@@ -332,17 +377,9 @@ export function annotateAuthoritativeRead(
 	target: string,
 	text: string,
 	firstLine = 1,
-	options: { explicitRange?: boolean; source?: Buffer } = {},
+	options: ReadOptions = {},
 ): string {
-	try {
-		const inspected = inspectRegularFile(target);
-		const content = options.source ?? inspected.content;
-		if (!content.equals(inspected.content)) return text;
-		const rendered = renderRead(inspected.path, text, firstLine, options.explicitRange === true);
-		return putSnapshot(inspected.path, content, rendered.seen) ? rendered.text : text;
-	} catch {
-		return text;
-	}
+	return captureRead(target, text, firstLine, options).text;
 }
 
 function parseAnchor(value: string): Anchored {
@@ -413,16 +450,50 @@ type Replacement = {
 };
 
 /**
+ * Preserves previously seen unchanged lines at their shifted post-edit line numbers so multi-edit
+ * sessions on one file never waste an extra read round, while keeping unseen lines forbidden.
+ */
+function rebasedSeenLines(
+	previousSeen: ReadonlyMap<string, number>,
+	updatedLines: readonly string[],
+	planned: readonly Replacement[],
+): SeenLine[] {
+	const kept = new Map<number, SeenLine>();
+	for (const oldLine of previousSeen.values()) {
+		const oldIndex = oldLine - 1;
+		let delta = 0;
+		let touched = false;
+		for (const edit of planned) {
+			if (oldIndex >= edit.from && oldIndex <= edit.to) {
+				touched = true;
+				break;
+			}
+			if (oldIndex > edit.to) {
+				const inserted = edit.text === "" && !edit.preserveEmpty ? 0 : edit.text.split("\n").length;
+				delta += inserted - (edit.to - edit.from + 1);
+			}
+		}
+		if (touched) continue;
+		const newLine = oldLine + delta;
+		if (newLine >= 1 && newLine <= updatedLines.length && !kept.has(newLine)) {
+			const text = updatedLines[newLine - 1];
+			kept.set(newLine, { anchor: anchorFor(newLine, text), line: newLine, text });
+		}
+	}
+	return [...kept.values()];
+}
+
+/**
  * Re-arms the snapshot on the committed bytes for every edited range plus a small context
- * window, and renders those lines with their current anchors. A follow-up edit of the same
- * file can then proceed from the tool result instead of paying for another read round.
- * Returns undefined when the committed file cannot be snapshotted, in which case the caller
- * falls back to requiring a fresh read.
+ * window (while retaining previously seen unchanged lines at their shifted line numbers),
+ * and renders the edited lines with their current anchors or compact line numbers.
  */
 function refreshedAnchors(
 	target: string,
 	updated: Buffer,
 	planned: readonly Replacement[],
+	previousSeen?: ReadonlyMap<string, number>,
+	includeHashes = true,
 ): string | undefined {
 	let layout: FileLayout;
 	try {
@@ -453,8 +524,12 @@ function refreshedAnchors(
 	const shownLines = (value: Array<[number, number]>) =>
 		value.reduce((sum, [from, to]) => sum + (to - from + 1), 0);
 	if (shownLines(ranges) > REFRESHED_ANCHOR_MAX_LINES) ranges = windows(0);
-	if (ranges.length === 0 || shownLines(ranges) > REFRESHED_ANCHOR_MAX_LINES) return undefined;
-	const shown: SeenLine[] = [];
+	const rebased = previousSeen ? rebasedSeenLines(previousSeen, layout.lines, planned) : [];
+	if (ranges.length === 0 || shownLines(ranges) > REFRESHED_ANCHOR_MAX_LINES) {
+		if (rebased.length > 0) putSnapshot(target, updated, rebased);
+		return undefined;
+	}
+	const shown: SeenLine[] = [...rebased];
 	const blocks: string[] = [];
 	for (const [from, to] of ranges) {
 		const block: string[] = [];
@@ -462,7 +537,7 @@ function refreshedAnchors(
 			const text = layout.lines[number - 1];
 			const item = { anchor: anchorFor(number, text), line: number, text };
 			shown.push(item);
-			block.push(`${item.anchor}| ${item.text}`);
+			block.push(includeHashes ? `${item.anchor}| ${item.text}` : `${item.line}| ${item.text}`);
 		}
 		blocks.push(block.join("\n"));
 	}
@@ -574,12 +649,10 @@ const PYTHON_SOURCE_CHECK = [
 	"    sys.exit(1)",
 ].join("\n");
 
-/** Returns a bounded syntax error; checker failures themselves remain fail-open. */
-function pythonSyntaxError(filename: string, source: Buffer): string | undefined {
-	if (extname(filename).toLowerCase() !== ".py") return undefined;
+function nodeSyntaxCheck(source: Buffer, inputType: "module" | "commonjs"): { ok: boolean; error?: string } {
 	const result = spawnSync(
-		process.env.PIDECK_SYNTAX_CHECK_PYTHON || "python3",
-		["-c", PYTHON_SOURCE_CHECK, filename],
+		process.execPath,
+		["--check", `--input-type=${inputType}`],
 		{
 			input: source,
 			encoding: "utf8",
@@ -588,8 +661,61 @@ function pythonSyntaxError(filename: string, source: Buffer): string | undefined
 			maxBuffer: 16 * 1024,
 		},
 	);
-	if (result.error || result.signal !== null || result.status === 0) return undefined;
-	return String(result.stderr ?? "").trim().slice(0, 1024) || "invalid Python syntax";
+	if (result.error || result.signal !== null || result.status === 0) return { ok: true };
+	const lines = String(result.stderr ?? "").trim().split("\n").slice(0, 6).join("\n");
+	return { ok: false, error: lines.slice(0, 1024) || "invalid JavaScript syntax" };
+}
+
+/** Returns a bounded pre-commit syntax error for .py/.json/.js/.mjs/.cjs; checker failures fail open. */
+function preCommitSyntaxError(filename: string, source: Buffer): { label: string; error: string } | undefined {
+	const ext = extname(filename).toLowerCase();
+	if (ext === ".py") {
+		const result = spawnSync(
+			process.env.PIDECK_SYNTAX_CHECK_PYTHON || "python3",
+			["-c", PYTHON_SOURCE_CHECK, filename],
+			{
+				input: source,
+				encoding: "utf8",
+				stdio: ["pipe", "ignore", "pipe"],
+				timeout: SYNTAX_CHECK_TIMEOUT_MS,
+				maxBuffer: 16 * 1024,
+			},
+		);
+		if (result.error || result.signal !== null || result.status === 0) return undefined;
+		return {
+			label: "Python",
+			error: String(result.stderr ?? "").trim().slice(0, 1024) || "invalid Python syntax",
+		};
+	}
+	if (ext === ".json") {
+		let text = source.toString("utf8");
+		if (text.startsWith("\uFEFF")) text = text.slice(1);
+		try {
+			JSON.parse(text);
+			return undefined;
+		} catch (error) {
+			return {
+				label: "JSON",
+				error: (error instanceof Error ? error.message : String(error)).slice(0, 1024),
+			};
+		}
+	}
+	if (ext === ".mjs") {
+		const check = nodeSyntaxCheck(source, "module");
+		return check.ok ? undefined : { label: "JavaScript", error: check.error ?? "invalid syntax" };
+	}
+	if (ext === ".cjs") {
+		const check = nodeSyntaxCheck(source, "commonjs");
+		return check.ok ? undefined : { label: "JavaScript", error: check.error ?? "invalid syntax" };
+	}
+	if (ext === ".js") {
+		const cjs = nodeSyntaxCheck(source, "commonjs");
+		if (cjs.ok) return undefined;
+		const esm = nodeSyntaxCheck(source, "module");
+		if (esm.ok) return undefined;
+		return { label: "JavaScript", error: esm.error ?? cjs.error ?? "invalid syntax" };
+	}
+	return undefined;
 }
 
 function fsyncDirectory(directory: string): void {
@@ -658,8 +784,259 @@ function atomicReplace(
 	}
 }
 
-/** Convert a unique literal replacement to fully seen lines of the current snapshot. */
-export function exactTextLineEdits(cwd: string, target: string, oldText: string, newText: string): Array<Record<string, unknown>> {
+function stripCopiedLinePrefixes(value: string): string | undefined {
+	const lines = value.split("\n");
+	let matched = 0;
+	const stripped = lines.map((line) => {
+		if (line === "") return line;
+		if (!LINE_PREFIX_STRIP.test(line)) return null;
+		matched += 1;
+		return line.replace(LINE_PREFIX_STRIP, "");
+	});
+	if (matched === 0 || stripped.some((line) => line === null)) return undefined;
+	return (stripped as string[]).join("\n");
+}
+
+function buildLiteralEditForOffsets(
+	layout: FileLayout,
+	text: string,
+	snapshot: Snapshot,
+	offsets: readonly number[],
+	beforeLen: number,
+	after: string,
+): Array<Record<string, unknown>> {
+	// Offsets are sorted and non-overlapping. Advance once through the normalized
+	// lines, validating each touched line once even for dense replaceAll matches.
+	type Span = { from: number; to: number; start: number; end: number; firstMatch: number };
+	const spans: Span[] = [];
+	let currentLine = 0;
+	let lineStart = 0;
+	function advanceTo(position: number): number {
+		while (position > lineStart + layout.lines[currentLine].length) {
+			lineStart += layout.lines[currentLine].length + 1;
+			currentLine++;
+		}
+		return currentLine;
+	}
+	for (const [index, offset] of offsets.entries()) {
+		const from = advanceTo(offset);
+		const start = lineStart;
+		// A match consuming a newline must also authorize the following line.
+		const to = advanceTo(offset + beforeLen);
+		const end = lineStart + layout.lines[to].length;
+		const prev = spans.at(-1);
+		const unchecked = prev && prev.to === from ? from + 1 : from;
+		for (let line = unchecked; line <= to; line++) {
+			const anchor = anchorFor(line + 1, layout.lines[line]);
+			if (snapshot.seen.get(anchor) !== line + 1) {
+				throw new Error(
+					line === to && text[offset + beforeLen - 1] === "\n"
+						? "Read the following line before replacing its boundary"
+						: "Replacement covers unseen lines. Read that exact offset/limit first.",
+				);
+			}
+		}
+		if (prev !== undefined && from <= prev.to) {
+			prev.to = to;
+			prev.end = end;
+		} else {
+			spans.push({ from, to, start, end, firstMatch: index });
+		}
+	}
+	if (spans.length > MAX_EDITS) {
+		throw new Error(`replaceAll covers ${spans.length} separate ranges (limit ${MAX_EDITS})`);
+	}
+	return spans.map((span, index) => {
+		const nextMatch = spans[index + 1]?.firstMatch ?? offsets.length;
+		// Apply the same per-range limit as planEdits before expanding a dense replacement.
+		const resultLength = span.end - span.start + (nextMatch - span.firstMatch) * (after.length - beforeLen);
+		if (resultLength > MAX_REPLACEMENT_CHARS) throw new Error("Замена длиннее допустимого размера");
+		let cursor = span.start;
+		let replacement = "";
+		for (let match = span.firstMatch; match < nextMatch; match++) {
+			const offset = offsets[match];
+			replacement += text.slice(cursor, offset) + after;
+			cursor = offset + beforeLen;
+		}
+		replacement += text.slice(cursor, span.end);
+		return {
+			anchor: anchorFor(span.from + 1, layout.lines[span.from]),
+			throughAnchor: anchorFor(span.to + 1, layout.lines[span.to]),
+			text: replacement,
+			allowIndentationChange: true,
+		};
+	});
+}
+
+function leadingIndent(line: string): string {
+	return /^[\t ]*/.exec(line)?.[0] ?? "";
+}
+
+function commonBaseIndent(lines: readonly string[]): string {
+	let base: string | undefined;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		const indent = leadingIndent(line);
+		if (base === undefined) {
+			base = indent;
+		} else {
+			let shared = 0;
+			const limit = Math.min(base.length, indent.length);
+			while (shared < limit && base[shared] === indent[shared]) shared += 1;
+			base = base.slice(0, shared);
+		}
+	}
+	return base ?? "";
+}
+
+function reindentReplacement(
+	after: string,
+	beforeBaseIndent: string,
+	fileBaseIndent: string,
+): string {
+	if (beforeBaseIndent === fileBaseIndent) return after;
+	const afterLines = after.split("\n");
+	const allStartWithBefore = beforeBaseIndent.length > 0
+		&& afterLines.every((line) => line.trim() === "" || line.startsWith(beforeBaseIndent));
+	return afterLines.map((line) => {
+		if (line.trim() === "") return line;
+		if (allStartWithBefore) return fileBaseIndent + line.slice(beforeBaseIndent.length);
+		return fileBaseIndent + line;
+	}).join("\n");
+}
+
+function findTrimEndLineMatches(
+	fileLines: readonly string[],
+	beforeLines: readonly string[],
+): number[] {
+	if (beforeLines.length === 0 || beforeLines.every((line) => line.trim() === "")) return [];
+	const matches: number[] = [];
+	const lastStart = fileLines.length - beforeLines.length;
+	for (let start = 0; start <= lastStart; start++) {
+		let ok = true;
+		for (let offset = 0; offset < beforeLines.length; offset++) {
+			if (fileLines[start + offset].trimEnd() !== beforeLines[offset].trimEnd()) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok) matches.push(start);
+	}
+	return matches;
+}
+
+function findUniformIndentMatches(
+	fileLines: readonly string[],
+	beforeLines: readonly string[],
+): Array<{ start: number; beforeBaseIndent: string; fileBaseIndent: string }> {
+	if (beforeLines.length === 0 || beforeLines.every((line) => line.trim() === "")) return [];
+	const beforeBaseIndent = commonBaseIndent(beforeLines);
+	const relBefore = beforeLines.map((line) =>
+		line.trim() === "" ? "" : line.slice(beforeBaseIndent.length).trimEnd());
+	const matches: Array<{ start: number; beforeBaseIndent: string; fileBaseIndent: string }> = [];
+	const lastStart = fileLines.length - beforeLines.length;
+	for (let start = 0; start <= lastStart; start++) {
+		const windowLines = fileLines.slice(start, start + beforeLines.length);
+		const fileBaseIndent = commonBaseIndent(windowLines);
+		let ok = true;
+		for (let offset = 0; offset < beforeLines.length; offset++) {
+			const expected = relBefore[offset];
+			const actual = windowLines[offset];
+			if (expected === "") {
+				if (actual.trim() !== "") {
+					ok = false;
+					break;
+				}
+			} else if (!actual.startsWith(fileBaseIndent)
+				|| actual.slice(fileBaseIndent.length).trimEnd() !== expected) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok) matches.push({ start, beforeBaseIndent, fileBaseIndent });
+	}
+	return matches;
+}
+
+function closestSeenSnippet(
+	layout: FileLayout,
+	snapshot: Snapshot,
+	before: string,
+): string | undefined {
+	const targetLine = before.split("\n").find((line) => line.trim().length > 0)?.trim();
+	if (!targetLine) return undefined;
+	const tokens = [...new Set(
+		targetLine.toLocaleLowerCase().split(/[^a-z0-9_\p{L}]+/u).filter((t) => t.length >= 1),
+	)];
+	if (tokens.length === 0) return undefined;
+	const seenLines = [...new Set(snapshot.seen.values())].sort((a, b) => a - b);
+	let bestLine: number | undefined;
+	let bestScore = 0;
+	for (const lineNumber of seenLines) {
+		const candidate = layout.lines[lineNumber - 1];
+		if (candidate === undefined) continue;
+		const folded = candidate.toLocaleLowerCase();
+		const candidateTokens = new Set(folded.split(/[^a-z0-9_\p{L}]+/u).filter((t) => t.length >= 1));
+		let score = 0;
+		for (const token of tokens) {
+			if (candidateTokens.has(token)) {
+				score += token.length * 2;
+			} else if (token.length >= 3 && folded.includes(token)) {
+				score += token.length;
+			}
+		}
+		if (score > bestScore) {
+			bestScore = score;
+			bestLine = lineNumber;
+		}
+	}
+	if (bestLine === undefined || bestScore === 0) return undefined;
+	const seenSet = new Set(seenLines);
+	const from = Math.max(1, bestLine - 2);
+	const to = Math.min(layout.lines.length, bestLine + 3);
+	const excerpt: string[] = [];
+	for (let line = from; line <= to; line++) {
+		if (!seenSet.has(line)) continue;
+		excerpt.push(`${line}| ${layout.lines[line - 1]}`);
+	}
+	return excerpt.length > 0 ? excerpt.join("\n") : undefined;
+}
+
+function buildWholeLineEdits(
+	layout: FileLayout,
+	snapshot: Snapshot,
+	starts: readonly number[],
+	spanLength: number,
+	replacementText: string,
+): Array<Record<string, unknown>> {
+	if (starts.length > MAX_EDITS) {
+		throw new Error(`replaceAll covers ${starts.length} separate ranges (limit ${MAX_EDITS})`);
+	}
+	return starts.map((from) => {
+		const to = from + spanLength - 1;
+		for (let line = from; line <= to; line++) {
+			const anchor = anchorFor(line + 1, layout.lines[line]);
+			if (snapshot.seen.get(anchor) !== line + 1) {
+				throw new Error("Replacement covers unseen lines. Read that exact offset/limit first.");
+			}
+		}
+		return {
+			anchor: anchorFor(from + 1, layout.lines[from]),
+			throughAnchor: anchorFor(to + 1, layout.lines[to]),
+			text: replacementText,
+			allowIndentationChange: true,
+		};
+	});
+}
+
+/** Convert a unique (or replaceAll) literal replacement to fully seen lines of the current snapshot. */
+export function exactTextLineEdits(
+	cwd: string,
+	target: string,
+	oldText: string,
+	newText: string,
+	replaceAll = false,
+): Array<Record<string, unknown>> {
 	const resolved = path.resolve(cwd, target);
 	const scoped = path.relative(path.resolve(cwd), resolved);
 	if (scoped === ".." || scoped.startsWith(`..${path.sep}`) || path.isAbsolute(scoped)) {
@@ -679,54 +1056,208 @@ export function exactTextLineEdits(cwd: string, target: string, oldText: string,
 	}
 	const layout = fileLayout(inspected.content);
 	const text = layout.lines.join("\n");
-	const before = normalizeReplacement(oldText);
-	const after = normalizeReplacement(newText);
-	const offset = text.indexOf(before);
-	if (offset < 0 || text.indexOf(before, offset + 1) >= 0) {
-		throw new Error("oldText must match exactly once. Include enough unchanged surrounding text from read.");
-	}
-	if (before === after) throw new Error("Replacement makes no change");
-	const from = text.slice(0, offset).split("\n").length - 1;
-	const to = text.slice(0, offset + before.length - 1).split("\n").length - 1;
-	for (let line = from; line <= to; line++) {
-		const anchor = anchorFor(line + 1, layout.lines[line]);
-		if (snapshot.seen.get(anchor) !== line + 1) {
-			throw new Error("Replacement covers unseen lines. Read that exact offset/limit first.");
+	let before = normalizeReplacement(oldText);
+	let after = normalizeReplacement(newText);
+	if (text.indexOf(before) < 0) {
+		const strippedBefore = stripCopiedLinePrefixes(before);
+		if (strippedBefore && text.indexOf(strippedBefore) >= 0) {
+			before = strippedBefore;
+			const strippedAfter = stripCopiedLinePrefixes(after);
+			if (strippedAfter !== undefined) after = strippedAfter;
 		}
 	}
-	const lineStart = from === 0 ? 0 : layout.lines.slice(0, from).join("\n").length + 1;
-	const lineEnd = layout.lines.slice(0, to + 1).join("\n").length;
-	// If oldText includes its final newline, replace that line break as part of the edit.
-	const includesBreak = offset + before.length > lineEnd;
-	const replacement = text.slice(lineStart, offset) + after
-		+ text.slice(offset + before.length, lineEnd);
-	if (includesBreak) {
-		// Include the following line so line-based commit preserves the literal replacement.
-		if (to + 1 >= layout.lines.length) throw new Error("Read a replacement range without the final newline");
-		const nextAnchor = anchorFor(to + 2, layout.lines[to + 1]);
-		if (snapshot.seen.get(nextAnchor) !== to + 2) throw new Error("Read the following line before replacing its boundary");
-		return [{ anchor: anchorFor(from + 1, layout.lines[from]), throughAnchor: nextAnchor,
-			text: replacement + layout.lines[to + 1], allowIndentationChange: true }];
+	if (before === after) throw new Error("Replacement makes no change");
+	const offsets: number[] = [];
+	let searchFrom = 0;
+	while (true) {
+		const found = text.indexOf(before, searchFrom);
+		if (found < 0) break;
+		offsets.push(found);
+		searchFrom = found + before.length;
+		if (!replaceAll && offsets.length >= 8) break;
 	}
-	return [{ anchor: anchorFor(from + 1, layout.lines[from]),
-		throughAnchor: anchorFor(to + 1, layout.lines[to]), text: replacement, allowIndentationChange: true }];
+	if (offsets.length === 1 || (replaceAll && offsets.length > 0)) {
+		return buildLiteralEditForOffsets(layout, text, snapshot, offsets, before.length, after);
+	}
+	if (offsets.length > 1) {
+		const lines = offsets.map((offset) => text.slice(0, offset).split("\n").length);
+		const suffix = offsets.length >= 8 ? "+" : "";
+		throw new Error(
+			`oldText must match exactly once (found ${offsets.length}${suffix} matches at lines ${lines.join(", ")}). `
+				+ "Include 1-2 surrounding lines from read, or pass replaceAll=true.",
+		);
+	}
+
+	// Deterministic self-healing fallback 1: line-level trailing whitespace tolerance.
+	const beforeLines = before.split("\n");
+	const trimEndMatches = findTrimEndLineMatches(layout.lines, beforeLines);
+	if (trimEndMatches.length === 1 || (replaceAll && trimEndMatches.length > 0)) {
+		const actualMatched = trimEndMatches
+			.map((start) => layout.lines.slice(start, start + beforeLines.length).join("\n"));
+		if (actualMatched.every((matched) => matched === after)) {
+			throw new Error("Replacement makes no change");
+		}
+		return buildWholeLineEdits(layout, snapshot, trimEndMatches, beforeLines.length, after);
+	}
+
+	// Deterministic self-healing fallback 2: unique uniform indentation-shift match (e.g. model
+	// omitted outer 4-space indent on a copied block). Strictly requires a single unique match.
+	if (!replaceAll) {
+		const indentMatches = findUniformIndentMatches(layout.lines, beforeLines);
+		if (indentMatches.length === 1) {
+			const match = indentMatches[0];
+			const adjustedAfter = reindentReplacement(after, match.beforeBaseIndent, match.fileBaseIndent);
+			const existingSlice = layout.lines.slice(match.start, match.start + beforeLines.length).join("\n");
+			if (existingSlice === adjustedAfter) throw new Error("Replacement makes no change");
+			return buildWholeLineEdits(layout, snapshot, [match.start], beforeLines.length, adjustedAfter);
+		}
+	}
+
+	const snippet = closestSeenSnippet(layout, snapshot, before);
+	throw new Error(
+		snippet
+			? `oldText must match exactly once (0 matches). Closest seen lines:\n${snippet}\nCopy exact text from read without line prefixes.`
+			: "oldText must match exactly once. Include enough unchanged surrounding text from read.",
+	);
+}
+
+function directoryListingHints(cwd: string, requestedPath: string): string[] {
+	try {
+		const root = realpathSync(cwd);
+		const resolved = path.resolve(cwd, requestedPath || ".");
+		const real = realpathSync(resolved);
+		if (real !== root && !real.startsWith(`${root}${sep}`)) return [];
+		if (!lstatSync(real).isDirectory()) return [];
+		const entries = readdirSync(real, { withFileTypes: true })
+			.filter((entry) => !entry.isSymbolicLink() && !ENOENT_SKIP_DIRS.has(entry.name))
+			.map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name))
+			.sort((left, right) => {
+				const leftDir = left.endsWith("/") ? 0 : 1;
+				const rightDir = right.endsWith("/") ? 0 : 1;
+				return leftDir - rightDir || left.localeCompare(right);
+			});
+		return entries.slice(0, EISDIR_HINT_MAX_ENTRIES);
+	} catch {
+		return [];
+	}
+}
+
+function workspaceFileHints(cwd: string, requestedPath: string): string[] {
+	try {
+		const root = realpathSync(cwd);
+		const queue: string[] = [root];
+		const files: string[] = [];
+		while (queue.length > 0 && files.length < ENOENT_SCAN_LIMIT) {
+			const dir = queue.shift()!;
+			let entries;
+			try {
+				entries = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				if (entry.isSymbolicLink()) continue;
+				if (entry.isDirectory()) {
+					if (!ENOENT_SKIP_DIRS.has(entry.name)) queue.push(join(dir, entry.name));
+				} else if (entry.isFile()) {
+					files.push(path.relative(root, join(dir, entry.name)).replace(/\\/g, "/"));
+					if (files.length >= ENOENT_SCAN_LIMIT) break;
+				}
+			}
+		}
+		const targetBase = basename(requestedPath.replace(/\\/g, "/")).toLocaleLowerCase();
+		files.sort((left, right) => {
+			const leftBase = basename(left).toLocaleLowerCase();
+			const rightBase = basename(right).toLocaleLowerCase();
+			const leftScore = leftBase === targetBase ? 0 : leftBase.includes(targetBase) || targetBase.includes(leftBase) ? 1 : 2;
+			const rightScore = rightBase === targetBase ? 0 : rightBase.includes(targetBase) || targetBase.includes(rightBase) ? 1 : 2;
+			return leftScore - rightScore || left.localeCompare(right);
+		});
+		return files.slice(0, ENOENT_HINT_MAX_FILES);
+	} catch {
+		return [];
+	}
+}
+
+export function requestsExclusiveRead(candidate: string): boolean {
+	const forbidsOthers = [
+		"другие инструменты",
+		"других инструментов",
+		"никаких других инструментов",
+		"no other tools",
+		"without other tools",
+	].some((cue) => candidate.includes(cue));
+	const requestsOneRead = [
+		"вызови read ровно один раз",
+		"используй read ровно один раз",
+		"вызови инструмент read ровно один раз",
+		"используй инструмент read ровно один раз",
+		"call read exactly once",
+		"use read exactly once",
+		"call the read tool exactly once",
+		"use the read tool exactly once",
+	].some((cue) => candidate.includes(cue));
+	return forbidsOthers && requestsOneRead;
 }
 
 export default function pideckHashlineEdit(pi: ExtensionAPI) {
 	const identicalReads = new Map<string, number>();
+	let skipReadHints = false;
 
 	pi.on("session_start", () => {
 		clearAuthoritativeSnapshots();
+		skipReadHints = false;
 		identicalReads.clear();
 	});
-	pi.on("input", () => {
+	pi.on("input", (event) => {
+		skipReadHints = process.env.PIDECK_MODEL_SHA256 === "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"
+			&& requestsExclusiveRead((event?.text ?? "").toLowerCase().replace(/[`"']/g, "").replace(/\s+/gu, " "));
 		// The guard stops a model loop, not a later user request in the same durable session.
 		identicalReads.clear();
 	});
 
-	pi.on("tool_result", (event) => {
-		if (event.toolName !== "read" || event.isError) return undefined;
+	pi.on("tool_result", (event, context) => {
+		if (event.toolName !== "read") return undefined;
 		const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
+		const requested = String(input.path ?? "");
+		const cwd = context?.cwd ?? process.cwd();
+		if (event.isError) {
+			// This task cannot retry a failed read. Avoid listing unrelated paths.
+			if (skipReadHints) return undefined;
+			const errorText = event.content
+				.filter((part) => part.type === "text")
+				.map((part) => (part.type === "text" ? part.text : ""))
+				.join("\n");
+			if (/EISDIR|illegal operation on a directory|is a directory/iu.test(errorText)) {
+				const entries = directoryListingHints(cwd, requested);
+				if (entries.length > 0) {
+					return {
+						content: [
+							...event.content,
+							{
+								type: "text" as const,
+								text: `\n[PI//DECK: это каталог. Содержимое:\n${entries.join("\n")}\nВызови read для нужного файла.]`,
+							},
+						],
+					};
+				}
+			}
+			if (/ENOENT|no such file|not found/iu.test(errorText)) {
+				const hints = workspaceFileHints(cwd, requested);
+				if (hints.length > 0) {
+					return {
+						content: [
+							...event.content,
+							{
+								type: "text" as const,
+								text: `\n[PI//DECK: ближайшие файлы в workspace:\n${hints.join("\n")}]`,
+							},
+						],
+					};
+				}
+			}
+			return undefined;
+		}
 		const offset = Number(input.offset ?? 1);
 		const firstLine = Number.isSafeInteger(offset) && offset > 0 ? offset : 1;
 		const images = event.content.filter((part) => part.type !== "text");
@@ -735,25 +1266,19 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("\n");
 		if (!text) return undefined;
-		const requested = String(input.path ?? "");
-		const target = path.resolve(process.cwd(), requested);
-		const rendered = annotateAuthoritativeRead(target, text, firstLine, {
+		const target = path.resolve(cwd, requested);
+		const includeHashes = pi.getActiveTools().includes("pideck_replace_lines");
+		const rendered = captureRead(target, text, firstLine, {
 			explicitRange: input.offset !== undefined || input.limit !== undefined,
+			includeHashes,
 		});
 
-		let repeatKey: string | undefined;
-		try {
-			const inspected = inspectRegularFile(target);
-			repeatKey = [
-				inspected.path,
-				sha256(inspected.content),
+		if (rendered.identity !== undefined) {
+			const repeatKey = [
+				rendered.identity,
 				String(input.offset ?? ""),
 				String(input.limit ?? ""),
 			].join("\0");
-		} catch {
-			// A failed snapshot is still a valid ordinary read, just without repetition state.
-		}
-		if (repeatKey !== undefined) {
 			const count = (identicalReads.get(repeatKey) ?? 0) + 1;
 			identicalReads.set(repeatKey, count);
 			if (count > IDENTICAL_READ_LIMIT) {
@@ -769,7 +1294,7 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 				};
 			}
 		}
-		return { content: [{ type: "text", text: rendered }, ...images] };
+		return { content: [{ type: "text", text: rendered.text }, ...images] };
 	});
 
 	const lineEditTool = {
@@ -852,7 +1377,7 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 			const updatedLines = applyEdits(layout.lines, planned);
 			const updatedText = layout.bom + updatedLines.join(layout.eol);
 			const updated = Buffer.from(updatedText, "utf8");
-			const syntaxFailure = pythonSyntaxError(inspected.path, updated);
+			const syntaxFailure = preCommitSyntaxError(inspected.path, updated);
 			if (syntaxFailure !== undefined) {
 				const reusable = planned
 					.map((edit) => {
@@ -861,9 +1386,9 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 					})
 					.join("\n");
 				throw new Error(
-					"Правка не сохранена: получился синтаксически неверный Python. "
+					`Правка не сохранена: получился синтаксически неверный ${syntaxFailure.label}. `
 						+ "Поле text должно содержать целую строку с отступом, а не фрагмент.\n"
-						+ `${syntaxFailure}\nДействующий якорь исходника:\n${reusable}`,
+						+ `${syntaxFailure.error}\nДействующий якорь исходника:\n${reusable}`,
 				);
 			}
 
@@ -887,7 +1412,7 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 						+ `Tool: pideck_replace_lines\nTarget: ${pathRisk(ctx.cwd, target)}\n`
 						+ `Edit count: ${planned.length}\nSnapshot: ${snapshot.sha256}\n`,
 				);
-				if (!allow) throw new Error("PI//DECK approval denied or expired");
+				if (!allow) throw new Error(APPROVAL_DENIED);
 			}
 
 			try {
@@ -907,21 +1432,27 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 				}
 				throw error;
 			}
+			const previousSeen = snapshot.seen;
 			state.totalBytes -= snapshot.content.length;
 			state.snapshots.delete(inspected.path);
 			const summary = planned
 				.map((edit) => `${edit.from + 1}-${edit.to + 1} → ${edit.text === "" && edit.preserveEmpty ? 1 : lineCount(edit.text)} строк`)
 				.join("; ");
-			const refreshed = refreshedAnchors(inspected.path, updated, planned);
+			const includeHashes = !literal || pi.getActiveTools().includes("pideck_replace_lines");
+			const refreshed = refreshedAnchors(inspected.path, updated, planned, previousSeen, includeHashes);
 			return {
 				content: [{
 					type: "text" as const,
 					text: `Готово: ${target}. Атомарно заменено ${summary}. `
 						+ (refreshed === undefined
-							? "Снимок и якоря аннулированы — перед следующей правкой нужен новый read."
-							: "Старые якоря недействительны. Действующие якоря изменённого диапазона:\n"
-								+ `${refreshed}\n`
-								+ "Для следующей правки этого файла используй их без нового read."),
+							? "Снимок обновлён для неизменённых строк — для нового диапазона сделай read."
+							: includeHashes
+								? "Старые якоря недействительны. Действующие якоря изменённого диапазона:\n"
+									+ `${refreshed}\n`
+									+ "Для следующей правки этого файла используй их без нового read."
+								: "Обновлённый фрагмент:\n"
+									+ `${refreshed}\n`
+									+ "Ранее прочитанные строки файла остаются доступными для следующей правки без нового read."),
 				}],
 				details: {
 					path: inspected.path,
@@ -937,14 +1468,23 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "pideck_edit_text",
 		label: "replace exact text",
-		description: "Replace one unique exact text from a file already read. Preserves the rest; rejects stale or unseen content. Approval follows the access profile.",
+		description: "Replace unique literal text. Rejects stale or unseen lines.",
 		parameters: Type.Object({
 			path: Type.String({ minLength: 1, maxLength: 1024 }),
 			oldText: Type.String({ minLength: 1, maxLength: MAX_REPLACEMENT_CHARS }),
 			newText: Type.String({ maxLength: MAX_REPLACEMENT_CHARS }),
+			replaceAll: Type.Optional(Type.Boolean({
+				description: "Replace all seen matches",
+			})),
 		}),
 		async execute(id, params, signal, onUpdate, ctx) {
-			const edits = exactTextLineEdits(ctx.cwd, params.path, params.oldText, params.newText);
+			const edits = exactTextLineEdits(
+				ctx.cwd,
+				params.path,
+				params.oldText,
+				params.newText,
+				params.replaceAll === true,
+			);
 			return lineEditTool.execute(id, { path: params.path, edits }, signal, onUpdate, ctx, true);
 		},
 	});

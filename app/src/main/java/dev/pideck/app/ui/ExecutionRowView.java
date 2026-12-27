@@ -53,38 +53,49 @@ public final class ExecutionRowView extends LinearLayout {
         this.style = style;
         this.language = language == null ? UiLanguage.RUSSIAN : language;
         setOrientation(VERTICAL);
-        setBackground(style.round(style.palette.cardFill, 8));
-        setPadding(style.dp(15), style.dp(13), style.dp(15), style.dp(13));
+        setBackground(style.outlined(
+                style.palette.panel,
+                style.palette.stroke,
+                16
+        ));
+        setPadding(style.dp(16), style.dp(8), style.dp(12), style.dp(12));
 
         LinearLayout head = new LinearLayout(context);
         head.setOrientation(HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setBaselineAligned(false);
 
         dot = new PulseDot(context, style.palette.accent);
-        LayoutParams dotLp = new LayoutParams(style.dp(7), style.dp(7));
+        LayoutParams dotLp = new LayoutParams(style.dp(12), style.dp(12));
         dotLp.rightMargin = style.dp(8);
         head.addView(dot, dotLp);
 
-        operation = style.monoMeta("", style.palette.text);
+        operation = style.rowTitle("");
         // Phase changes (reading, thinking, tool, writing) are announced politely by TalkBack.
         operation.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        operation.setSingleLine(true);
+        operation.setMaxLines(3);
         operation.setEllipsize(android.text.TextUtils.TruncateAt.END);
         head.addView(operation, new LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ));
 
-        elapsed = style.monoMeta("0:00", style.palette.muted);
+        elapsed = style.monoMeta("0:00", style.palette.accent);
         LayoutParams elapsedLp = new LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
         elapsedLp.leftMargin = style.dp(8);
+        elapsedLp.rightMargin = style.dp(8);
         head.addView(elapsed, elapsedLp);
 
-        stopAction = style.inlineAction(
-                this.language.pick("Стоп", "Stop"), style.palette.errorText, onStop
+        TextView stop = style.cardActionButton(
+                this.language.pick("Стоп", "Stop"),
+                style.palette.errorText,
+                true,
+                onStop
         );
-        stopAction.setContentDescription(this.language.pick("Остановить", "Stop"));
+        stop.setContentDescription(this.language.pick("Остановить выполнение", "Stop task"));
+        stop.setMinWidth(style.dp(56));
+        stopAction = stop;
         head.addView(stopAction);
         addView(head, new LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -92,14 +103,14 @@ public final class ExecutionRowView extends LinearLayout {
 
         TextView note = style.caption(
                 this.language.pick(
-                        "В фоне ответ продолжится; быстрее всего — пока дека открыта.",
-                        "The answer continues in background; it is fastest while the deck is open."
+                        "Работа продолжится в фоне. С открытым приложением ответ будет быстрее.",
+                        "Work continues in the background. Keep the app open for a faster response."
                 )
         );
         LayoutParams noteLp = new LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        noteLp.topMargin = style.dp(6);
+        noteLp.topMargin = style.dp(4);
         addView(note, noteLp);
         setVisibility(GONE);
     }
@@ -120,8 +131,8 @@ public final class ExecutionRowView extends LinearLayout {
 
     /** Every JSONL event moves this line — that is what makes it worth trusting. */
     public void setOperation(String label) {
-        operation.setText(label == null || label.isBlank()
-                ? language.pick("Работаю", "Working") : label);
+        String phase = label == null || label.isBlank() ? language.pick("В работе", "Working") : label;
+        if (!phase.contentEquals(operation.getText())) operation.setText(phase);
     }
 
     public void stop() {
@@ -153,6 +164,16 @@ public final class ExecutionRowView extends LinearLayout {
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (running) {
+            removeCallbacks(tick);
+            tick.run();
+            startPulse();
+        }
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         removeCallbacks(tick);
         stopPulse();
@@ -169,20 +190,28 @@ public final class ExecutionRowView extends LinearLayout {
         );
     }
 
-    /** The 7 dp dot that says work is in flight. */
+    /** Concentric live indicator dot that says work is in flight. */
     private static final class PulseDot extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int coreColor;
+        private final int haloColor;
 
         PulseDot(Context context, int color) {
             super(context);
+            this.coreColor = color;
+            this.haloColor = Palette.withAlpha(color, 0x38);
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(color);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             float radius = Math.min(getWidth(), getHeight()) / 2f;
-            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, radius, paint);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            paint.setColor(haloColor);
+            canvas.drawCircle(cx, cy, radius, paint);
+            paint.setColor(coreColor);
+            canvas.drawCircle(cx, cy, radius * 0.56f, paint);
         }
     }
 }

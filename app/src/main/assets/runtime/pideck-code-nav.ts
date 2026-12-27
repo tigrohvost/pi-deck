@@ -11,33 +11,85 @@ import { realpathSync, statSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { basename, dirname, resolve, relative, sep } from "node:path";
 
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const MAX_QUERY_CHARS = 240;
 const MAX_PATH_CHARS = 1_024;
 const MAX_OUTPUT_CHARS = 8_000;
 const MAX_FILE_CANDIDATES = 12;
+const MAX_LIST_FILES = 24;
 const MAX_TEXT_MATCHES = 24;
+const NOISY_DIRECTORIES = [
+	".git",
+	"build",
+	"node_modules",
+	"__pycache__",
+	".pytest_cache",
+	".gradle",
+	".venv",
+	"venv",
+	"dist",
+	"target",
+];
 const MAX_SCAN_BYTES = 256 * 1024;
 const MAX_RECORD_CHARS = 2_048;
 const SEARCH_TIMEOUT_MS = 8_000;
 type LimitReason = "file_limit" | "match_limit" | "byte_limit" | "line_limit" | "output_limit" | "timeout";
 type SearchResult = { lines: string[]; limit?: LimitReason };
 const GENERIC_QUERY_WORDS = new Set([
+	"all",
+	"and",
+	"async",
+	"bool",
 	"class",
+	"const",
+	"def",
 	"definition",
+	"enum",
+	"export",
 	"file",
 	"find",
+	"fn",
+	"for",
+	"from",
+	"func",
 	"function",
+	"import",
+	"in",
+	"int",
+	"interface",
+	"is",
+	"let",
 	"method",
+	"of",
+	"or",
+	"private",
+	"pub",
+	"public",
+	"return",
+	"static",
+	"str",
+	"string",
+	"struct",
 	"the",
+	"to",
+	"type",
+	"var",
+	"void",
+	"with",
+	"в",
+	"все",
 	"где",
+	"и",
+	"из",
 	"класс",
 	"метод",
+	"на",
 	"найди",
 	"найти",
 	"определение",
+	"по",
 	"файл",
 	"функция",
 	"функции",
@@ -81,27 +133,60 @@ export function explicitNavigationQuery(text: string): string | undefined {
 	return constant?.[1];
 }
 
-/** Keeps the user's explicit safe scope authoritative over any model-hallucinated path. */
+/** Keeps the user's explicit safe scope authoritative over hallucinated paths while allowing valid narrower subpaths. */
 export function effectiveNavigationPath(
 	requestedPath: string,
 	explicitScope: string | undefined,
+	cwd?: string,
 ): string {
 	const requested = requestedPath.trim();
 	if (!explicitScope) return requested || ".";
-	// The user's scope is authoritative for this turn. This is both safer and more useful than
-	// trusting a 2B model that may substitute AGENTS.md, `/`, or an invented sibling path. The
-	// workspaceTarget check below still rejects a user-supplied scope outside the workspace.
+	if (!requested || requested === "." || requested === "/") return explicitScope;
+	const base = cwd ? resolve(cwd) : resolve(".");
+	const scopeResolved = resolve(base, explicitScope);
+	const candidates = [resolve(base, requested)];
+	if (!requested.startsWith("/")) {
+		candidates.push(resolve(scopeResolved, requested));
+	}
+	for (const candidate of candidates) {
+		if (candidate !== scopeResolved && !candidate.startsWith(`${scopeResolved}${sep}`)) {
+			continue;
+		}
+		if (!cwd) return relative(base, candidate) || explicitScope;
+		try {
+			const realRoot = realpathSync(base);
+			const realScope = realpathSync(scopeResolved);
+			const realCandidate = realpathSync(candidate);
+			const insideRoot = realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${sep}`);
+			const insideScope = realCandidate === realScope || realCandidate.startsWith(`${realScope}${sep}`);
+			if (insideRoot && insideScope) {
+				return relative(realRoot, realCandidate) || ".";
+			}
+		} catch {
+			// Non-existent or unreadable subpath falls back to the authoritative scope.
+		}
+	}
 	return explicitScope;
 }
 
 /** Searches both the natural-language phrase and its useful symbol-like terms in one call. */
 export function navigationQueryTerms(query: string): string[] {
 	const normalized = query.trim();
-	const tokens = [...normalized.matchAll(/[\p{L}_][\p{L}\p{N}_.$:-]*/gu)]
-		.map((match) => match[0])
+	const rawTokens = [...normalized.matchAll(/[\p{L}_][\p{L}\p{N}_.$:-]*/gu)]
+		.map((match) => match[0]);
+	const expanded: string[] = [];
+	for (const token of rawTokens) {
+		expanded.push(token);
+		if (/[.:]/u.test(token)) {
+			for (const part of token.split(/(?:::|\.)/u)) {
+				if (part.length >= 3) expanded.push(part);
+			}
+		}
+	}
+	const tokens = expanded
 		.filter((value) => value.length >= 2)
 		.filter((value) => !GENERIC_QUERY_WORDS.has(value.toLocaleLowerCase()));
-	return [...new Set([normalized, ...tokens])].filter(Boolean).slice(0, 4);
+	return [...new Set([normalized, ...tokens])].filter(Boolean).slice(0, 6);
 }
 
 function workspaceTarget(cwd: string, requested: string): { root: string; target: string } {
@@ -265,6 +350,47 @@ export async function navigate(
 	const searchCwd = targetIsDirectory ? target : dirname(target);
 	const targetArgument = targetIsDirectory ? "." : basename(target);
 	const scopeLabel = displayPath(root, target);
+	const scopeSegments = new Set(scopeLabel.replace(/\\/g, "/").split("/"));
+	const common = [
+		"--hidden",
+		...NOISY_DIRECTORIES
+			.filter((dir) => !scopeSegments.has(dir))
+			.flatMap((dir) => ["--glob", `!${dir}/**`]),
+	];
+
+	// Wildcard/dot query provides bounded workspace file listing without a shell ls/find.
+	if (normalizedQuery === "*" || normalizedQuery === ".") {
+		const listed = await ripgrep(["--files", "--null", ...common, "--", targetArgument], searchCwd, {
+			delimiter: "\0",
+			accepts: () => true,
+			maxRecords: MAX_LIST_FILES,
+			maxChars: 4_000,
+			countLimit: "file_limit",
+			fileNames: true,
+		}, signal);
+		const limitReasons = listed.limit ? [listed.limit] : [];
+		const lines = [
+			`code_nav list scope: ${scopeLabel}`,
+			...(listed.lines.length > 0 ? ["", "Files:", ...listed.lines] : ["", "No files found in scope."]),
+			"",
+			limitReasons.length > 0
+				? `Partial file list (${limitReasons.join(", ")}); narrow path or pass a specific symbol query.`
+				: "Listing complete. Call read on the exact file you need.",
+		];
+		const text = lines.join("\n");
+		const truncated = limitReasons.length > 0;
+		return {
+			text,
+			schemaVersion: 1,
+			status: truncated ? "partial" : "complete",
+			scope: scopeLabel,
+			truncated,
+			fileCandidates: listed.lines.length,
+			textMatches: 0,
+			limitReasons,
+		};
+	}
+
 	const searchTerms = navigationQueryTerms(normalizedQuery);
 	const header = [
 		`code_nav query: ${normalizedQuery}`,
@@ -273,7 +399,6 @@ export async function navigate(
 	].join("\n");
 	const textBudget = MAX_OUTPUT_CHARS - Math.min(header.length, 1_800) - 1_200 - 512;
 	const patternArguments = searchTerms.flatMap((term) => ["--regexp", term]);
-	const common = ["--hidden", "--glob", "!.git/**", "--glob", "!build/**"];
 
 	const foldedTerms = searchTerms.map((term) => term.toLocaleLowerCase());
 	const siblingAbort = new AbortController();
@@ -360,15 +485,14 @@ export default function pideckCodeNav(pi: ExtensionAPI) {
 		name: "code_nav",
 		label: "Code navigation",
 		description:
-			"Find relevant files, symbols, definitions, references, or exact text in one bounded read-only workspace search.",
+			"Search workspace files, symbols, references or exact text (read-only).",
 		parameters: Type.Object({
 			query: Type.String({
-				description: "Filename, symbol, function, class, error text, or exact phrase to locate",
 				minLength: 1,
 				maxLength: MAX_QUERY_CHARS,
 			}),
 			path: Type.Optional(Type.String({
-				description: "Optional scope: copy the user's exact directory/file path. Absolute paths are accepted only inside the workspace; defaults to its root",
+				description: "Exact file or directory inside workspace (default root)",
 				maxLength: MAX_PATH_CHARS,
 			})),
 		}),
@@ -376,7 +500,7 @@ export default function pideckCodeNav(pi: ExtensionAPI) {
 			const requestedQuery = String(params.query ?? "").trim();
 			const query = requestedQuery || explicitQuery || "";
 			const requestedPath = String(params.path ?? ".").trim() || ".";
-			const path = effectiveNavigationPath(requestedPath, explicitScope);
+			const path = effectiveNavigationPath(requestedPath, explicitScope, context.cwd);
 			const result = await navigate(query, path, context.cwd, signal);
 			return {
 				content: [{ type: "text" as const, text: result.text }],

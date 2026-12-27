@@ -123,4 +123,25 @@ public class ServerProgressTest {
         assertEquals(42L, latest.observedAtMs);
         assertSame(latest, ServerProgress.latestSince(42L));
     }
+
+    @Test
+    public void theTapFiresOnListeningOnceForServerReadyLines() throws IOException {
+        String log = "loading model...\n"
+                + "main: server is listening on http://127.0.0.1:8080\n"
+                + "HTTP server listening on 127.0.0.1:8080\n";
+        int[] hits = {0};
+        ByteArrayOutputStream copy = new ByteArrayOutputStream();
+        try (InputStream tap = new ServerProgress.Tap(
+                new ByteArrayInputStream(log.getBytes(StandardCharsets.UTF_8)),
+                () -> 1L,
+                () -> hits[0]++)) {
+            byte[] buf = new byte[17];
+            int read;
+            while ((read = tap.read(buf)) >= 0) copy.write(buf, 0, read);
+        }
+        assertEquals(log, copy.toString(StandardCharsets.UTF_8));
+        assertEquals(1, hits[0]);
+        assertTrue(ServerProgress.Tap.isListeningLine("srv llama_server: listening on 127.0.0.1:8080"));
+        assertFalse(ServerProgress.Tap.isListeningLine("srv llama_server: model loaded"));
+    }
 }

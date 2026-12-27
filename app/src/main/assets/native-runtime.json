@@ -1,24 +1,33 @@
 {
   "schemaVersion": 1,
   "runtime": "llama.cpp",
-  "build": "b10092",
-  "commit": "3ce7da2c852c538c4c5f9806da27029cf8c9cc4a",
-  "sourceArchiveSha256": "b7bd2871ffcb467cc1445b5a5de8dda18fbeefd0a3c42c249a9650209a4da346",
+  "build": "b13159",
+  "commit": "fad91a8eef6b7363a6f45d06579c993158ed5067",
+  "sourceArchiveSha256": "9179e4df3e4f584360c4cad75ff0166163f10820ce4a7db2a0a4355c66ff1149",
   "ndkRevision": "27.1.12297006",
   "cmakeVersion": "3.22.1-g37088a8",
-  "patchSet": "pideck-affinity1",
+  "patchSet": "pideck-repack1",
   "elfPageAlignment": 16384,
   "patches": [
     {
-      "name": "0001-android-enable-linux-thread-affinity.patch",
-      "sha256": "bfd2eac7e3eec8ab1c92694cbe9a18ee24c02bb7789e327644e786f55f1ab7a1"
+      "name": "0004-b13159-android-affinity-retry.patch",
+      "sha256": "720b1068527009803739d9116f11d71729f007fd0276e3b49daec854830ff748"
     },
     {
-      "name": "0002-server-attach-cpu-threadpools.patch",
-      "sha256": "4edc60ac71034e0f4f2f74a216e7224b0d85411b4d0c0ec94bf2a8db9e833e18"
+      "name": "0005-b13159-android-persistent-repack-cache.patch",
+      "sha256": "3cc7d8af81c9ac1cabf8f1181d152711726f33cf7b5349aff49bcb021f60e701"
     }
   ],
   "abi": "arm64-v8a",
+  "tarkh": {
+    "build": "tarkh-2.4.2",
+    "repository": "https://github.com/RubenTorney/tarkh.git",
+    "commit": "df0d18bc0749624697911ce4133bbbb0af01cfb6",
+    "apkUrl": "https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk",
+    "apkSha256": "e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e",
+    "file": "libquanta_core_i8mm.so",
+    "sha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376"
+  },
   "sidecars": [
     {
       "flavor": "nanbeige42",
@@ -62,68 +71,68 @@
   "files": [
     {
       "name": "libggml-base.so",
-      "bytes": 1161896,
-      "sha256": "33ccfe3ea1c00d39cc566a113886181a80076ecde6f570b50d05dbb0d4223b9f"
+      "bytes": 1197904,
+      "sha256": "ffcb88b49faa5d739e4958ad067b1131128f463f42ed9e380e89cc0a32971ddb"
     },
     {
       "name": "libggml-cpu-android_armv8.0_1.so",
-      "bytes": 879488,
-      "sha256": "427971c301a8c369064e550669e8d83392750624003e52025f63347f62f0829b"
+      "bytes": 1052632,
+      "sha256": "8b84452a539d3417cf9c4828d6f3ad193af2658a5e29b1bc0abcda7baa3b7bdf"
     },
     {
       "name": "libggml-cpu-android_armv8.2_1.so",
-      "bytes": 911512,
-      "sha256": "c1dd2b98e41a6c6ad97099c49663225f68128aa0affb6a4fd6b7ecc657dcc4a6"
+      "bytes": 1086808,
+      "sha256": "d31df4f0beb416205dee98649d2096d4dfa63e89651f63bd8d67426956a4c8ef"
     },
     {
       "name": "libggml-cpu-android_armv8.2_2.so",
-      "bytes": 909576,
-      "sha256": "c0f5b207b450dc1a752b58447158bfc48687f3434e22e0e8929d81d84bcb9ae8"
+      "bytes": 1081832,
+      "sha256": "a8d2e9a0a913f6dee744d7ad813a06119b114d13b309347fa71b0c854ea01452"
     },
     {
       "name": "libggml-cpu-android_armv8.6_1.so",
-      "bytes": 920472,
-      "sha256": "bc3d1b69ee65605b3e38399da31a973f518b079202525381d9361d3484223055"
+      "bytes": 1093568,
+      "sha256": "9aefe5223cfaab22b9e0e14033e52e9114f558193354e8e4fb7436c205a4332e"
     },
     {
       "name": "libggml-cpu-android_armv9.0_1.so",
-      "bytes": 938920,
-      "sha256": "a29394141c88e1c6cc34c93821ba9c2f063f2a5beefb46c34ab7a7393c5c9035"
+      "bytes": 1119408,
+      "sha256": "f6aa9c97eeb71da2efa7bff922b6d5a19b54b80b541e1afc98fc2e367d25eb7e"
     },
     {
       "name": "libggml-cpu-android_armv9.2_1.so",
-      "bytes": 938920,
-      "sha256": "4ff9a666fede264ee9a5eabd8d3721e95822a458eeee526878aa6c389638290e"
+      "bytes": 1119408,
+      "sha256": "14c884d3aaa7c65323cbb7940631c42dd34aed3cc8a14f99200beb85259fd55b"
     },
     {
       "name": "libggml-cpu-android_armv9.2_2.so",
-      "bytes": 938920,
-      "sha256": "6941a2660a41bce18551a489521ee2fbb324aafb62814a47af1f16f4fb6521e9"
+      "bytes": 1119408,
+      "sha256": "709a224301b69c27585398d9d1a32ee623a9edd926abe14e8e122423bd9f1a97"
     },
     {
       "name": "libggml.so",
-      "bytes": 124080,
-      "sha256": "e9912f3eaa29b65a923bf11b80697679c45537eccc78aef029df1547f953f229"
+      "bytes": 123160,
+      "sha256": "ebb48e7601606cd01cd10b238636e86eaa67c80140eb21fa92d72867b4ae0a39"
     },
     {
       "name": "libllama-common.so",
-      "bytes": 4299144,
-      "sha256": "f0c5e11af1742b91a692a822454ef0eda23ff9396b0ada359e3310502adbf5d4"
+      "bytes": 5039368,
+      "sha256": "601be768baa96e2071275e3d64aa2d76e90e6916b0009f7aca70eae3f41b3991"
     },
     {
       "name": "libllama-server-impl.so",
-      "bytes": 3609976,
-      "sha256": "05abf9d754a25bf4ce1be336f5b707e707fca886c1de035a039702e269768b76"
+      "bytes": 3636480,
+      "sha256": "ddecf65d703d05c56b98f7862d008466f5ccbd11704aa4d3dd304019f73f3b92"
     },
     {
       "name": "libllama.so",
-      "bytes": 3428288,
-      "sha256": "3d92dc3e659c3a49ba314c15746bd378e810bde0b31c56fd370262b57fbc1c62"
+      "bytes": 5212720,
+      "sha256": "6ba46ce9fcb04fc15e41dd5975f346fc50261a330ced812a89c31f94f81aae9a"
     },
     {
       "name": "libmtmd.so",
-      "bytes": 1028144,
-      "sha256": "b0c24ce7234df6621e722abe5fab4ae0dd059d008e2f36a146ddfebd42d1504d"
+      "bytes": 2253848,
+      "sha256": "3e1ca83415c47f55b21e2c731dcb0003c3253aaf847d32cf2b2ca3fa4d59e619"
     },
     {
       "name": "libpideck_llama_server.so",
@@ -149,6 +158,11 @@
       "name": "libpideck_prism_server.so",
       "bytes": 10075856,
       "sha256": "402f8118e8adf02ab3757cc62035b2bb92e7bc3c6e361856d51e7a8491a17b75"
+    },
+    {
+      "name": "libquanta_core_i8mm.so",
+      "bytes": 11370448,
+      "sha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376"
     }
   ]
 }

@@ -5,6 +5,8 @@ import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Locale;
 import java.util.function.Function;
 
@@ -62,6 +64,9 @@ public final class SessionsScreen {
 
         SessionsRootView.Group today = new SessionsRootView.Group(language.pick("Сегодня", "Today"));
         SessionsRootView.Group earlier = new SessionsRootView.Group(language.pick("Раньше", "Earlier"));
+        ZoneId zone = ZoneId.systemDefault();
+        long midnight = Instant.ofEpochMilli(in.nowMs).atZone(zone).toLocalDate()
+                .atStartOfDay(zone).toInstant().toEpochMilli();
         for (int index = 0; index < in.sessions.length(); index++) {
             JSONObject value = in.sessions.optJSONObject(index);
             if (value == null) continue;
@@ -76,10 +81,11 @@ public final class SessionsScreen {
             String meta = (value.optBoolean("messagesTruncated", false) ? "≥" : "")
                     + messagesLabel(value.optInt("messages", 0), language)
                     + " · " + humanBytes(value.optLong("bytes", 0L))
-                    + " · " + (age < DAY_MS
+                    + " · " + (updated >= midnight
                     ? clockTime(updated, language) : calendarDate(updated, language));
             boolean resumable = !current && isResumable(id);
             SessionsRootView.SessionRow row = new SessionsRootView.SessionRow(
+                    id,
                     title,
                     meta,
                     current,
@@ -88,7 +94,7 @@ public final class SessionsScreen {
                     id.isBlank() ? null : () -> actions.rename(id, rowTitle),
                     resumable ? () -> actions.archive(id) : null
             );
-            (age < DAY_MS ? today : earlier).rows.add(row);
+            (updated >= midnight ? today : earlier).rows.add(row);
         }
         if (!today.rows.isEmpty()) state.groups.add(today);
         if (!earlier.rows.isEmpty()) state.groups.add(earlier);
@@ -109,28 +115,24 @@ public final class SessionsScreen {
         } else if (state.groups.isEmpty()) {
             state.emptyNote = in.requested
                     ? language.pick(
-                            "В ~/.pideck/sessions пока пусто — первая сессия появится после "
-                                    + "первого разговора.",
-                            "~/.pideck/sessions is empty — the first session will appear "
-                                    + "after your first conversation."
+                            "Здесь появятся ваши диалоги после первого сообщения.",
+                            "Your conversations will appear here after your first message."
                     )
                     : language.pick(
-                            "Список читается из Termux при открытии этого экрана.",
-                            "The list is loaded from Termux when this screen opens."
+                            "Загружаем сессии из Termux…",
+                            "Sessions are being loaded from Termux…"
                     );
-        } else {
+        } else if (in.count > in.sessions.length()) {
             state.emptyNote = language.pick(
-                    "Тап по сессии переключает на неё Pi и показывает её последние сообщения. "
-                            + "Долгое нажатие или «⋯» — переименовать или убрать в архив.",
-                    "Tap a session to switch Pi to it and show its latest messages. "
-                            + "Long-press or «⋯» to rename or archive it."
+                    "Показаны последние " + in.sessions.length() + " сессий. Поиск работает в этом списке.",
+                    "Showing the latest " + in.sessions.length() + " sessions. Search covers this list."
             );
         }
 
         state.footer = in.count + " " + sessionsLabel(in.count, language)
                 + " · " + (in.bytesPartial ? "≥" : "") + humanBytes(in.bytes);
         if (in.count > 0) {
-            state.archiveLabel = language.pick("Архивировать старые", "Archive old sessions");
+            state.archiveLabel = language.pick("Архивировать все", "Archive all");
             state.onArchive = actions::archiveAll;
         }
         return state;
@@ -174,6 +176,8 @@ public final class SessionsScreen {
 
     public static String humanBytes(long bytes) {
         if (bytes < 0) return "?";
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1_048_576) return String.format(Locale.US, "%.0f KB", bytes / 1024.0);
         double gib = bytes / 1_073_741_824.0;
         if (gib >= 1.0) return String.format(Locale.US, "%.1f GB", gib);
         return String.format(Locale.US, "%.0f MB", bytes / 1_048_576.0);

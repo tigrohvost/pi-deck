@@ -3,13 +3,17 @@ package dev.pideck.app.ui;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Shader;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import dev.pideck.app.core.UiLanguage;
 
@@ -18,6 +22,7 @@ import dev.pideck.app.core.UiLanguage;
 public final class TelemetryView extends LinearLayout {
     private static final double GIB = 1_073_741_824d;
     private final UiLanguage language;
+    private final Palette palette;
     private final Metric speed;
     private final Metric memory;
     private final Metric temperature;
@@ -25,16 +30,17 @@ public final class TelemetryView extends LinearLayout {
     public TelemetryView(Context context, DeckStyle style, Palette palette, UiLanguage language) {
         super(context);
         this.language = language;
+        this.palette = palette;
         setOrientation(HORIZONTAL);
         setBaselineAligned(false);
-        setPadding(style.dp(14), style.dp(5), style.dp(14), style.dp(5));
-        setBackgroundColor(palette.panel);
-        speed = new Metric(context, style, palette, language.pick("СКОРОСТЬ", "SPEED"), palette.accent);
-        memory = new Metric(context, style, palette, language.pick("RAM ТЕЛЕФОНА", "PHONE RAM"), palette.accentAlt);
-        temperature = new Metric(context, style, palette, language.pick("БАТАРЕЯ", "BATTERY"), palette.warn);
+        setPadding(style.dp(8), style.dp(4), style.dp(8), style.dp(4));
+        setBackgroundColor(palette.background);
+        speed = new Metric(context, style, palette, language.pick("Скорость", "Speed"), palette.accent);
+        memory = new Metric(context, style, palette, language.pick("Память", "Memory"), palette.muted);
+        temperature = new Metric(context, style, palette, language.pick("Батарея", "Battery"), palette.muted);
         for (Metric metric : new Metric[]{speed, memory, temperature}) {
             LayoutParams params = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            params.leftMargin = params.rightMargin = style.dp(2);
+            params.leftMargin = params.rightMargin = 0;
             addView(metric, params);
         }
     }
@@ -52,21 +58,28 @@ public final class TelemetryView extends LinearLayout {
                 ? (estimated && tokensPerSecond > 0 ? "≈" : "") + number(tokensPerSecond)
                     + language.pick(" ток/с", " tok/s") : "—";
         speed.update(timeMs, knownSpeed ? tokensPerSecond : Double.NaN, 0, 10,
-                speedText, language.pick("Скорость генерации", "Generation speed") + ": " + speedText
+                speedText, palette.accent,
+                language.pick("Скорость генерации", "Generation speed") + ": " + speedText
                         + (estimated ? language.pick(". Оценка по тексту.", ". Estimated from text.")
                         : language.pick(". По данным движка.", ". Reported by the engine.")));
+
         boolean knownMemory = totalBytes > 0 && usedBytes >= 0 && usedBytes <= totalBytes;
         String memoryText = knownMemory ? number(usedBytes / GIB) + language.pick(" ГБ", " GiB") : "—";
+        boolean highMemory = knownMemory && ((double) usedBytes / totalBytes) >= 0.90d;
         memory.update(timeMs, knownMemory ? usedBytes / GIB : Double.NaN, 0,
                 knownMemory ? totalBytes / GIB : 1,
-                memoryText, language.pick("Занятая RAM всего телефона: ", "Whole-phone used RAM: ")
+                memoryText, highMemory ? palette.errorText : palette.text,
+                language.pick("Занятая RAM всего телефона: ", "Whole-phone used RAM: ")
                         + memoryText + (knownMemory ? language.pick(" из ", " of ")
                         + number(totalBytes / GIB) + language.pick(" ГБ", " GiB") : ""));
+
         boolean knownTemperature = Double.isFinite(batteryCelsius)
                 && batteryCelsius >= -40 && batteryCelsius <= 100;
         String temperatureText = knownTemperature ? number(batteryCelsius) + " °C" : "—";
+        boolean hotBattery = knownTemperature && batteryCelsius >= 42.0d;
         temperature.update(timeMs, knownTemperature ? batteryCelsius : Double.NaN, 20, 50,
-                temperatureText, language.pick("Температура батареи: ", "Battery temperature: ")
+                temperatureText, hotBattery ? palette.errorText : palette.text,
+                language.pick("Температура батареи: ", "Battery temperature: ")
                         + temperatureText + language.pick(". Это не температура CPU.", ". This is not CPU temperature."));
     }
 
@@ -77,35 +90,48 @@ public final class TelemetryView extends LinearLayout {
     private static final class Metric extends LinearLayout {
         private final TextView value;
         private final Sparkline graph;
+        private String lastDescription = "";
 
         Metric(Context context, DeckStyle style, Palette palette, String title, int color) {
             super(context);
             setOrientation(VERTICAL);
-            setPadding(style.dp(4), style.dp(2), style.dp(4), style.dp(2));
-            setBackground(style.round(palette.fill(color, .055f, 0xff), 4));
+            setPadding(style.dp(8), style.dp(4), style.dp(8), style.dp(4));
+            setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-            TextView label = style.monoAt(title, 8.5f, palette.muted, false);
+            TextView label = style.monoLabel(title, palette.muted);
             label.setSingleLine(true);
-            label.setLetterSpacing(0f);
+            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             addView(label, new LayoutParams(-1, -2));
-            value = style.monoAt("—", 11.5f, color, true);
+            value = style.monoAt("—", 14f, color, true);
             value.setMaxLines(1);
             value.setHorizontallyScrolling(false);
             value.setLetterSpacing(0f);
-            value.setAutoSizeTextTypeUniformWithConfiguration(8,
-                    Math.max(9, Math.round(11.5f * style.textScale())), 1,
+            value.setAutoSizeTextTypeUniformWithConfiguration(10,
+                    Math.max(11, Math.round(14f * style.textScale())), 1,
                     TypedValue.COMPLEX_UNIT_SP);
             value.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            addView(value, new LayoutParams(-1, style.dp(Math.round(17 * style.textScale()))));
+            LayoutParams valueLp = new LayoutParams(-1, style.dp(Math.round(20 * style.textScale())));
+            valueLp.topMargin = style.dp(2);
+            addView(value, valueLp);
             graph = new Sparkline(context, style, palette, color);
             graph.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            addView(graph, new LayoutParams(-1, style.dp(16)));
+            LayoutParams graphLp = new LayoutParams(-1, style.dp(10));
+            graphLp.topMargin = style.dp(2);
+            addView(graph, graphLp);
+            // Touchscreens have no hover for tooltipText: tapping reveals the exact reading.
+            style.clickable(this, () -> {
+                if (lastDescription.isEmpty()) return;
+                style.hapticTick(this);
+                Toast.makeText(getContext(), lastDescription, Toast.LENGTH_SHORT).show();
+            });
         }
 
         void update(long timeMs, double sample, double minimum, double maximum,
-                    String text, String description) {
+                    String text, int valueColor, String description) {
             value.setText(text);
+            value.setTextColor(valueColor);
+            lastDescription = description;
             setContentDescription(description);
             setTooltipText(description);
             graph.add(timeMs, sample, minimum, maximum);
@@ -118,8 +144,11 @@ public final class TelemetryView extends LinearLayout {
         private final long[] times = new long[CAPACITY];
         private final double[] values = new double[CAPACITY];
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
+        private final Path fillPath = new Path();
         private final int color;
+        private final int haloColor;
         private final int guideColor;
         private final float stroke;
         private int next;
@@ -131,10 +160,23 @@ public final class TelemetryView extends LinearLayout {
         Sparkline(Context context, DeckStyle style, Palette palette, int color) {
             super(context);
             this.color = color;
-            guideColor = Palette.withAlpha(palette.muted, 0x20);
-            stroke = style.dp(1);
+            this.haloColor = Palette.withAlpha(color, 0x44);
+            this.guideColor = Palette.withAlpha(palette.muted, 0x1E);
+            this.stroke = style.dpf(1f);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
+            fillPaint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            fillPaint.setShader(new LinearGradient(
+                    0f, stroke, 0f, Math.max(stroke + 1f, height - stroke),
+                    Palette.withAlpha(color, 0x38),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+            ));
         }
 
         void clear() {
@@ -153,21 +195,16 @@ public final class TelemetryView extends LinearLayout {
             invalidate();
         }
 
-        @Override protected void onDraw(Canvas canvas) {
+        @Override
+        protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float width = Math.max(1, getWidth() - 2 * stroke);
-            float height = Math.max(1, getHeight() - 2 * stroke);
+            float width = Math.max(1f, getWidth() - 2f * stroke);
+            float height = Math.max(1f, getHeight() - 2f * stroke);
+            float bottom = stroke + height;
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(stroke * .5f);
+            paint.setStrokeWidth(stroke * 0.5f);
             paint.setColor(guideColor);
-            for (int i = 0; i <= 4; i++) {
-                float x = stroke + width * i / 4f;
-                canvas.drawLine(x, stroke, x, stroke + height, paint);
-            }
-            for (int i = 0; i <= 2; i++) {
-                float y = stroke + height * i / 2f;
-                canvas.drawLine(stroke, y, stroke + width, y, paint);
-            }
+            canvas.drawLine(stroke, bottom, stroke + width, bottom, paint);
             double low = minimum, high = maximum;
             for (int i = 0; i < count; i++) {
                 int index = (next - count + i + CAPACITY) % CAPACITY;
@@ -176,33 +213,62 @@ public final class TelemetryView extends LinearLayout {
                 high = Math.max(high, values[index] * 1.05);
             }
             path.reset();
+            fillPath.reset();
             boolean connected = false;
             long previous = 0;
-            float lastX = 0, lastY = 0;
+            float segmentStartX = 0f;
+            float lastX = 0f, lastY = 0f;
             boolean hasPoint = false;
             for (int i = 0; i < count; i++) {
                 int index = (next - count + i + CAPACITY) % CAPACITY;
                 long age = now - times[index];
                 if (age < 0 || age > WINDOW_MS || !Double.isFinite(values[index])) {
+                    if (connected) {
+                        fillPath.lineTo(lastX, bottom);
+                        fillPath.lineTo(segmentStartX, bottom);
+                        fillPath.close();
+                    }
                     connected = false;
                     continue;
                 }
-                float x = stroke + width * (1 - (float) age / WINDOW_MS);
-                float y = stroke + height * (float) (1 - (values[index] - low) / Math.max(.01, high - low));
-                if (connected && times[index] - previous <= 6_000L) path.lineTo(x, y);
-                else path.moveTo(x, y);
+                float x = stroke + width * (1f - (float) age / WINDOW_MS);
+                float y = stroke + height * (float) (1d - (values[index] - low) / Math.max(0.01d, high - low));
+                if (connected && times[index] - previous <= 6_000L) {
+                    path.lineTo(x, y);
+                    fillPath.lineTo(x, y);
+                } else {
+                    if (connected) {
+                        fillPath.lineTo(lastX, bottom);
+                        fillPath.lineTo(segmentStartX, bottom);
+                        fillPath.close();
+                    }
+                    path.moveTo(x, y);
+                    fillPath.moveTo(x, y);
+                    segmentStartX = x;
+                }
                 connected = true;
                 previous = times[index];
                 lastX = x;
                 lastY = y;
                 hasPoint = true;
             }
-            paint.setStrokeWidth(stroke * 1.5f);
+            if (connected) {
+                fillPath.lineTo(lastX, bottom);
+                fillPath.lineTo(segmentStartX, bottom);
+                fillPath.close();
+            }
+            if (hasPoint) {
+                canvas.drawPath(fillPath, fillPaint);
+            }
+            paint.setStrokeWidth(stroke * 1.6f);
             paint.setColor(color);
             canvas.drawPath(path, paint);
             if (hasPoint && now - previous <= 6_000L) {
                 paint.setStyle(Paint.Style.FILL);
-                canvas.drawCircle(lastX, lastY, stroke * 1.5f, paint);
+                paint.setColor(haloColor);
+                canvas.drawCircle(lastX, lastY, stroke * 3.0f, paint);
+                paint.setColor(color);
+                canvas.drawCircle(lastX, lastY, stroke * 1.6f, paint);
             }
         }
     }

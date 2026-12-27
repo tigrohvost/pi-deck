@@ -66,7 +66,7 @@ def valid_benchmark_report() -> dict:
         "deviceId": "device_001",
         "modelId": "qwen3.5-2b",
         "modelSha256": "a" * 64,
-        "piVersion": "0.82.1",
+        "piVersion": "1.12.0",
         "llamaCppVersion": "b10092",
         "contextSize": 10_240,
         "samplingProfile": {

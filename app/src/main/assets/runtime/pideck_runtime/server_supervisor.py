@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -38,6 +39,7 @@ from .common import (
     utc_now,
 )
 from .model_store import (
+    TARKH_ID, TARKH_SHA256, TARKH_WINDOWS, tarkh_context, SERVER_FLAVOR_BUILDS,
     adaptive_thinking_enabled,
     load_catalog,
     model_by_id,
@@ -58,12 +60,7 @@ PI_MODELS = BASE / "pi" / "models.json"
 BRIDGE_PORT = 8787
 DEFAULT_SERVER_PORT = 8080
 EXTERNAL_OWNER = "android-native"
-EXTERNAL_RUNTIME_BUILDS = {
-    "stock": "b10092",
-    "nanbeige42": "nanbeige42-c6640a1",
-    "k2horizon": "k2horizon-35999d1-p2",
-    "prism": "prism-842b188",
-}
+EXTERNAL_RUNTIME_BUILDS = dict(SERVER_FLAVOR_BUILDS)
 API_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 CPU_SET_PATTERN = re.compile(r"^[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*$")
 MANAGED_SERVER_FLAGS = {
@@ -94,6 +91,7 @@ MANAGED_SERVER_FLAGS = {
     "--min-p",
     "--presence-penalty",
     "--api-key",
+    "--no-warmup",
     "--spec-type",
     "--spec-draft",
     "--spec-draft-n",
@@ -135,6 +133,7 @@ def effective_server_arguments(
         str(int(runtime["parallelSlots"])),
         "-t",
         str(max(2, min(8, int(threads)))),
+        "--no-warmup",
     ]
     if runtime["requiresJinja"]:
         arguments.append("--jinja")
@@ -209,11 +208,42 @@ def _request_json(url: str, api_key: str, timeout: float = 1.5) -> dict[str, Any
     return value
 
 
-def strict_health(port: int, model_id: str, api_key: str) -> dict[str, Any]:
-    health = _request_json(f"http://127.0.0.1:{port}/health", api_key)
-    if health.get("status") != "ok":
-        raise PiDeckError("HEALTH_NOT_READY", "llama-server is not ready")
-    models = _request_json(f"http://127.0.0.1:{port}/v1/models", api_key)
+def strict_health(port: int, model_id: str, api_key: str, context: int | None = None) -> dict[str, Any]:
+    if model_id == TARKH_ID:
+        if port != DEFAULT_SERVER_PORT or not API_KEY_PATTERN.fullmatch(api_key):
+            raise PiDeckError("INVALID_SERVER", "Invalid native Tarkh connection")
+        # Direct loopback only. Refuse redirects and require an auth challenge before sending the key.
+        for path, key, status in (("/health", "", 200), ("/v1/models", "", 401), ("/v1/models", api_key, 200)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+            try:
+                conn.request("GET", path, headers={"Authorization": f"Bearer {key}"} if key else {})
+                response = conn.getresponse()
+                if response.status != status:
+                    raise PiDeckError("HEALTH_HTTP", "Unexpected Tarkh health or authorization status")
+                if status == 401:
+                    continue
+                raw = response.read(262145)
+                body = json.loads(raw) if len(raw) <= 262144 else None
+                if not isinstance(body, dict):
+                    raise PiDeckError("HEALTH_MALFORMED", "Invalid Tarkh response")
+                if path == "/health" and (
+                    body.get("status") != "ok"
+                    or type(body.get("max_ctx")) is not int or body["max_ctx"] not in TARKH_WINDOWS
+                    or (context is not None and body["max_ctx"] != context)
+                    or body.get("engine_version") != EXTERNAL_RUNTIME_BUILDS["tarkh"].removeprefix("tarkh-")
+                ):
+                    raise PiDeckError("HEALTH_NOT_READY", "Pinned Tarkh engine is not ready")
+                if key:
+                    models = body
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                raise PiDeckError("HEALTH_UNREACHABLE", "Tarkh health check failed") from error
+            finally:
+                conn.close()
+    else:
+        health = _request_json(f"http://127.0.0.1:{port}/health", api_key)
+        if health.get("status") != "ok":
+            raise PiDeckError("HEALTH_NOT_READY", "llama-server is not ready")
+        models = _request_json(f"http://127.0.0.1:{port}/v1/models", api_key)
     data = models.get("data")
     if not isinstance(data, list):
         raise PiDeckError("HEALTH_MALFORMED", "Models payload has no data array")
@@ -252,7 +282,7 @@ def _write_pi_models(api_key: str, port: int, model: dict[str, Any]) -> None:
             "name": f"{model['title']} · PI//DECK {model['tier']}",
             "reasoning": model["runtime"]["reasoningMode"] == "on",
             "input": ["text"],
-            # Pi 0.82.1 subtracts a fixed 4096-token safety margin before
+            # Pi 1.12.0 subtracts a fixed 4096-token safety margin before
             # setting max_tokens. The virtual value cancels only that Pi
             # margin; llama-server still uses recommendedContext below.
             "contextWindow": pi_advertised_context_window(model),
@@ -296,17 +326,23 @@ def _wake_lock(enabled: bool) -> None:
     executable = PREFIX / "bin" / ("termux-wake-lock" if enabled else "termux-wake-unlock")
     if not executable.exists():
         return
-    try:
-        subprocess.run(
-            [str(executable)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=8,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    def _run() -> None:
+        try:
+            subprocess.run(
+                [str(executable)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not enabled:
+        # Unlocking is best-effort cleanup for legacy Termux servers; never block Android startup.
+        threading.Thread(target=_run, name="pideck-wake-unlock", daemon=True).start()
+        return
+    _run()
 
 
 def _legacy_arguments_recognized(arguments: list[str], port: int) -> bool:
@@ -461,6 +497,8 @@ def start_server(request: dict[str, Any]) -> dict[str, Any]:
         raise PiDeckError("INVALID_PORT", "Server port is outside the allowed range")
     model = model_by_id(model_id)
 
+    if model_id == TARKH_ID:
+        raise PiDeckError("NATIVE_RUNTIME_REQUIRED", "Tarkh is owned by the Android app")
     verification = verify_private(model_id)
     if verification["state"] != "READY":
         raise PiDeckError(
@@ -612,11 +650,14 @@ def start_server(request: dict[str, Any]) -> dict[str, Any]:
     raise PiDeckError("SERVER_TIMEOUT", "llama-server did not become ready before timeout")
 
 
-def adopt_external_server(request: dict[str, Any]) -> dict[str, Any]:
+def adopt_external_server(request: dict[str, Any], peer: dict[str, Any] | None = None) -> dict[str, Any]:
     """Registers the app-owned foreground server as Pi's exact loopback provider."""
     operation_id = require_uuid4(request)
     model_id = require_string(request, "modelId", 128)
-    model = model_by_id(model_id)
+    model = model_by_id(model_id, request)
+    context = tarkh_context(request)
+    if peer is not None and (peer.get("modelId") != model_id or tarkh_context(peer) != context):
+        raise PiDeckError("INVALID_CONTEXT", "Server and bridge profiles differ")
     if request.get("owner") != EXTERNAL_OWNER:
         raise PiDeckError("INVALID_OWNER", "External server owner is not allowlisted")
     server_flavor = model["runtime"]["serverFlavor"]
@@ -648,7 +689,7 @@ def adopt_external_server(request: dict[str, Any]) -> dict[str, Any]:
         raise PiDeckError("INVALID_CPU_PROFILE", "External CPU affinity is invalid")
 
     # Health is the authority. A caller cannot create READY state from a PID or self-report.
-    strict_health(port, model_id, api_key)
+    strict_health(port, model_id, api_key, context)
     atomic_write_bytes(SERVER_API_KEY, api_key.encode("ascii"), 0o600)
     _write_pi_models(api_key, port, model)
     SERVER_METADATA.unlink(missing_ok=True)
@@ -669,14 +710,12 @@ def adopt_external_server(request: dict[str, Any]) -> dict[str, Any]:
         "batchCpuSet": batch_cpu_set,
         "updatedAt": utc_now(),
     }
+    if context is not None:
+        status["tarkhContext"] = context
     atomic_write_json(SERVER_STATUS, status)
     _wake_lock(False)
     return {
-        "state": "READY",
-        "owner": EXTERNAL_OWNER,
-        "modelId": model_id,
-        "modelSha256": model["artifact"]["sha256"],
-        "port": port,
+        **{k: status[k] for k in ("state", "owner", "modelId", "modelSha256", "port", "tarkhContext") if k in status},
         "profile": {
             "decodeThreads": decode_threads,
             "batchThreads": batch_threads,
@@ -694,6 +733,8 @@ def server_daemon(config_path: Path) -> int:
     port = int(config["port"])
     threads = int(config["threads"])
     model = model_by_id(model_id)
+    if model_id == TARKH_ID:
+        raise PiDeckError("NATIVE_RUNTIME_REQUIRED", "Tarkh is owned by the Android app")
     verification = verify_private(model_id)
     if verification["state"] != "READY":
         atomic_write_json(
@@ -909,13 +950,20 @@ def read_server_status() -> dict[str, Any]:
     except PiDeckError:
         return {"schemaVersion": 1, "state": "UNKNOWN"}
     if status.get("state") == "READY":
+        if status.get("modelId") == TARKH_ID and (
+            status.get("owner") != EXTERNAL_OWNER
+            or status.get("runtimeBuild") != EXTERNAL_RUNTIME_BUILDS["tarkh"]
+            or status.get("modelSha256") != TARKH_SHA256
+            or type(status.get("tarkhContext")) is not int
+        ):
+            return {**status, "state": "CRASHED"}
         if status.get("owner") == EXTERNAL_OWNER:
             try:
                 key = SERVER_API_KEY.read_text(encoding="ascii").strip()
                 strict_health(
                     int(status.get("port", DEFAULT_SERVER_PORT)),
                     str(status.get("modelId", "")),
-                    key,
+                    key, tarkh_context(status),
                 )
             except (OSError, TypeError, ValueError, PiDeckError):
                 return {**status, "state": "CRASHED"}

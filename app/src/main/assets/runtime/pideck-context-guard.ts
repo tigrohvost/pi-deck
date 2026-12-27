@@ -17,14 +17,26 @@ import {
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const MAX_CONTEXT_BYTES = 12 * 1024;
-const MAX_CONTEXT_LINES = 400;
-const HEAD_BYTES = 8 * 1024;
-const TAIL_BYTES = 3 * 1024;
+const DEFAULT_MAX_CONTEXT_BYTES = 12 * 1024;
+const DEFAULT_MAX_CONTEXT_LINES = 400;
 const RETAINED_RESULTS = 48;
 const PRUNE_MIN_SAVED_BYTES = 4 * 1024;
 const PRUNE_MAX_RESULTS = 24;
 const NO_MATCH_MIN_AGE_MESSAGES = 6;
+const MUTATING_TOOLS = new Set([
+	"pideck_edit_text",
+	"pideck_replace_lines",
+	"edit",
+	"write",
+	"pideck_edit",
+	"pideck_write",
+]);
+const PRUNABLE_ERROR_TOOLS = new Set([
+	"read",
+	"code_nav",
+	"pideck_edit_text",
+	"pideck_replace_lines",
+]);
 /**
  * Pruning rewrites an old prefix, which costs one full re-prefill of the conversation on a
  * recurrent model. That only pays off when the window is actually filling up.
@@ -33,8 +45,65 @@ const PRUNE_PRESSURE_RATIO = 0.7;
 /** Conservative bytes-per-token for mixed Cyrillic/code text when Pi has no usage yet. */
 const ESTIMATED_BYTES_PER_TOKEN = 3;
 
-function utf8Slice(value: string, start: number, end?: number): string {
-	return Buffer.from(value, "utf8").subarray(start, end).toString("utf8");
+export type ContextLimits = {
+	maxBytes: number;
+	maxLines: number;
+	headBytes: number;
+	tailBytes: number;
+	headLines: number;
+	tailLines: number;
+};
+
+/** Scales tool-result budget to the active model's context window so 4k models never overflow. */
+export function contextLimitsForWindow(contextWindow?: number): ContextLimits {
+	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+		if (contextWindow <= 4096) {
+			return {
+				maxBytes: 4 * 1024,
+				maxLines: 150,
+				headBytes: 2560,
+				tailBytes: 1024,
+				headLines: 110,
+				tailLines: 30,
+			};
+		}
+		if (contextWindow <= 8192) {
+			return {
+				maxBytes: 8 * 1024,
+				maxLines: 280,
+				headBytes: 5632,
+				tailBytes: 2048,
+				headLines: 210,
+				tailLines: 50,
+			};
+		}
+	}
+	return {
+		maxBytes: DEFAULT_MAX_CONTEXT_BYTES,
+		maxLines: DEFAULT_MAX_CONTEXT_LINES,
+		headBytes: 8 * 1024,
+		tailBytes: 3 * 1024,
+		headLines: 300,
+		tailLines: 60,
+	};
+}
+
+/** Codepoint-safe UTF-8 head slice (never splits a multi-byte character into U+FFFD). */
+export function utf8Head(value: string, maxBytes: number): string {
+	const buf = Buffer.from(value, "utf8");
+	if (buf.length <= maxBytes) return value;
+	let end = Math.max(0, maxBytes);
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+	return buf.subarray(0, end).toString("utf8");
+}
+
+/** Codepoint-safe UTF-8 tail slice (never splits a multi-byte character into U+FFFD). */
+export function utf8Tail(value: string, maxBytes: number): string {
+	const buf = Buffer.from(value, "utf8");
+	if (buf.length <= maxBytes) return value;
+	let start = Math.max(0, buf.length - maxBytes);
+	while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+	return buf.subarray(start).toString("utf8");
 }
 
 function privateResultPath(toolCallId: string, text: string): string | undefined {
@@ -67,20 +136,21 @@ function privateResultPath(toolCallId: string, text: string): string | undefined
 	}
 }
 
-function compactText(value: string): string {
+function compactText(value: string, limits: ContextLimits): string {
 	const lines = value.split("\n");
-	const lineBounded = lines.length > MAX_CONTEXT_LINES
+	const lineBounded = lines.length > limits.maxLines
 		? [
-			...lines.slice(0, 300),
-			`[... ${lines.length - 360} строк пропущено ...]`,
-			...lines.slice(-60),
+			...lines.slice(0, limits.headLines),
+			`[... ${lines.length - limits.headLines - limits.tailLines} строк пропущено ...]`,
+			...lines.slice(-limits.tailLines),
 		].join("\n")
 		: value;
-	if (Buffer.byteLength(lineBounded, "utf8") <= MAX_CONTEXT_BYTES) return lineBounded;
 	const bytes = Buffer.byteLength(lineBounded, "utf8");
-	return `${utf8Slice(lineBounded, 0, HEAD_BYTES)}\n`
-		+ `[... ${bytes - HEAD_BYTES - TAIL_BYTES} байт пропущено ...]\n`
-		+ utf8Slice(lineBounded, Math.max(0, bytes - TAIL_BYTES));
+	if (bytes <= limits.maxBytes) return lineBounded;
+	const head = utf8Head(lineBounded, limits.headBytes);
+	const tail = utf8Tail(lineBounded, limits.tailBytes);
+	const omitted = Math.max(0, bytes - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8"));
+	return `${head}\n[... ${omitted} байт пропущено ...]\n${tail}`;
 }
 
 type UnknownRecord = Record<string, unknown>;
@@ -102,13 +172,19 @@ function textContent(value: unknown): string | undefined {
 	return parts.join("\n");
 }
 
+function normalizedPath(input: UnknownRecord): string | undefined {
+	const raw = typeof input.path === "string" ? input.path.trim() : "";
+	if (!raw) return undefined;
+	return raw.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
 function normalizedToolKey(name: string, input: UnknownRecord): string | undefined {
 	if (name === "read") {
-		const path = typeof input.path === "string" ? input.path.trim() : "";
+		const path = normalizedPath(input);
 		if (!path) return undefined;
 		return JSON.stringify([
 			"read",
-			path.replace(/\\/g, "/"),
+			path,
 			input.offset ?? null,
 			input.limit ?? null,
 		]);
@@ -123,13 +199,18 @@ function normalizedToolKey(name: string, input: UnknownRecord): string | undefin
 }
 
 /**
- * Replaces only provider-facing copies of superseded reads and old no-match searches. Durable
+ * Replaces only provider-facing copies of superseded reads (identical reads or reads
+ * superseded after an intervening edit of the same file) and old no-match searches. Durable
  * session history and private oversized-result files remain unchanged. The transformation is
  * deterministic: when it rewrites an old prefix, pideck-local-cache observes that exact change
  * later in the request pipeline and disables recurrent-state reuse for that one request.
  */
 export function pruneSupersededContext(messages: readonly unknown[]): unknown[] {
-	const calls = new Map<string, { name: string; input: UnknownRecord; key?: string }>();
+	return applyPruning(messages, pruningMarkers(messages));
+}
+
+function pruningMarkers(messages: readonly unknown[]): Map<number, string> | undefined {
+	const calls = new Map<string, { name: string; input: UnknownRecord; key?: string; path?: string }>();
 	for (const message of messages) {
 		const candidate = record(message);
 		if (candidate?.role !== "assistant" || !Array.isArray(candidate.content)) continue;
@@ -147,21 +228,32 @@ export function pruneSupersededContext(messages: readonly unknown[]): unknown[] 
 				name: call.name,
 				input,
 				key: normalizedToolKey(call.name, input),
+				path: normalizedPath(input),
 			});
 		}
 	}
 
 	const lastSuccessful = new Map<string, { index: number; text: string }>();
+	const lastEditedAt = new Map<string, number>();
+	const lastTestRunAt = new Map<string, number>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = record(messages[index]);
 		if (
 			message?.role !== "toolResult"
-			|| message.isError === true
 			|| typeof message.toolCallId !== "string"
 		) {
 			continue;
 		}
-		const key = calls.get(message.toolCallId)?.key;
+		const call = calls.get(message.toolCallId);
+		if (call === undefined) continue;
+		if (call.name === "run_tests") {
+			lastTestRunAt.set(call.path ?? ".", index);
+		}
+		if (message.isError === true) continue;
+		if (MUTATING_TOOLS.has(call.name) && call.path !== undefined) {
+			lastEditedAt.set(call.path, index);
+		}
+		const key = call.key;
 		const text = textContent(message.content);
 		if (key !== undefined && text !== undefined) lastSuccessful.set(key, { index, text });
 	}
@@ -172,7 +264,6 @@ export function pruneSupersededContext(messages: readonly unknown[]): unknown[] 
 		const message = record(messages[index]);
 		if (
 			message?.role !== "toolResult"
-			|| message.isError === true
 			|| typeof message.toolCallId !== "string"
 		) {
 			continue;
@@ -182,21 +273,44 @@ export function pruneSupersededContext(messages: readonly unknown[]): unknown[] 
 		const text = textContent(message.content);
 		if (text === undefined) continue;
 		let marker: string | undefined;
-		const latest = call.key === undefined ? undefined : lastSuccessful.get(call.key);
-		if (latest !== undefined && latest.index > index && latest.text === text) {
-			marker = call.name === "read"
-				? "[PI//DECK pruned: superseded by the later identical read result.]"
-				: "[PI//DECK pruned: superseded by the later identical navigation result.]";
-		} else if (
-			call.name === "code_nav"
-			&& index <= messages.length - NO_MATCH_MIN_AGE_MESSAGES
-			&& record(message.details)?.schemaVersion === 1
-			&& record(message.details)?.status === "complete"
-			&& record(message.details)?.truncated === false
-			&& record(message.details)?.fileCandidates === 0
-			&& record(message.details)?.textMatches === 0
-		) {
-			marker = "[PI//DECK pruned: old bounded search returned no matches.]";
+		if (message.isError === true) {
+			if (
+				PRUNABLE_ERROR_TOOLS.has(call.name)
+				&& index <= messages.length - NO_MATCH_MIN_AGE_MESSAGES
+			) {
+				marker = "[PI//DECK pruned: old resolved tool error output.]";
+			}
+		} else {
+			const latest = call.key === undefined ? undefined : lastSuccessful.get(call.key);
+			if (latest !== undefined && latest.index > index && latest.text === text) {
+				marker = call.name === "read"
+					? "[PI//DECK pruned: superseded by the later identical read result.]"
+					: "[PI//DECK pruned: superseded by the later identical navigation result.]";
+			} else if (
+				call.name === "read"
+				&& call.path !== undefined
+				&& latest !== undefined
+				&& latest.index > index
+				&& (lastEditedAt.get(call.path) ?? -1) > index
+				&& (lastEditedAt.get(call.path) ?? -1) < latest.index
+			) {
+				marker = "[PI//DECK pruned: pre-edit read superseded by post-edit read result.]";
+			} else if (
+				call.name === "run_tests"
+				&& (lastTestRunAt.get(call.path ?? ".") ?? -1) > index
+			) {
+				marker = "[PI//DECK pruned: older run_tests output superseded by a newer test run.]";
+			} else if (
+				call.name === "code_nav"
+				&& index <= messages.length - NO_MATCH_MIN_AGE_MESSAGES
+				&& record(message.details)?.schemaVersion === 1
+				&& record(message.details)?.status === "complete"
+				&& record(message.details)?.truncated === false
+				&& record(message.details)?.fileCandidates === 0
+				&& record(message.details)?.textMatches === 0
+			) {
+				marker = "[PI//DECK pruned: old bounded search returned no matches.]";
+			}
 		}
 		if (marker === undefined) continue;
 		const saved = Buffer.byteLength(text, "utf8") - Buffer.byteLength(marker, "utf8");
@@ -204,9 +318,13 @@ export function pruneSupersededContext(messages: readonly unknown[]): unknown[] 
 	}
 	const selected = candidates.slice(0, PRUNE_MAX_RESULTS);
 	if (selected.reduce((total, item) => total + item.saved, 0) < PRUNE_MIN_SAVED_BYTES) {
-		return messages as unknown[];
+		return undefined;
 	}
-	const replacements = new Map(selected.map((item) => [item.index, item.marker]));
+	return new Map(selected.map((item) => [item.index, item.marker]));
+}
+
+function applyPruning(messages: readonly unknown[], replacements?: Map<number, string>): unknown[] {
+	if (!replacements) return messages as unknown[];
 	return messages.map((message, index) => {
 		const marker = replacements.get(index);
 		if (marker === undefined) return message;
@@ -237,42 +355,101 @@ export function underContextPressure(usage: ContextPressureUsage, messages: read
 	return tokens >= window * PRUNE_PRESSURE_RATIO;
 }
 
+function prefixDigest(messages: readonly unknown[]): string | undefined {
+	try {
+		return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
 export default function (pi: ExtensionAPI) {
-	pi.on("context", (event, context) => {
+	// Pi's virtual context includes its safety margin. Never expand a smaller reported window.
+	const raw = process.env.PIDECK_REAL_CONTEXT_WINDOW ?? "";
+	const realWindow = /^[1-9]\d*$/u.test(raw) ? Number(raw) : NaN;
+	function guardUsage(context?: { getContextUsage?(): ContextPressureUsage }): ContextPressureUsage {
 		let usage: ContextPressureUsage;
 		try {
 			usage = context?.getContextUsage?.();
 		} catch {
 			usage = undefined;
 		}
-		if (!underContextPressure(usage, event.messages)) return undefined;
-		const messages = pruneSupersededContext(event.messages);
-		return messages === event.messages
-			? undefined
-			: { messages: messages as typeof event.messages };
+		if (!Number.isSafeInteger(realWindow) || realWindow < 512) return usage;
+		if (usage && usage.contextWindow > 0 && usage.contextWindow <= realWindow) return usage;
+		return { tokens: usage?.tokens ?? null, contextWindow: realWindow };
+	}
+
+	// Parallel tool calls can report the same pre-result usage until the next provider round.
+	let remaining = Infinity;
+	let pruned: { count: number; digest: string; markers: Map<number, string> } | undefined;
+	pi.on("session_start", () => {
+		pruned = undefined;
+	});
+	pi.on("context", (event, context) => {
+		remaining = Infinity;
+		const usage = guardUsage(context);
+		let markers: Map<number, string> | undefined;
+		if (underContextPressure(usage, event.messages)) {
+			markers = pruningMarkers(event.messages);
+			const digest = markers && prefixDigest(event.messages);
+			pruned = markers && digest ? { count: event.messages.length, digest, markers } : undefined;
+		} else if (pruned) {
+			if (event.messages.length < pruned.count
+				|| prefixDigest(event.messages.slice(0, pruned.count)) !== pruned.digest) {
+				pruned = undefined;
+				return undefined;
+			}
+			markers = pruned.markers;
+		}
+		if (!markers) return undefined;
+		return { messages: applyPruning(event.messages, markers) as typeof event.messages };
 	});
 
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, context) => {
+		const usage = guardUsage(context);
+		const window = usage?.contextWindow;
+		const limits = contextLimitsForWindow(window);
+		const tarkh = process.env.PIDECK_MODEL_SHA256 ===
+			"40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993";
+		if (tarkh) {
+			const used = usage?.tokens;
+			// Reserve answer + framing. One UTF-8 byte per free token bounds dense JSON too.
+			const known = Number.isSafeInteger(realWindow) && realWindow >= 512
+				&& window !== undefined && typeof used === "number" && Number.isSafeInteger(used) && used >= 0;
+			if (known) remaining = Math.min(remaining, Math.max(0, window - used - 768 - 256));
+			limits.maxBytes = Math.min(remaining, known && window >= 8192 ? 3072 : 1536);
+		}
 		const text = event.content
 			.filter((part) => part.type === "text")
 			.map((part) => part.type === "text" ? part.text : "")
 			.join("\n");
 		if (
-			Buffer.byteLength(text, "utf8") <= MAX_CONTEXT_BYTES
-			&& text.split("\n").length <= MAX_CONTEXT_LINES
+			Buffer.byteLength(text, "utf8") <= limits.maxBytes
+			&& text.split("\n").length <= limits.maxLines
 		) {
+			if (tarkh) remaining -= Buffer.byteLength(text);
 			return;
 		}
 
 		const fullPath = privateResultPath(event.toolCallId, text);
-		const notice = fullPath
+		let notice = fullPath
 			? `\n\n[PI//DECK сократил большой вывод. Полная версия: ${fullPath}. `
 				+ "Читайте её узким диапазоном только при необходимости.]"
 			: "\n\n[PI//DECK сократил большой вывод. Повторите запрос с более узким диапазоном.]";
+		if (tarkh) {
+			if (Buffer.byteLength(notice) > limits.maxBytes) notice = fullPath ? `\n[PI//DECK … ${fullPath}]` : "…";
+			if (Buffer.byteLength(notice) > limits.maxBytes) notice = utf8Head("…", limits.maxBytes);
+			limits.maxBytes -= Buffer.byteLength(notice);
+			const body = Math.max(0, limits.maxBytes - 64);
+			limits.tailBytes = Math.floor(body * 2 / 7);
+			limits.headBytes = body - limits.tailBytes;
+		}
+		const visible = (tarkh && limits.maxBytes < 64 ? "" : compactText(text, limits)) + notice;
+		if (tarkh) remaining -= Buffer.byteLength(visible);
 		const images = event.content.filter((part) => part.type !== "text");
 		return {
 			content: [
-				{ type: "text", text: compactText(text) + notice },
+				{ type: "text", text: visible },
 				...images,
 			],
 		};

@@ -17,7 +17,7 @@
 - The idle timer must never kill an active operation: any `ACTION_INFERENCE_ACTIVE` or `ACTION_START` cancels it, and the fire path re-checks state before stopping.
 - UI copy in Russian and English through the existing `t(ru, en)` helper; CORE controls follow the `segments(...)` pattern of `CoreRootView.java:200-248`.
 - Settings keys are versioned with `_v1` like every key in `DeckPreferences.java:21-41`.
-- Device of record: SM-S918B over adb (serial `R5CW11HGLVV`), release-adb-signed installs use the local debug keystore recipe recorded in this repo's `dist/` naming.
+- Device of record: SM-S918B over adb (serial `DEVICE_SERIAL`), release-adb-signed installs use the local debug keystore recipe recorded in this repo's `dist/` naming.
 - Commit style: lowercase conventional, behavior-describing. `git add` only files each task names.
 - Work on a feature branch (e.g. `perf/stage4-resource-policy`) in an isolated worktree.
 

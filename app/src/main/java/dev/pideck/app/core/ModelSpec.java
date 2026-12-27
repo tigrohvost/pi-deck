@@ -25,7 +25,7 @@ public final class ModelSpec {
     private static final Set<String> STATUSES = Set.of(
             "DEFAULT", "SUPPORTED", "CANDIDATE", "EXPERIMENTAL", "DEPRECATED", "BLOCKED"
     );
-    private static final Set<String> SERVER_FLAVORS = Set.of("stock", "nanbeige42", "k2horizon", "prism");
+    private static final Set<String> SERVER_FLAVORS = Set.of("stock", "nanbeige42", "k2horizon", "prism", "tarkh");
     // LicenseRef-LFM-Open-1.0: LFM Open License v1.0, reviewed 2026-08-07 — Apache-2.0-derived,
     // full use below a $10M annual-revenue threshold; see docs/model-admission.md.
     private static final Set<String> LICENSES =
@@ -36,7 +36,7 @@ public final class ModelSpec {
             "-tb", "--threads-batch", "-Cr", "--cpu-range", "--cpu-strict",
             "-Crb", "--cpu-range-batch", "--cpu-strict-batch",
             "--jinja", "--reasoning", "--temp", "--top-p", "--top-k",
-            "--min-p", "--presence-penalty", "--api-key",
+            "--min-p", "--presence-penalty", "--api-key", "--no-warmup",
             "--spec-type", "--spec-draft", "--spec-draft-n",
             "--spec-draft-n-min", "--spec-draft-n-max",
             "--spec-ngram-mod-n-max", "--spec-ngram-mod-n-min",
@@ -203,7 +203,7 @@ public final class ModelSpec {
         JSONObject artifact = value.getJSONObject("artifact");
         requireKeys(artifact, Set.of("file", "bytes", "sha256"));
         String file = required(artifact, "file");
-        if (!ARTIFACT.matcher(file).matches()) {
+        if (!ARTIFACT.matcher(file).matches() && !TarkhFiles.MODEL.equals(file)) {
             throw new JSONException("Artifact must be a safe GGUF basename");
         }
         String repository = required(source, "repository");
@@ -227,11 +227,26 @@ public final class ModelSpec {
             throw new JSONException("Unsupported native server flavor: " + serverFlavor);
         }
         String minimumLlamaCppVersion = required(runtime, "minimumLlamaCppVersion");
+        if (TarkhFiles.ID.equals(id) != "tarkh".equals(serverFlavor)
+                || TarkhFiles.MODEL.equals(file) != "tarkh".equals(serverFlavor)) {
+            throw new JSONException("Tarkh engine, id and filename must match");
+        }
+        if ("tarkh".equals(serverFlavor) && (!TarkhFiles.MODEL_SHA.equals(sha256)
+                || bytes != TarkhFiles.WEIGHTS || !"CANDIDATE".equals(status)
+                || runtime.getInt("recommendedContext") != TarkhFiles.DEFAULT_CONTEXT
+                || runtime.getInt("maximumTestedContext") != TarkhFiles.MAX_CONTEXT
+                || runtime.getInt("parallelSlots") != 1 || runtime.getBoolean("requiresJinja")
+                || !"off".equals(runtime.getString("reasoningMode"))
+                || !"off".equals(runtime.getJSONObject("speculative").getString("mode"))
+                || runtime.getJSONArray("serverArgs").length() != 0)) {
+            throw new JSONException("Unreviewed Tarkh profile");
+        }
         String expectedRuntimeBuild = switch (serverFlavor) {
+            case "tarkh" -> TarkhRuntime.BUILD;
             case "nanbeige42" -> "nanbeige42-c6640a1";
             case "k2horizon" -> "k2horizon-35999d1-p2";
             case "prism" -> "prism-842b188";
-            default -> "b10092";
+            default -> "b13159";
         };
         if (!expectedRuntimeBuild.equals(minimumLlamaCppVersion)) {
             throw new JSONException("Native server flavor and minimum runtime disagree");
@@ -346,13 +361,33 @@ public final class ModelSpec {
         );
     }
 
+    /** Derive a launch profile without changing the pinned catalog or a running generation. */
+    ModelSpec withTarkhContext(int context) {
+        if (!isTarkh() || context == recommendedContext) return this;
+        if (!TarkhFiles.supportsContext(context) || context > maximumTestedContext) {
+            throw new IllegalArgumentException("Unsupported Qwen4 context");
+        }
+        return new ModelSpec(id, title, tier, status, note, licenseSpdx, licenseUrl, repo,
+                revision, provenance, fileName, bytes, sha256, serverFlavor, minimumLlamaCppVersion,
+                context, maximumTestedContext, parallelSlots, requiresJinja, serverArgs, chatTemplateMode,
+                reasoningMode, speculativeMode, speculativeDraftMax, temperature, topP, topK,
+                minP, presencePenalty, toolProtocol, piProfile, maxTokens, minimumAvailableMiB, measuredPeakRssMiB);
+    }
+
+    public boolean matchesRuntime(JSONObject state) {
+        return state != null && id.equals(state.optString("modelId"))
+                && (!isTarkh() || state.optInt("tarkhContext", -1) == recommendedContext);
+    }
+
+    public boolean isTarkh() { return "tarkh".equals(serverFlavor); }
+
     public String downloadUrl() {
         return "https://huggingface.co/" + repo + "/resolve/" + revision + "/"
                 + fileName + "?download=true";
     }
 
     public String humanSize() {
-        return humanBytes(bytes);
+        return humanBytes(isTarkh() ? TarkhFiles.TOTAL : bytes);
     }
 
     /** Returns the only packaged executable this catalog entry may launch. */
@@ -366,6 +401,8 @@ public final class ModelSpec {
                 return "libpideck_k2horizon_server.so";
             case "prism":
                 return "libpideck_prism_server.so";
+            case "tarkh":
+                return TarkhRuntime.LIBRARY;
             default:
                 throw new IllegalStateException("Unsupported native server flavor: " + serverFlavor);
         }
@@ -375,13 +412,15 @@ public final class ModelSpec {
     public String nativeRuntimeBuild() {
         switch (serverFlavor) {
             case "stock":
-                return "b10092";
+                return "b13159";
             case "nanbeige42":
                 return "nanbeige42-c6640a1";
             case "k2horizon":
                 return "k2horizon-35999d1-p2";
             case "prism":
                 return "prism-842b188";
+            case "tarkh":
+                return TarkhRuntime.BUILD;
             default:
                 throw new IllegalStateException("Unsupported native server flavor: " + serverFlavor);
         }
@@ -456,7 +495,7 @@ public final class ModelSpec {
 
     /** Exact prefix restore: stock device evidence and Bonsai 4B/9B host integration checks. */
     public boolean supportsSlotSnapshots() {
-        if ("stock".equals(serverFlavor) && "b10092".equals(nativeRuntimeBuild())) return true;
+        if ("stock".equals(serverFlavor) && "b13159".equals(nativeRuntimeBuild())) return true;
         if (!"prism".equals(serverFlavor) || !"prism-842b188".equals(nativeRuntimeBuild())
                 || recommendedContext != 4096) return false;
         // Mirrors model_store.slot_snapshots(); untested Prism models keep their existing path.
@@ -474,6 +513,7 @@ public final class ModelSpec {
             int port,
             String apiKey
     ) {
+        if (isTarkh()) throw new IllegalStateException("Use the managed Tarkh engine");
         ArrayList<String> args = new ArrayList<>();
         Collections.addAll(
                 args,
@@ -483,7 +523,8 @@ public final class ModelSpec {
                 "--port", Integer.toString(port),
                 "-c", Integer.toString(recommendedContext),
                 "-np", Integer.toString(parallelSlots),
-                "-t", Integer.toString(Math.max(2, Math.min(8, threads)))
+                "-t", Integer.toString(Math.max(2, Math.min(8, threads))),
+                "--no-warmup"
         );
         if (profile != null) {
             Collections.addAll(

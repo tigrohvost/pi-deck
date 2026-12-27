@@ -5,20 +5,29 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.drawable.RippleDrawable;
+import android.os.Bundle;
+import android.os.Parcelable;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.LinearLayout;
 import android.widget.ImageButton;
-import dev.pideck.app.R;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
+import java.util.Locale;
 
+import dev.pideck.app.R;
 import dev.pideck.app.core.AgentMode;
 import dev.pideck.app.core.IdleShutdown;
+import dev.pideck.app.core.TarkhFiles;
 import dev.pideck.app.core.UiLanguage;
 
 /**
@@ -37,6 +46,7 @@ public final class CoreRootView extends ScrollView {
         public final String state;
         public final int stateColor;
         public final boolean selected;
+        public final boolean recommended;
         /** False when the phone cannot run the profile; details remain accessible. */
         public final boolean available;
         /** −1 when no download, verification or installation is running. */
@@ -61,11 +71,33 @@ public final class CoreRootView extends ScrollView {
                 Runnable secondary,
                 Runnable details
         ) {
+            this(
+                    title, meta, state, stateColor, selected, false, available,
+                    progressPercent, actionLabel, action, secondaryLabel, secondary, details
+            );
+        }
+
+        public ModelRow(
+                String title,
+                String meta,
+                String state,
+                int stateColor,
+                boolean selected,
+                boolean recommended,
+                boolean available,
+                int progressPercent,
+                String actionLabel,
+                Runnable action,
+                String secondaryLabel,
+                Runnable secondary,
+                Runnable details
+        ) {
             this.title = title;
             this.meta = meta;
             this.state = state;
             this.stateColor = stateColor;
             this.selected = selected;
+            this.recommended = recommended;
             this.available = available;
             this.progressPercent = progressPercent;
             this.actionLabel = actionLabel;
@@ -123,6 +155,7 @@ public final class CoreRootView extends ScrollView {
         public boolean autostartCore = false;
         public long coreIdleTimeoutMinutes = IdleShutdown.DEFAULT_TIMEOUT;
         public boolean thermalPacing = false;
+        public int tarkhContext;
         public boolean smartCompaction = true;
         /** Mirror of the checkbox on the consent screen. */
         public boolean askBeforeOverwrite = true;
@@ -145,6 +178,8 @@ public final class CoreRootView extends ScrollView {
 
         void onThermalPacingChanged(boolean enabled);
 
+        void onTarkhContextChanged(int tokens);
+
         void onSmartCompactionChanged(boolean enabled);
 
         void onLanguageChosen(UiLanguage language);
@@ -155,6 +190,10 @@ public final class CoreRootView extends ScrollView {
     private final LinearLayout column;
     private final UiLanguage language;
     private String lastSignature = "";
+    private final Set<String> open = new HashSet<>();
+    private State current;
+    private String selectedTitle;
+    private boolean initialized;
 
     public CoreRootView(
             Context context,
@@ -166,225 +205,307 @@ public final class CoreRootView extends ScrollView {
         this.style = style;
         this.listener = listener;
         this.language = language == null ? UiLanguage.RUSSIAN : language;
-        setVerticalScrollBarEnabled(false);
+        // Stable across Activity recreation when applying a new font, language or theme.
+        setId(android.R.id.list);
+        setVerticalScrollBarEnabled(true);
         setClipToPadding(false);
         column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(style.dp(22), style.dp(18), style.dp(22), style.dp(26));
+        column.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(24));
         addView(column, new LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ));
     }
 
+    @Override
+    protected Parcelable onSaveInstanceState() {
+        Bundle state = new Bundle();
+        state.putParcelable("scroll", super.onSaveInstanceState());
+        state.putStringArrayList("groups", new ArrayList<>(open));
+        return state;
+    }
+
+    @Override
+    protected void onRestoreInstanceState(Parcelable saved) {
+        if (!(saved instanceof Bundle bundle)) {
+            super.onRestoreInstanceState(saved);
+            return;
+        }
+        open.clear();
+        List<String> groups = bundle.getStringArrayList("groups");
+        if (groups != null) open.addAll(groups);
+        initialized = true;
+        if (current != null) {
+            lastSignature = "";
+            render(current);
+        }
+        super.onRestoreInstanceState(bundle.getParcelable("scroll"));
+    }
+
     public void render(State state) {
+        current = state;
         String signature = signature(state);
         if (signature.equals(lastSignature)) return;
         lastSignature = signature;
-        int previousScroll = getScrollY();
-        column.removeAllViews();
-        column.addView(style.screenTitle(t("Ядро", "Core")));
 
-        section(t("Модель", "Model"));
+        ModelRow selected = null;
+        ArrayList<ModelRow> others = new ArrayList<>();
         for (ModelRow model : state.models) {
-            column.addView(modelRow(model));
+            if (model.selected && selected == null) selected = model;
+            else others.add(model);
+        }
+        String nextTitle = selected == null ? "" : selected.title;
+        boolean switched = selectedTitle != null && !selectedTitle.equals(nextTitle);
+        selectedTitle = nextTitle;
+        if (switched) open.remove("models");
+        if ((!initialized || switched) && (selected == null || !selected.available)) open.add("models");
+        initialized = true;
+
+        column.removeAllViews();
+        TextView title = style.screenTitle(t("Ядро", "Core"));
+        heading(title);
+        column.addView(title, matchWidth());
+        LinearLayout modelCard = card();
+        if (selected != null) modelCard.addView(modelRow(selected, state.onStopCore), matchWidth());
+        if (!others.isEmpty()) {
+            StringBuilder alerts = new StringBuilder();
+            for (ModelRow other : others) {
+                if (other.progressPercent >= 0 || other.stateColor == style.palette.errorText
+                        || other.stateColor == style.palette.warn
+                        || other.stateColor == style.palette.accent) {
+                    if (alerts.length() > 0) alerts.append("\n");
+                    alerts.append(other.title).append(" · ").append(other.state);
+                }
+            }
+            if (selected != null) modelCard.addView(hairline(), hairlineLp());
+            String label = selected == null ? t("Выберите модель", "Choose a model")
+                    : t("Другие модели", "Other models") + " (" + others.size() + ")";
+            disclosure(modelCard, "models", label, alerts.toString(), list -> {
+                for (ModelRow row : others) {
+                    if (list.getChildCount() > 0) list.addView(hairline(), hairlineLp());
+                    list.addView(modelRow(row, null), matchWidth());
+                }
+            });
+        }
+        LinearLayout modeCard = card();
+        addSettingBlock(modeCard, true, t("Режим работы", "Mode"),
+                state.agentMode == AgentMode.AGENT
+                        ? t("Работа с файлами и инструментами по профилю доступа.",
+                            "Uses files and tools according to the access profile.")
+                        : t("Ответы без вызова инструментов.", "Answers without tools."),
+                segments(new String[]{t("Чат", "Chat"), t("Агент", "Agent")},
+                        new AgentMode[]{AgentMode.CHAT, AgentMode.AGENT}, state.agentMode,
+                        value -> listener.onAgentModeChosen((AgentMode) value)));
+        if (state.tarkhContext > 0) {
+            addSettingBlock(
+                    modeCard, false, t("Контекст Qwen4", "Qwen4 context"),
+                    t("Смена окна перезапустит работающее ядро.",
+                            "Changing the window restarts a running core."),
+                    segments(TarkhFiles.CONTEXTS.stream().map(n -> n / 1024 + "K").toArray(String[]::new),
+                            TarkhFiles.CONTEXTS.toArray(), state.tarkhContext,
+                            value -> listener.onTarkhContextChanged((Integer) value))
+            );
         }
 
-        section(t("Режим работы", "Operating mode"));
-        addSpaced(style.bodySecondary(
-                state.agentMode.label(language) + " — "
-                        + state.agentMode.description(language)
-        ), 8);
-        column.addView(segments(
-                new String[]{t("Чат", "Chat"), t("Агент", "Agent")},
-                new AgentMode[]{AgentMode.CHAT, AgentMode.AGENT},
-                state.agentMode,
-                value -> listener.onAgentModeChosen((AgentMode) value)
-        ));
-        TextView speedNote = style.bodySecondary(
-                t(
-                        "Максимальная скорость не даёт экрану погаснуть во время ответа.",
-                        "Maximum speed keeps the screen awake while the model answers."
-                )
-        );
-        LinearLayout.LayoutParams speedNoteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        speedNoteLp.topMargin = style.dp(14);
-        speedNoteLp.bottomMargin = style.dp(8);
-        column.addView(speedNote, speedNoteLp);
-        column.addView(segments(
-                new String[]{t("Скорость", "Speed"), t("Экономия", "Battery saver")},
-                new Boolean[]{Boolean.TRUE, Boolean.FALSE},
-                state.maximumSpeed,
-                value -> listener.onMaximumSpeedChanged((Boolean) value)
-        ));
+        if (state.maintenance.stream().anyMatch(a -> a.color == style.palette.errorText)) {
+            LinearLayout urgent = card();
+            for (ActionRow item : state.maintenance) {
+                if (item.color == style.palette.errorText) urgent.addView(groupedActionItem(item));
+            }
+        }
 
-        TextView autostartNote = style.bodySecondary(
-                t(
-                        "Автозапуск грузит модель сразу при открытии деки: первый ответ ближе, "
-                                + "но батарея расходуется даже если вы зашли посмотреть переписку.",
-                        "Autostart loads the model as soon as the deck opens: the first answer "
-                                + "comes sooner, at the cost of battery even when you only came to "
-                                + "read the transcript."
-                )
-        );
-        LinearLayout.LayoutParams autostartNoteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        autostartNoteLp.topMargin = style.dp(14);
-        autostartNoteLp.bottomMargin = style.dp(8);
-        column.addView(autostartNote, autostartNoteLp);
-        column.addView(segments(
-                new String[]{t("Автозапуск", "Autostart"), t("По запросу", "On demand")},
-                new Boolean[]{Boolean.TRUE, Boolean.FALSE},
-                state.autostartCore,
-                value -> listener.onAutostartCoreChanged((Boolean) value)
-        ));
-
-        TextView idleNote = style.bodySecondary(
-                t(
-                        "Таймаут ядра: «Умно» ждёт 10 минут для малого контекста и 30 минут, "
-                                + "если заполнено хотя бы 40%. «Всегда» оставляет ядро до ручной остановки.",
-                        "Core timeout: after this much idle time the model unloads itself and frees "
-                                + "memory. “Smart” waits 10 minutes for a small context and 30 minutes "
-                                + "once at least 40% is filled. “Always” keeps it until stopped by hand."
-                )
-        );
-        LinearLayout.LayoutParams idleNoteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        idleNoteLp.topMargin = style.dp(14);
-        idleNoteLp.bottomMargin = style.dp(8);
-        column.addView(idleNote, idleNoteLp);
-        column.addView(segments(
-                new String[]{t("Умно", "Smart"), t("5м", "5m"), t("10м", "10m"),
-                        t("30м", "30m"), t("Всегда", "Always")},
-                new Long[]{IdleShutdown.ADAPTIVE, 5L, 10L, 30L, IdleShutdown.NEVER},
-                state.coreIdleTimeoutMinutes,
-                value -> listener.onCoreIdleTimeoutChanged((Long) value)
-        ));
-
-        TextView pacingNote = style.bodySecondary(
-                t(
-                        "Передышка: на перегретом телефоне дека подождёт восстановления частоты "
-                                + "(до 60 секунд) перед отправкой, чтобы ответ шёл на полной скорости.",
-                        "Cooldown wait: on a hot phone the deck waits for the clock to recover "
-                                + "(up to 60 seconds) before dispatching, so the answer runs at "
-                                + "full speed."
-                )
-        );
-        LinearLayout.LayoutParams pacingNoteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        pacingNoteLp.topMargin = style.dp(14);
-        pacingNoteLp.bottomMargin = style.dp(8);
-        column.addView(pacingNote, pacingNoteLp);
-        column.addView(segments(
-                new String[]{t("Передышка", "Cooldown wait"), t("Сразу", "Immediately")},
-                new Boolean[]{Boolean.TRUE, Boolean.FALSE},
-                state.thermalPacing,
-                value -> listener.onThermalPacingChanged((Boolean) value)
-        ));
-
-        TextView compactionNote = style.bodySecondary(
-                t(
-                        "Умное сжатие в простое создаёт структурированный checkpoint около 55% окна, "
-                                + "чтобы следующий запуск не перечитывал всю историю.",
-                        "Smart idle compaction creates a continuation checkpoint near 55% of "
-                                + "the window so the next launch does not replay all history."
-                )
-        );
-        LinearLayout.LayoutParams compactionNoteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        compactionNoteLp.topMargin = style.dp(14);
-        compactionNoteLp.bottomMargin = style.dp(8);
-        column.addView(compactionNote, compactionNoteLp);
-        column.addView(segments(
-                new String[]{t("Умное сжатие", "Smart compaction"), t("Вручную", "Manual")},
-                new Boolean[]{Boolean.TRUE, Boolean.FALSE},
-                state.smartCompaction,
-                value -> listener.onSmartCompactionChanged((Boolean) value)
-        ));
-
+        LinearLayout options = card();
+        String profile = switch (state.accessProfileLabel) {
+            case "CONFIRM CHANGES" -> t("С подтверждением", "Confirm changes");
+            case "READ ONLY" -> t("Только чтение", "Read only");
+            case "AUTONOMOUS" -> t("Автономный режим", "Autonomous") + " · " + state.accessProfileNote;
+            default -> state.accessProfileLabel;
+        };
+        disclosure(options, "access", t("Доступ", "Access"), profile, box -> access(box, state));
+        options.addView(hairline(), hairlineLp());
+        disclosure(options, "power", t("Производительность", "Performance"),
+                state.maximumSpeed ? t("Максимальная скорость", "Maximum speed") : t("Экономия энергии", "Battery saver"),
+                box -> performance(box, state));
         if (state.systemPrompt != null) {
-            section(t("Системный промпт", "System prompt"));
-            column.addView(actionRow(state.systemPrompt));
+            options.addView(hairline(), hairlineLp());
+            options.addView(groupedActionItem(state.systemPrompt));
         }
+        options.addView(hairline(), hairlineLp());
+        disclosure(options, "appearance", t("Вид и язык", "Appearance & language"),
+                (state.language == UiLanguage.RUSSIAN ? "Русский" : "English")
+                        + " · " + Math.round(100 * state.textScale) + "%", box -> appearance(box, state));
 
-        section(t("Язык", "Language"));
-        column.addView(segments(
-                new String[]{"Русский", "English"},
-                new UiLanguage[]{UiLanguage.RUSSIAN, UiLanguage.ENGLISH},
-                state.language,
-                value -> listener.onLanguageChosen((UiLanguage) value)
-        ));
+        if (!state.maintenance.isEmpty() || !state.info.isEmpty()) {
+            LinearLayout service = card();
+            if (state.maintenance.stream().anyMatch(a -> a.color != style.palette.errorText)) {
+                disclosure(service, "tools", t("Обслуживание", "Maintenance"), "", box -> {
+                    for (ActionRow action : state.maintenance) {
+                        if (action.color == style.palette.errorText) continue;
+                        if (box.getChildCount() > 0) box.addView(hairline(), hairlineLp());
+                        box.addView(groupedActionItem(action));
+                    }
+                });
+            }
+            if (!state.info.isEmpty()) {
+                if (service.getChildCount() > 0) service.addView(hairline(), hairlineLp());
+                disclosure(service, "status", t("Состояние системы", "System status"), "", box -> {
+                    for (InfoRow info : state.info) {
+                        if (box.getChildCount() > 0) box.addView(hairline(), hairlineLp());
+                        box.addView(infoRow(info));
+                    }
+                });
+            }
+        }
+        // A normal state refresh retains ScrollView's own offset. A newly selected profile
+        // moves up to the first card, so its Start or Install action should remain in sight.
+        if (switched) scrollTo(0, 0);
+    }
 
-        section(t("Цветовая схема", "Colour scheme"));
-        column.addView(segments(
-                new String[]{"NORD", "DECK"},
-                new String[]{Palette.SCHEME_NORD, Palette.SCHEME_DECK},
-                state.schemeId,
-                value -> listener.onSchemeChosen((String) value)
-        ));
+    private void performance(LinearLayout perfCard, State state) {
+        addSettingBlock(
+                perfCard,
+                true,
+                t("Энергопрофиль", "Power profile"),
+                t(
+                        "В режиме скорости экран не гаснет во время ответа.",
+                        "Maximum speed keeps the screen awake while the model answers."
+                ),
+                segments(
+                        new String[]{t("Скорость", "Speed"), t("Экономия", "Battery saver")},
+                        new Boolean[]{Boolean.TRUE, Boolean.FALSE},
+                        state.maximumSpeed,
+                        value -> listener.onMaximumSpeedChanged((Boolean) value)
+                )
+        );
+        addSettingBlock(
+                perfCard,
+                false,
+                t("Запуск ядра", "Core startup"),
+                t(
+                        "При автозапуске модель загружается сразу при входе.",
+                        "Autostart loads the model when you open the app."
+                ),
+                segments(
+                        new String[]{t("Автозапуск", "Autostart"), t("По запросу", "On demand")},
+                        new Boolean[]{Boolean.TRUE, Boolean.FALSE},
+                        state.autostartCore,
+                        value -> listener.onAutostartCoreChanged((Boolean) value)
+                )
+        );
+        addSettingBlock(
+                perfCard,
+                false,
+                t("Выгрузка при простое, мин", "Idle unload, minutes"),
+                t(
+                        "Авто ждёт 10 минут, а при заполнении окна от 40% — 30 минут.",
+                        "Auto waits 10 minutes, or 30 when the context is at least 40% full."
+                ),
+                segments(
+                        new String[]{t("Авто", "Auto"), "5", "10", "30", t("Нет", "Off")},
+                        new Long[]{IdleShutdown.ADAPTIVE, 5L, 10L, 30L, IdleShutdown.NEVER},
+                        state.coreIdleTimeoutMinutes,
+                        value -> listener.onCoreIdleTimeoutChanged((Long) value)
+                )
+        );
+        addSettingBlock(
+                perfCard,
+                false,
+                t("Термоконтроль", "Thermal pacing"),
+                t(
+                        "При нагреве можно отложить запуск на срок до 60 секунд.",
+                        "Waits up to 60s for clocks to recover on a hot phone before dispatching."
+                ),
+                segments(
+                        new String[]{t("Подождать", "Wait"), t("Сразу", "Immediately")},
+                        new Boolean[]{Boolean.TRUE, Boolean.FALSE},
+                        state.thermalPacing,
+                        value -> listener.onThermalPacingChanged((Boolean) value)
+                )
+        );
+        addSettingBlock(
+                perfCard,
+                false,
+                t("Сжатие в простое", "Idle compaction"),
+                t(
+                        "При заполнении окна на 55% агент может кратко пересказать историю.",
+                        "When the context is 55% full the agent can summarize the history."
+                ),
+                segments(
+                        new String[]{t("Авто", "Auto"), t("Вручную", "Manual")},
+                        new Boolean[]{Boolean.TRUE, Boolean.FALSE},
+                        state.smartCompaction,
+                        value -> listener.onSmartCompactionChanged((Boolean) value)
+                )
+        );
+    }
 
-        section(t("Размер текста", "Text size"));
+    private void appearance(LinearLayout lookCard, State state) {
+        addSettingBlock(
+                lookCard,
+                true,
+                t("Язык", "Language"),
+                null,
+                segments(
+                        new String[]{"Русский", "English"},
+                        new UiLanguage[]{UiLanguage.RUSSIAN, UiLanguage.ENGLISH},
+                        state.language,
+                        value -> listener.onLanguageChosen((UiLanguage) value)
+                )
+        );
+        addSettingBlock(
+                lookCard,
+                false,
+                t("Цветовая схема", "Colour scheme"),
+                null,
+                schemeSegments(state.schemeId)
+        );
         Float[] scaleValues = new Float[DeckStyle.TEXT_SCALES.length];
         String[] scaleLabels = new String[DeckStyle.TEXT_SCALES.length];
         for (int i = 0; i < DeckStyle.TEXT_SCALES.length; i++) {
             scaleValues[i] = DeckStyle.TEXT_SCALES[i];
-            scaleLabels[i] = "×" + DeckStyle.TEXT_SCALES[i];
+            scaleLabels[i] = Math.round(100 * DeckStyle.TEXT_SCALES[i]) + "%";
         }
-        column.addView(segments(
-                scaleLabels,
-                scaleValues,
-                DeckStyle.normalizeScale(state.textScale),
-                value -> listener.onTextScaleChosen((Float) value)
-        ));
+        addSettingBlock(
+                lookCard,
+                false,
+                t("Размер текста", "Text size"),
+                null,
+                segments(
+                        scaleLabels,
+                        scaleValues,
+                        DeckStyle.normalizeScale(state.textScale),
+                        value -> listener.onTextScaleChosen((Float) value)
+                )
+        );
+    }
 
-        section(t("Доступ", "Access"));
-        addSpaced(style.bodySecondary(
-                t("Перезапись чужих файлов", "Overwrite files created elsewhere")
-        ), 8);
-        column.addView(segments(
-                new String[]{t("Спрашивать", "Ask"), t("Не спрашивать", "Do not ask")},
-                new Object[]{Boolean.TRUE, Boolean.FALSE},
-                state.askBeforeOverwrite,
-                value -> listener.onAskBeforeOverwriteChanged((Boolean) value)
-        ));
+    private void access(LinearLayout accessCard, State state) {
+        addSettingBlock(
+                accessCard,
+                true,
+                t("Перезапись внешних файлов", "Overwrite files created elsewhere"),
+                null,
+                segments(
+                        new String[]{t("Спросить", "Ask"), t("Без запроса", "Don’t ask")},
+                        new Object[]{Boolean.TRUE, Boolean.FALSE},
+                        state.askBeforeOverwrite,
+                        value -> listener.onAskBeforeOverwriteChanged((Boolean) value)
+                )
+        );
         if (!state.accessProfiles.isEmpty()) {
-            TextView current = style.bodySecondary(
-                    state.accessProfileLabel + " — " + state.accessProfileNote
-            );
-            LinearLayout.LayoutParams currentLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            currentLp.topMargin = style.dp(18);
-            currentLp.bottomMargin = style.dp(8);
-            column.addView(current, currentLp);
-            for (ActionRow profile : state.accessProfiles) column.addView(actionRow(profile));
+            accessCard.addView(hairline(), hairlineLp());
+            TextView profile = style.rowTitle(state.accessProfileLabel);
+            profile.setPadding(0, style.dp(12), 0, style.dp(4));
+            if (state.accessProfileLabel.contains("AUTONOMOUS")) profile.setTextColor(style.palette.warn);
+            accessCard.addView(profile, matchWidth());
+            TextView note = style.bodySecondary(state.accessProfileNote);
+            note.setPadding(0, 0, 0, style.dp(12));
+            accessCard.addView(note, matchWidth());
+            for (ActionRow item : state.accessProfiles) {
+                accessCard.addView(hairline(), hairlineLp());
+                accessCard.addView(groupedActionItem(item));
+            }
         }
-
-        section(t("Обслуживание", "Maintenance"));
-        for (ActionRow action : state.maintenance) column.addView(actionRow(action));
-
-        section(t("Состояние", "Status"));
-        for (InfoRow info : state.info) column.addView(infoRow(info));
-
-        if (state.onStopCore != null) {
-            TextView stop = style.outlinedButton(
-                    state.stopCoreLabel, style.palette.errorText, state.onStopCore
-            );
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            lp.topMargin = style.dp(22);
-            column.addView(stop, lp);
-        }
-        post(() -> scrollTo(0, Math.min(
-                previousScroll,
-                Math.max(0, column.getHeight() - getHeight())
-        )));
     }
 
     private String signature(State state) {
@@ -397,18 +518,20 @@ public final class CoreRootView extends ScrollView {
                 .append(state.autostartCore).append('|')
                 .append(state.coreIdleTimeoutMinutes).append('|')
                 .append(state.thermalPacing).append('|')
+                .append(state.tarkhContext).append('|')
                 .append(state.smartCompaction).append('|')
                 .append(state.askBeforeOverwrite).append('|')
                 .append(state.accessProfileLabel).append('|')
                 .append(state.accessProfileNote).append('|')
-                .append(state.stopCoreLabel);
+                .append(state.stopCoreLabel).append(state.onStopCore != null);
         if (state.systemPrompt != null) {
             value.append('|').append(state.systemPrompt.title)
-                    .append('|').append(state.systemPrompt.subtitle);
+                    .append('|').append(state.systemPrompt.subtitle).append(state.systemPrompt.color);
         }
         for (ModelRow row : state.models) {
             value.append('|').append(row.title).append('|').append(row.meta)
                     .append('|').append(row.state).append('|').append(row.selected)
+                    .append('|').append(row.recommended)
                     .append('|').append(row.available).append('|').append(row.progressPercent)
                     .append('|').append(row.stateColor)
                     .append('|').append(row.actionLabel).append('|').append(row.action != null)
@@ -416,10 +539,10 @@ public final class CoreRootView extends ScrollView {
                     .append('|').append(row.details != null);
         }
         for (ActionRow row : state.accessProfiles) {
-            value.append('|').append(row.title).append('|').append(row.subtitle);
+            value.append('|').append(row.title).append('|').append(row.subtitle).append(row.color).append(row.action != null);
         }
         for (ActionRow row : state.maintenance) {
-            value.append('|').append(row.title).append('|').append(row.subtitle);
+            value.append('|').append(row.title).append('|').append(row.subtitle).append(row.color).append(row.action != null);
         }
         for (InfoRow row : state.info) {
             value.append('|').append(row.label).append('|').append(row.value)
@@ -432,182 +555,264 @@ public final class CoreRootView extends ScrollView {
         return language.pick(russian, english);
     }
 
-    private void section(String label) {
-        TextView view = style.monoLabel(label, style.palette.muted);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        lp.topMargin = style.dp(22);
-        lp.bottomMargin = style.dp(11);
-        column.addView(view, lp);
+    private void heading(View view) {
+        if (android.os.Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
     }
 
-    private void addSpaced(View view, int bottomDp) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        lp.bottomMargin = style.dp(bottomDp);
-        column.addView(view, lp);
+    private static final View.AccessibilityDelegate BUTTON = new View.AccessibilityDelegate() {
+        @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo node) {
+            super.onInitializeAccessibilityNodeInfo(host, node);
+            node.setClassName(android.widget.Button.class.getName());
+        }
+    };
+
+    private static final View.AccessibilityDelegate OPTION = new View.AccessibilityDelegate() {
+        @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo node) {
+            super.onInitializeAccessibilityNodeInfo(host, node);
+            node.setClassName(android.widget.RadioButton.class.getName());
+            node.setCheckable(true);
+            node.setChecked(host.isSelected());
+        }
+    };
+
+    private LinearLayout vertical() {
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        return box;
     }
 
-    private View modelRow(ModelRow model) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(style.dp(14), style.dp(13), style.dp(14), style.dp(13));
-        row.setMinimumHeight(style.dp(48));
-        row.setBackground(model.selected
-                ? style.outlined(style.palette.panel, style.palette.accent, 7)
-                : style.pressable(
-                        style.palette.cardFill, style.palette.cardFillHover, style.palette.stroke, 7
-                ));
-        if (!model.available) row.setAlpha(0.55f);
-        // A tap on the card is informational, including during a transfer. Only the explicit
-        // action button may cancel a download, select a profile or start the core.
-        if (model.details != null) style.clickable(row, model.details);
+    private LinearLayout card() {
+        LinearLayout card = vertical();
+        card.setBackground(style.round(style.palette.cardFill, 16));
+        card.setPadding(style.dp(16), style.dp(4), style.dp(16), style.dp(4));
+        LinearLayout.LayoutParams lp = matchWidth();
+        lp.topMargin = style.dp(12);
+        column.addView(card, lp);
+        return card;
+    }
 
+    private void disclosure(LinearLayout parent, String key, String label, String summary,
+                            Consumer<LinearLayout> build) {
+        LinearLayout header = new LinearLayout(getContext());
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBaselineAligned(false);
+        header.setMinimumHeight(style.dp(52));
+        header.setPadding(0, style.dp(12), 0, style.dp(12));
+        header.setBackground(new RippleDrawable(ColorStateList.valueOf(style.palette.stroke),
+                null, style.round(0xFFFFFFFF, 12)));
+        LinearLayout copy = vertical();
+        TextView title = style.rowTitle(label);
+        if (key.equals("models")) title.setTextColor(style.palette.accent);
+        copy.addView(title, matchWidth());
+        TextView note = style.caption(summary);
+        note.setTextColor(key.equals("models") ? style.palette.warn : style.palette.textSecondary);
+        note.setPadding(0, style.dp(4), 0, 0);
+        copy.addView(note, matchWidth());
+        header.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        View arrow = new Chevron(getContext(), style);
+        header.addView(arrow, new LinearLayout.LayoutParams(style.dp(24), style.dp(24)));
+        header.setAccessibilityDelegate(BUTTON);
+        parent.addView(header, matchWidth());
+        LinearLayout body = vertical();
+        parent.addView(body, matchWidth());
+        Runnable update = () -> {
+            boolean expanded = open.contains(key);
+            if (expanded && body.getChildCount() == 0) {
+                LinearLayout items = vertical();
+                build.accept(items);
+                body.addView(hairline(), hairlineLp());
+                body.addView(items, matchWidth());
+            }
+            boolean showSummary = !expanded && !summary.isEmpty();
+            note.setVisibility(showSummary ? VISIBLE : GONE);
+            arrow.setRotation(expanded ? -90 : 90);
+            body.setVisibility(expanded ? VISIBLE : GONE);
+            header.setContentDescription(label + (showSummary ? ", " + summary : "")
+                    + (expanded ? t(", развернуто, свернуть", ", expanded, collapse")
+                                : t(", свернуто, развернуть", ", collapsed, expand")));
+        };
+        style.clickable(header, () -> {
+            style.hapticTick(header);
+            if (!open.add(key)) open.remove(key);
+            update.run();
+        });
+        update.run();
+    }
+
+    private void addSettingBlock(
+            LinearLayout card,
+            boolean first,
+            String title,
+            String caption,
+            View control
+    ) {
+        if (!first) card.addView(hairline(), hairlineLp());
+        LinearLayout block = new LinearLayout(getContext());
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setPadding(0, style.dp(12), 0, style.dp(12));
+
+        TextView name = style.rowTitle(title);
+        heading(name);
+        block.addView(name, matchWidth());
+        if (control instanceof LinearLayout choices) {
+            for (int i = 0; i < choices.getChildCount(); i++) {
+                View option = choices.getChildAt(i);
+                CharSequence label = option instanceof TextView text ? text.getText() : option.getContentDescription();
+                option.setContentDescription(title + ", " + label);
+                option.setAccessibilityDelegate(OPTION);
+            }
+        }
+        if (caption != null && !caption.isEmpty()) {
+            TextView note = style.caption(caption);
+            note.setTextColor(style.palette.textSecondary);
+            LinearLayout.LayoutParams noteLp = matchWidth();
+            noteLp.topMargin = style.dp(4);
+            block.addView(note, noteLp);
+        }
+        LinearLayout.LayoutParams controlLp = matchWidth();
+        controlLp.topMargin = style.dp(8);
+        block.addView(control, controlLp);
+        card.addView(block, matchWidth());
+    }
+
+    private View modelRow(ModelRow model, Runnable stop) {
+        LinearLayout row = vertical();
+        row.setPadding(0, style.dp(4), 0, style.dp(12));
         LinearLayout head = new LinearLayout(getContext());
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(new RadioDot(getContext(), style, model.selected), new LinearLayout.LayoutParams(
-                style.dp(14), style.dp(14)
-        ));
-        TextView title = style.rowTitle(model.title);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        );
-        titleLp.leftMargin = style.dp(11);
-        head.addView(title, titleLp);
+        head.setMinimumHeight(style.dp(48));
+        LinearLayout name = vertical();
+        if (model.recommended || model.selected) {
+            String role = model.selected ? t("Выбранная модель", "Selected model") : "";
+            if (model.recommended) role += (role.isEmpty() ? "" : " · ") + t("Рекомендуем", "Recommended");
+            TextView label = style.monoLabel(role, style.palette.accent);
+            label.setPadding(0, style.dp(8), 0, style.dp(4));
+            name.addView(label, matchWidth());
+        }
+        TextView title = model.selected ? style.cardTitle(model.title) : style.rowTitle(model.title);
+        heading(title);
+        name.addView(title, matchWidth());
+        head.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        // Details are separate from every action, including cancellation and source deletion.
         if (model.details != null) {
             ImageButton info = new ImageButton(getContext());
             info.setImageResource(R.drawable.ic_info);
-            info.setImageTintList(ColorStateList.valueOf(style.palette.muted));
-            info.setContentDescription(t("Подробнее", "Details"));
+            info.setImageTintList(ColorStateList.valueOf(style.palette.textSecondary));
+            info.setContentDescription(t("Подробнее о модели ", "Details for ") + model.title);
             info.setTooltipText(t("Подробнее о модели", "Model details"));
             info.setPadding(style.dp(14), style.dp(14), style.dp(14), style.dp(14));
-            info.setBackground(new android.graphics.drawable.RippleDrawable(
+            info.setBackground(new RippleDrawable(
                     ColorStateList.valueOf(style.palette.stroke), null,
                     style.round(0xffffffff, 24)));
-            style.clickable(info, model.details);
+            style.clickable(info, () -> {
+                style.hapticTick(info);
+                model.details.run();
+            });
             head.addView(info, new LinearLayout.LayoutParams(style.dp(48), style.dp(48)));
         }
-        row.addView(head);
-        if (model.selected) {
-            TextView selected = style.monoTrace(t("Выбрана", "Selected"), style.palette.accent);
-            LinearLayout.LayoutParams selectedLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            selectedLp.leftMargin = style.dp(25);
-            selectedLp.topMargin = style.dp(4);
-            row.addView(selected, selectedLp);
-        }
-
-        TextView meta = style.monoTrace(model.meta, style.palette.muted);
-        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        metaLp.topMargin = style.dp(6);
-        metaLp.leftMargin = style.dp(25);
-        row.addView(meta, metaLp);
-
+        row.addView(head, matchWidth());
+        TextView meta = style.caption(model.meta);
+        meta.setTextColor(style.palette.textSecondary);
+        meta.setPadding(0, style.dp(4), 0, 0);
+        row.addView(meta, matchWidth());
         if (!model.state.isEmpty()) {
-            TextView state = style.monoTrace(model.state, model.stateColor);
-            LinearLayout.LayoutParams stateLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            stateLp.topMargin = style.dp(4);
-            stateLp.leftMargin = style.dp(25);
-            row.addView(state, stateLp);
+            TextView status = style.bodySecondary(model.state.substring(0, 1).toUpperCase(Locale.ROOT)
+                    + model.state.substring(1));
+            status.setTextColor(model.stateColor == style.palette.muted
+                    ? style.palette.textSecondary : model.stateColor);
+            status.setPadding(0, style.dp(8), 0, 0);
+            row.addView(status, matchWidth());
         }
-
         if (model.progressPercent >= 0) {
-            row.addView(new ProgressBarView(getContext(), style, model.progressPercent),
-                    progressLp());
+            ProgressBarView bar = new ProgressBarView(getContext(), style, model.progressPercent);
+            bar.setContentDescription(model.title + ", " + model.progressPercent + "%");
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, style.dp(4));
+            lp.topMargin = style.dp(8);
+            row.addView(bar, lp);
         }
-
-        if (model.actionLabel != null || model.secondaryLabel != null) {
-            LinearLayout actions = new LinearLayout(getContext());
-            // Equal bounded columns wrap translations without letting a button escape the card.
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setBaselineAligned(false);
-            if (model.actionLabel != null) {
-                actions.addView(modelAction(model.actionLabel, style.palette.accent,
-                        model.action, model.available));
-            }
-            if (model.secondaryLabel != null) {
-                actions.addView(modelAction(model.secondaryLabel, style.palette.muted,
-                        model.secondary, true));
-            }
-            LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            row.addView(actions, actionsLp);
+        if (model.actionLabel != null) {
+            addModelAction(row, model, model.actionLabel, model.action, true, model.available, style.palette.accent);
         }
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        lp.bottomMargin = style.dp(8);
-        row.setLayoutParams(lp);
+        if (stop != null) {
+            addModelAction(row, model, t("Остановить ядро", "Stop core"), stop, false, true, style.palette.accent);
+        }
+        if (model.secondaryLabel != null) {
+            String label = model.secondaryLabel.toLowerCase(Locale.ROOT);
+            int color = label.contains("удал") || label.contains("delete")
+                    ? style.palette.errorText : style.palette.textSecondary;
+            addModelAction(row, model, model.secondaryLabel, model.secondary, false, true, color);
+        }
         return row;
     }
 
-    private TextView modelAction(String label, int color, Runnable action, boolean available) {
-        TextView button = style.inlineAction(label, color, action == null ? () -> { } : action);
-        button.setTextSize(10.5f * style.textScale());
-        button.setLetterSpacing(.02f);
-        button.setPadding(style.dp(6), style.dp(4), style.dp(6), style.dp(4));
-        button.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+    private void addModelAction(LinearLayout row, ModelRow model, String label, Runnable action,
+                                boolean primary, boolean available, int color) {
+        boolean enabled = available && action != null;
+        Runnable run = enabled ? action : () -> { };
+        TextView button = primary && model.selected ? style.primaryButton(label, run)
+                : style.outlinedButton(label, color, run);
+        button.setEnabled(enabled);
+        if (!enabled) button.setAlpha(0.55f);
+        button.setContentDescription(label + ", " + model.title);
+        button.setAccessibilityDelegate(BUTTON);
+        button.setMinHeight(style.dp(48));
+        LinearLayout.LayoutParams lp = matchWidth();
+        lp.topMargin = style.dp(8);
+        row.addView(button, lp);
+    }
+
+    private View groupedActionItem(ActionRow action) {
+        LinearLayout row = buildActionRowContent(action);
+        row.setPadding(style.dp(2), style.dp(12), style.dp(2), style.dp(12));
+        row.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(Palette.withAlpha(style.palette.accent, 0x20)),
+                null,
+                style.round(0xFFFFFFFF, 10)
         ));
-        button.setEnabled(available && action != null);
-        if (!button.isEnabled()) button.setAlpha(0.5f);
-        return button;
+        return row;
     }
 
-    private LinearLayout.LayoutParams progressLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, style.dp(3)
-        );
-        lp.topMargin = style.dp(9);
-        lp.leftMargin = style.dp(25);
-        return lp;
-    }
-
-    private View actionRow(ActionRow action) {
+    private LinearLayout buildActionRowContent(ActionRow action) {
         LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(style.dp(14), style.dp(12), style.dp(14), style.dp(12));
-        row.setMinimumHeight(style.dp(48));
-        row.setBackground(style.pressable(
-                style.palette.cardFill, style.palette.cardFillHover, style.palette.stroke, 7
-        ));
-        style.clickable(row, action.action);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+        row.setAccessibilityDelegate(BUTTON);
+        row.setContentDescription(action.title + (action.subtitle == null ? "" : ", " + action.subtitle));
+        if (action.action != null) style.clickable(row, () -> {
+            style.hapticTick(row);
+            action.action.run();
+        });
 
+        LinearLayout textCol = new LinearLayout(getContext());
+        textCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = style.rowTitle(action.title);
         title.setTextColor(action.color);
-        row.addView(title);
+        textCol.addView(title);
         if (action.subtitle != null && !action.subtitle.isEmpty()) {
-            TextView subtitle = style.monoTrace(action.subtitle, style.palette.muted);
-            LinearLayout.LayoutParams subtitleLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
+            TextView subtitle = style.caption(action.subtitle);
+            subtitle.setTextColor(style.palette.textSecondary);
+            LinearLayout.LayoutParams subtitleLp = matchWidth();
             subtitleLp.topMargin = style.dp(4);
-            row.addView(subtitle, subtitleLp);
+            textCol.addView(subtitle, subtitleLp);
         }
+        row.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ));
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        lp.bottomMargin = style.dp(8);
-        row.setLayoutParams(lp);
+        if (action.action != null) row.addView(new Chevron(getContext(), style),
+                new LinearLayout.LayoutParams(style.dp(24), style.dp(24)));
         return row;
     }
 
     private View infoRow(InfoRow info) {
         LinearLayout row = new LinearLayout(getContext());
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, style.dp(8), 0, style.dp(8));
-        TextView label = style.monoTrace(info.label, style.palette.muted);
-        TextView value = style.monoTrace(info.value, info.color);
+        row.setPadding(0, style.dp(10), 0, style.dp(10));
+        TextView label = style.caption(info.label);
+        label.setTextColor(style.palette.textSecondary);
+        TextView value = style.bodySecondary(info.value);
+        value.setTextColor(info.color == style.palette.muted ? style.palette.textSecondary : info.color);
         value.setGravity(Gravity.END);
         row.addView(label, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.42f
@@ -622,6 +827,66 @@ public final class CoreRootView extends ScrollView {
         void accept(Object value);
     }
 
+    private View schemeSegments(String currentSchemeId) {
+        Palette nord = Palette.nord();
+        Palette deck = Palette.deck();
+        String[] labels = {"Nord", "Deck"};
+        String[] ids = {Palette.SCHEME_NORD, Palette.SCHEME_DECK};
+        Palette[] previews = {nord, deck};
+
+        LinearLayout group = new LinearLayout(getContext());
+        group.setOrientation(LinearLayout.HORIZONTAL);
+        group.setBaselineAligned(false);
+        group.setBackground(style.round(style.palette.background, 14));
+        group.setPadding(style.dp(4), style.dp(4), style.dp(4), style.dp(4));
+
+        for (int index = 0; index < labels.length; index++) {
+            boolean active = ids[index].equals(currentSchemeId);
+            LinearLayout seg = new LinearLayout(getContext());
+            seg.setOrientation(LinearLayout.HORIZONTAL);
+            seg.setSelected(active);
+            seg.setContentDescription(labels[index]);
+            seg.setGravity(Gravity.CENTER);
+            seg.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+            seg.setPadding(style.dp(8), style.dp(10), style.dp(8), style.dp(10));
+            if (active) {
+                seg.setBackground(style.round(style.palette.accent, 10));
+            } else {
+                seg.setBackground(new RippleDrawable(
+                        ColorStateList.valueOf(Palette.withAlpha(style.palette.accent, 0x20)),
+                        null,
+                        style.round(0xFFFFFFFF, 10)
+                ));
+            }
+            seg.addView(new SwatchView(
+                    getContext(),
+                    previews[index].background,
+                    previews[index].accent,
+                    active ? style.palette.background : style.palette.stroke
+            ), new LinearLayout.LayoutParams(style.dp(14), style.dp(14)));
+
+            TextView label = style.monoButton(
+                    labels[index],
+                    active ? style.palette.background : style.palette.textSecondary
+            );
+            LinearLayout.LayoutParams labelLp = wrap();
+            labelLp.leftMargin = style.dp(8);
+            seg.addView(label, labelLp);
+
+            String id = ids[index];
+            if (!active) {
+                style.clickable(seg, () -> {
+                    style.hapticTick(seg);
+                    listener.onSchemeChosen(id);
+                });
+            }
+            group.addView(seg, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
+            ));
+        }
+        return group;
+    }
+
     private View segments(
             String[] labels,
             Object[] values,
@@ -631,19 +896,36 @@ public final class CoreRootView extends ScrollView {
         LinearLayout group = new LinearLayout(getContext());
         group.setOrientation(LinearLayout.HORIZONTAL);
         group.setBaselineAligned(false);
-        group.setBackground(style.outlined(style.palette.cardFill, style.palette.stroke, 7));
+        group.setBackground(style.round(style.palette.background, 14));
         group.setPadding(style.dp(4), style.dp(4), style.dp(4), style.dp(4));
+        boolean dense = labels.length >= 4;
         for (int index = 0; index < labels.length; index++) {
             boolean active = values[index].equals(current);
             TextView segment = style.monoButton(
                     labels[index], active ? style.palette.background : style.palette.textSecondary
             );
             segment.setGravity(Gravity.CENTER);
-            segment.setPadding(style.dp(8), style.dp(12), style.dp(8), style.dp(12));
+            segment.setSelected(active);
+            segment.setLetterSpacing(0);
+            if (dense) segment.setTextSize(12 * style.textScale());
+            segment.setPadding(style.dp(dense ? 2 : 4), style.dp(8), style.dp(dense ? 2 : 4), style.dp(8));
             segment.setMinHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
-            if (active) segment.setBackground(style.round(style.palette.accent, 5));
+            if (active) {
+                segment.setBackground(style.round(style.palette.accent, 10));
+            } else {
+                segment.setBackground(new RippleDrawable(
+                        ColorStateList.valueOf(Palette.withAlpha(style.palette.accent, 0x20)),
+                        null,
+                        style.round(0xFFFFFFFF, 10)
+                ));
+            }
             Object value = values[index];
-            if (!active) style.clickable(segment, () -> chosen.accept(value));
+            if (!active) {
+                style.clickable(segment, () -> {
+                    style.hapticTick(segment);
+                    chosen.accept(value);
+                });
+            }
             group.addView(segment, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
             ));
@@ -651,34 +933,82 @@ public final class CoreRootView extends ScrollView {
         return group;
     }
 
-    /** Radio state of a model row: a ring that fills when the profile is the active one. */
-    private static final class RadioDot extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final DeckStyle style;
-        private final boolean checked;
+    private View hairline() {
+        View view = new View(getContext());
+        view.setBackgroundColor(style.palette.strokeFaint);
+        return view;
+    }
 
-        RadioDot(Context context, DeckStyle style, boolean checked) {
+    private LinearLayout.LayoutParams hairlineLp() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, style.dp(1)
+        );
+    }
+
+    private LinearLayout.LayoutParams matchWidth() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+    }
+
+    private LinearLayout.LayoutParams wrap() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+    }
+
+    /** Dual-tone palette swatch for the NORD / DECK switcher. */
+    private static final class SwatchView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int bg;
+        private final int accent;
+        private final int border;
+
+        SwatchView(Context context, int bg, int accent, int border) {
             super(context);
-            this.style = style;
-            this.checked = checked;
+            this.bg = bg;
+            this.accent = accent;
+            this.border = border;
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
-            float radius = Math.min(getWidth(), getHeight()) / 2f;
-            float centerX = getWidth() / 2f;
-            float centerY = getHeight() / 2f;
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(style.dpf(1));
-            paint.setColor(checked ? style.palette.accent : style.palette.stroke);
-            canvas.drawCircle(centerX, centerY, radius - style.dpf(0.5f), paint);
-            if (!checked) return;
+            float r = Math.min(getWidth(), getHeight()) / 2f;
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
             paint.setStyle(Paint.Style.FILL);
-            canvas.drawCircle(centerX, centerY, radius * 0.45f, paint);
+            paint.setColor(bg);
+            canvas.drawCircle(cx, cy, r - 1f, paint);
+            paint.setColor(accent);
+            canvas.drawCircle(cx, cy, r * 0.45f, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.5f);
+            paint.setColor(border);
+            canvas.drawCircle(cx, cy, r - 1f, paint);
         }
     }
 
-    /** Flat 3 dp progress track; no platform widget, so it carries no theme of its own. */
+    private static final class Chevron extends View {
+        private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        Chevron(Context context, DeckStyle style) {
+            super(context);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            pen.setColor(style.palette.textSecondary);
+            pen.setStrokeWidth(style.dpf(1.75f));
+            pen.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float x = getWidth() / 2f;
+            float y = getHeight() / 2f;
+            float d = x / 3f;
+            canvas.drawLine(x - d / 2, y - d, x + d / 2, y, pen);
+            canvas.drawLine(x + d / 2, y, x - d / 2, y + d, pen);
+        }
+    }
+
+    /** Rounded 4 dp progress track; no platform widget, so it carries no theme of its own. */
     private static final class ProgressBarView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final DeckStyle style;
@@ -693,10 +1023,13 @@ public final class CoreRootView extends ScrollView {
 
         @Override
         protected void onDraw(Canvas canvas) {
-            paint.setColor(style.palette.stroke);
-            canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+            float radius = getHeight() / 2f;
+            paint.setColor(style.palette.background);
+            canvas.drawRoundRect(0f, 0f, getWidth(), getHeight(), radius, radius, paint);
+            if (percent <= 0) return;
+            float fillWidth = Math.max(getHeight(), getWidth() * percent / 100f);
             paint.setColor(style.palette.accent);
-            canvas.drawRect(0, 0, getWidth() * percent / 100f, getHeight(), paint);
+            canvas.drawRoundRect(0f, 0f, Math.min(getWidth(), fillWidth), getHeight(), radius, radius, paint);
         }
     }
 }

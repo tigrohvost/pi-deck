@@ -44,7 +44,7 @@ Example:
 ```bash
 chmod 600 /tmp/pideck-bridge-token
 python3 tools/adb_agent_benchmark.py \
-  --serial R5CW11HGLVV \
+  --serial DEVICE_SERIAL \
   --token-file /tmp/pideck-bridge-token \
   --model-id qwen3.5-2b \
   --cold-runs 3 \

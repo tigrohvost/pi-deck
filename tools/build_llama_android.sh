@@ -2,24 +2,25 @@
 set -euo pipefail
 
 # Rebuild the stock Android runtime from the exact upstream source and the two
-# PI//DECK affinity fixes. The output keeps upstream's dynamic CPU dispatcher so
-# Android selects the fastest compatible Arm backend at runtime.
-LLAMA_BUILD="b10092"
-LLAMA_COMMIT="3ce7da2c852c538c4c5f9806da27029cf8c9cc4a"
-LLAMA_SOURCE_ARCHIVE_SHA256="b7bd2871ffcb467cc1445b5a5de8dda18fbeefd0a3c42c249a9650209a4da346"
+# PI//DECK Android patches (affinity retry + persistent file-backed repack cache).
+# The output keeps upstream's dynamic CPU dispatcher so Android selects the
+# fastest compatible Arm backend at runtime.
+LLAMA_BUILD="b13159"
+LLAMA_COMMIT="fad91a8eef6b7363a6f45d06579c993158ed5067"
+LLAMA_SOURCE_ARCHIVE_SHA256="9179e4df3e4f584360c4cad75ff0166163f10820ce4a7db2a0a4355c66ff1149"
 LLAMA_SOURCE_ARCHIVE_URL="https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_BUILD}.tar.gz"
-LLAMA_SOURCE_DATE_EPOCH="1784712400"
+LLAMA_SOURCE_DATE_EPOCH="1796947200"
 LLAMA_NDK_REVISION="27.1.12297006"
 CMAKE_VERSION="cmake version 3.22.1-g37088a8"
 NINJA_VERSION="1.10.2"
 
 PATCH_NAMES=(
-    0001-android-enable-linux-thread-affinity.patch
-    0002-server-attach-cpu-threadpools.patch
+    0004-b13159-android-affinity-retry.patch
+    0005-b13159-android-persistent-repack-cache.patch
 )
 PATCH_SHA256=(
-    bfd2eac7e3eec8ab1c92694cbe9a18ee24c02bb7789e327644e786f55f1ab7a1
-    4edc60ac71034e0f4f2f74a216e7224b0d85411b4d0c0ec94bf2a8db9e833e18
+    720b1068527009803739d9116f11d71729f007fd0276e3b49daec854830ff748
+    3cc7d8af81c9ac1cabf8f1181d152711726f33cf7b5349aff49bcb021f60e701
 )
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -104,8 +105,8 @@ SOURCE_DATE_EPOCH="${LLAMA_SOURCE_DATE_EPOCH}" "${cmake_bin}" \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,--build-id=none -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
     -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--build-id=none -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
     -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--build-id=none -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-    -DLLAMA_BUILD_NUMBER=10092 \
-    -DLLAMA_BUILD_COMMIT=3ce7da2-pideck-affinity1 \
+    -DLLAMA_BUILD_NUMBER=13159 \
+    -DLLAMA_BUILD_COMMIT=fad91a8-pideck-repack1 \
     -DBUILD_SHARED_LIBS=ON \
     -DGGML_BACKEND_DL=ON \
     -DGGML_CCACHE=OFF \
@@ -150,6 +151,6 @@ install -m 0755 "${build_dir}/bin/llama-server" \
     "${output_dir}/libpideck_llama_server.so"
 "${strip_tool}" --strip-unneeded "${output_dir}/libpideck_llama_server.so"
 
-printf 'Built llama.cpp %s (%s) with PI//DECK affinity patches into %s\n' \
+printf 'Built llama.cpp %s (%s) with PI//DECK affinity + repack cache patches into %s\n' \
     "${LLAMA_BUILD}" "${LLAMA_COMMIT}" "${output_dir}"
 sha256sum "${output_dir}"/*.so

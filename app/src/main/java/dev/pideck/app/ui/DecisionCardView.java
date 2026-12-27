@@ -2,11 +2,11 @@ package dev.pideck.app.ui;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.text.SpannableString;
 import android.text.Spannable;
+import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
-import android.text.style.TypefaceSpan;
 import android.view.ViewGroup;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -88,33 +88,53 @@ public final class DecisionCardView extends LinearLayout {
 
         LinearLayout card = new LinearLayout(context);
         card.setOrientation(VERTICAL);
-        card.setBackground(style.outlined(palette.panel, palette.warn, 8));
+        card.setBackground(style.outlined(
+                palette.panel, palette.stroke, 16
+        ));
         card.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(16));
         addView(card, matchWidth());
 
         card.addView(style.monoLabel(
-                selectedLanguage.pick("Нужно ваше решение", "Your decision is required"),
+                selectedLanguage.pick("Подтверждение записи", "Write approval"),
                 palette.warn
         ));
 
-        TextView title = style.cardTitle("");
-        title.setText(titleFor(decision, palette, selectedLanguage));
+        TextView title = style.cardTitle(selectedLanguage.pick("Перезаписать файл?", "Overwrite this file?"));
+        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         LayoutParams titleLp = matchWidth();
-        titleLp.topMargin = style.dp(14);
+        titleLp.topMargin = style.dp(8);
         card.addView(title, titleLp);
 
+        if (!decision.path.isBlank()) {
+            TextView path = style.monoTrace(decision.path, palette.accent);
+            path.setTypeface(style.monoTypeface());
+            path.setTextIsSelectable(true);
+            LayoutParams pathLp = matchWidth();
+            pathLp.topMargin = style.dp(8);
+            card.addView(path, pathLp);
+        }
+
         if (!decision.reason.isEmpty()) {
-            TextView reason = style.bodySecondary("«" + decision.reason + "»");
+            TextView reason = style.bodySecondary(decision.reason);
             LayoutParams reasonLp = matchWidth();
-            reasonLp.topMargin = style.dp(14);
+            reasonLp.topMargin = style.dp(8);
             card.addView(reason, reasonLp);
         }
 
         if (!decision.preview.isEmpty()) {
-            LinearLayout diff = new LinearLayout(context);
-            diff.setOrientation(VERTICAL);
-            diff.setBackground(style.round(palette.background, 5));
-            diff.setPadding(style.dp(13), style.dp(12), style.dp(13), style.dp(12));
+            LinearLayout diffFrame = new LinearLayout(context);
+            diffFrame.setOrientation(VERTICAL);
+            diffFrame.setBackground(style.round(palette.background, 14));
+            diffFrame.setPadding(style.dp(12), style.dp(12), style.dp(12), style.dp(12));
+
+            HorizontalScrollView scroller = new HorizontalScrollView(context);
+            scroller.setHorizontalScrollBarEnabled(true);
+            scroller.setScrollbarFadingEnabled(true);
+            scroller.setHorizontalFadingEdgeEnabled(true);
+            scroller.setFadingEdgeLength(style.dp(20));
+
+            LinearLayout diffLines = new LinearLayout(context);
+            diffLines.setOrientation(VERTICAL);
             for (String line : decision.preview) {
                 int color = line.startsWith("+")
                         ? palette.ok
@@ -122,80 +142,71 @@ public final class DecisionCardView extends LinearLayout {
                         ? palette.errorText
                         : palette.muted;
                 TextView row = style.monoTrace(line, color);
+                row.setTypeface(style.monoTypeface());
                 row.setSingleLine(true);
-                row.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                diff.addView(row, matchWidth());
+                diffLines.addView(row, new LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
             }
-            TextView summary = style.monoTrace(
-                    "−" + decision.removedLines + " · +" + decision.addedLines,
-                    palette.muted
+            scroller.addView(diffLines);
+            diffFrame.addView(scroller, matchWidth());
+
+            String removed = "−" + decision.removedLines;
+            String added = "+" + decision.addedLines;
+            String summaryText = removed + "  ·  " + added;
+            SpannableString summarySpan = new SpannableString(summaryText);
+            summarySpan.setSpan(
+                    new ForegroundColorSpan(palette.errorText),
+                    0, removed.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
             );
+            summarySpan.setSpan(
+                    new ForegroundColorSpan(palette.ok),
+                    summaryText.length() - added.length(), summaryText.length(),
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            );
+            TextView summary = style.monoTrace("", palette.muted);
+            summary.setText(summarySpan);
+            summary.setContentDescription(selectedLanguage.pick(
+                    "Удалено строк " + decision.removedLines + ", добавлено " + decision.addedLines,
+                    decision.removedLines + " lines removed, " + decision.addedLines + " added"));
             LayoutParams summaryLp = matchWidth();
             summaryLp.topMargin = style.dp(8);
-            diff.addView(summary, summaryLp);
+            diffFrame.addView(summary, summaryLp);
 
             LayoutParams diffLp = matchWidth();
-            diffLp.topMargin = style.dp(14);
-            card.addView(diff, diffLp);
+            diffLp.topMargin = style.dp(12);
+            card.addView(diffFrame, diffLp);
         }
 
-        LinearLayout actions = new LinearLayout(context);
-        actions.setOrientation(HORIZONTAL);
-        TextView confirm = style.primaryButton(
-                selectedLanguage.pick("Перезаписать", "Overwrite"),
-                () -> listener.onDecision(decision.approvalId, true)
-        );
-        LayoutParams confirmLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        actions.addView(confirm, confirmLp);
-        TextView refuse = style.outlinedButton(
-                selectedLanguage.pick("Не трогать", "Leave unchanged"),
-                palette.textSecondary,
-                () -> listener.onDecision(decision.approvalId, false)
-        );
-        LayoutParams refuseLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        refuseLp.leftMargin = style.dp(9);
-        actions.addView(refuse, refuseLp);
-        LayoutParams actionsLp = matchWidth();
-        actionsLp.topMargin = style.dp(14);
-        card.addView(actions, actionsLp);
-
-        TextView note = style.caption(
-                selectedLanguage.pick(
-                        "Спрашиваю только про файлы, которые агент не создавал сам. Отключается в Ядре.",
-                        "Only files created elsewhere require approval. This can be disabled in Core."
-                )
-        );
+        TextView note = style.caption(decision.selfCreated
+                ? selectedLanguage.pick(
+                        "Агент создал файл в этой сессии. Для таких файлов подтверждение можно отключить в настройках ядра.",
+                        "The agent created this file in this session. You can turn off these prompts in Core settings.")
+                : selectedLanguage.pick(
+                        "Для перезаписи этого файла всегда требуется ваше разрешение.",
+                        "Overwriting this file always requires your approval."));
         LayoutParams noteLp = matchWidth();
-        noteLp.topMargin = style.dp(11);
-        addView(note, noteLp);
+        noteLp.topMargin = style.dp(12);
+        card.addView(note, noteLp);
+
+        addActions(card, style,
+                style.primaryButton(selectedLanguage.pick("Перезаписать", "Overwrite"),
+                        () -> listener.onDecision(decision.approvalId, true)),
+                style.outlinedButton(selectedLanguage.pick("Оставить без изменений", "Leave unchanged"),
+                        palette.textSecondary, () -> listener.onDecision(decision.approvalId, false)));
     }
 
-    /** «Перезаписать AGENTS.md?» with the file name set in mono so it reads as a path. */
-    private SpannableString titleFor(
-            Decision decision,
-            Palette palette,
-            UiLanguage language
-    ) {
-        String name = decision.fileName();
-        String text = language.pick("Перезаписать ", "Overwrite ") + name + "?";
-        SpannableString value = new SpannableString(text);
-        int start = text.indexOf(name);
-        if (start >= 0) {
-            value.setSpan(
-                    new TypefaceSpan("monospace"),
-                    start, start + name.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-            );
-            value.setSpan(
-                    new ForegroundColorSpan(palette.accent),
-                    start, start + name.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-            );
-        }
-        return value;
+    /** Full-width actions keep both choices legible at the largest text setting. */
+    static void addActions(LinearLayout card, DeckStyle style, TextView primary, TextView secondary) {
+        LayoutParams first = matchWidth();
+        first.topMargin = style.dp(16);
+        card.addView(primary, first);
+        LayoutParams second = matchWidth();
+        second.topMargin = style.dp(8);
+        card.addView(secondary, second);
     }
 
-    private LayoutParams matchWidth() {
-        return new LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
+    private static LayoutParams matchWidth() {
+        return new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 }

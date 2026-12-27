@@ -20,7 +20,6 @@ import org.junit.runner.RunWith;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 
 import dev.pideck.app.core.GenerationSpeed;
@@ -84,7 +83,7 @@ public final class ConversationLayoutDeviceTest {
             deck.addEntry(new ConsoleEntry(ConsoleEntry.Channel.ERROR, "Достигнут лимит вывода"));
             assertNotNull(findText(deck, "Первый фрагмент"));
             assertNotNull(findText(deck, "Второй фрагмент"));
-            assertNotNull(findText(deck, "ПОВТОРИТЬ ЗАПРОС"));
+            assertNotNull(findText(deck, "Повторить запрос"));
             List<ConsoleEntry> saved = deck.entries();
             assertEquals(4, saved.size());
             assertEquals(ConsoleEntry.Channel.INCOMPLETE, saved.get(1).channel);
@@ -98,7 +97,7 @@ public final class ConversationLayoutDeviceTest {
     }
 
     @Test
-    public void clearSessionsIconFitsBesideNewAtLargestTextScale() {
+    public void newSessionAndHistoryManagementHaveSeparateTargetsAtLargestTextScale() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
         instrumentation.runOnMainSync(() -> {
@@ -106,23 +105,31 @@ public final class ConversationLayoutDeviceTest {
                 SessionsRootView root = new SessionsRootView(context,
                         new DeckStyle(context, Palette.deck(), MAX_TEXT_SCALE), language);
                 SessionsRootView.State state = new SessionsRootView.State();
-                int[] clicks = {0};
-                state.onNewSession = () -> { };
-                state.onClear = () -> clicks[0]++;
+                int[] clicks = {0, 0};
+                state.onNewSession = () -> clicks[0]++;
+                state.onClear = () -> clicks[1]++;
                 root.render(state);
                 measureAt360Dp(context, root);
-                View clear = findDescription(root, language.pick("Очистить сессии", "Clear sessions"));
-                assertNotNull(clear);
-                Rect bounds = boundsIn(root, clear);
-                assertTrue(bounds.right <= root.getWidth());
+                View create = findDescription(root, language.pick("Новая сессия", "New session"));
+                String label = language.pick("Очистить все", "Clear all");
+                View manage = findText(root, label);
+                assertNotNull(create);
+                assertNotNull(manage);
                 int target = Math.round(48f * context.getResources().getDisplayMetrics().density);
-                assertTrue(clear.getWidth() >= target && clear.getHeight() >= target);
-                clear.performClick();
+                for (View action : List.of(create, manage)) {
+                    Rect bounds = boundsIn(root, action);
+                    assertTrue(bounds.left >= 0 && bounds.right <= root.getWidth());
+                    assertTrue(action.getWidth() >= target && action.getHeight() >= target);
+                    assertTrue(action.hasOnClickListeners());
+                }
+                assertTrue(create.performClick());
                 assertEquals(1, clicks[0]);
+                assertEquals(0, clicks[1]);
+                assertTrue(manage.performClick());
+                assertEquals(1, clicks[1]);
                 state.onClear = null;
                 root.render(state);
-                assertEquals(null, findDescription(root,
-                        language.pick("Очистить сессии", "Clear sessions")));
+                assertEquals(null, findText(root, label));
             }
         });
     }
@@ -153,8 +160,7 @@ public final class ConversationLayoutDeviceTest {
             measureAt360Dp(context, deck);
 
             String rate = GenerationSpeed.exact(7.3d, 78L)
-                    .label(UiLanguage.RUSSIAN.locale, UiLanguage.RUSSIAN)
-                    .toUpperCase(Locale.getDefault());
+                    .label(UiLanguage.RUSSIAN.locale, UiLanguage.RUSSIAN);
             deckRef.set(deck);
             rateRef.set(findText(deck, rate));
             copyRef.set(findDescription(deck, "Копировать ответ"));
@@ -186,50 +192,59 @@ public final class ConversationLayoutDeviceTest {
     }
 
     @Test
-    public void weatherToolNameDoesNotWrapOrTouchOtherColumns() {
+    public void toolTargetsFitAndDetailsKeepTheOriginalArguments() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
-        AtomicReference<TraceFeedView> traceRef = new AtomicReference<>();
-        AtomicReference<TextView> verbRef = new AtomicReference<>();
-        AtomicReference<TextView> argumentRef = new AtomicReference<>();
-        AtomicReference<TextView> detailRef = new AtomicReference<>();
-
         instrumentation.runOnMainSync(() -> {
-            TraceFeedView trace = new TraceFeedView(
-                    context,
-                    new DeckStyle(context, Palette.deck(), MAX_TEXT_SCALE),
-                    UiLanguage.RUSSIAN
-            );
-            trace.add("weather", "{\"location\": \"Москва\"}", "готово");
-            int width = Math.round(316f * context.getResources().getDisplayMetrics().density);
-            trace.measure(
-                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            );
-            trace.layout(0, 0, width, trace.getMeasuredHeight());
+            float density = context.getResources().getDisplayMetrics().density;
+            for (UiLanguage language : UiLanguage.values()) {
+                for (Palette palette : List.of(Palette.deck(), Palette.nord())) {
+                    for (boolean web : new boolean[]{false, true}) {
+                        TraceFeedView trace = new TraceFeedView(context,
+                                new DeckStyle(context, palette, MAX_TEXT_SCALE), language);
+                        String tool = web ? "web_research" : "weather";
+                        String raw = web ? "{\"request\":\"https://example.com/\",\"maxSources\":1}"
+                                : "{\"location\": \"Москва\"}";
+                        String title = web ? language.pick("Чтение страницы", "Reading page")
+                                : language.pick("Прогноз погоды", "Weather forecast");
+                        String target = web ? "example.com" : "Москва";
+                        trace.add(tool, raw, "");
+                        assertNotNull(findText(trace, language.pick("В работе", "Running")));
+                        trace.completeLast("готово");
+                        int width = Math.round(316f * density);
+                        trace.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                        trace.layout(0, 0, width, trace.getMeasuredHeight());
 
-            traceRef.set(trace);
-            verbRef.set(findText(trace, "weather"));
-            argumentRef.set(findText(trace, "{\"location\": \"Москва\"}"));
-            detailRef.set(findText(trace, "готово"));
+                        TextView verb = findText(trace, title);
+                        TextView argument = findText(trace, target);
+                        TextView detail = findText(trace, language.pick("Готово", "Done"));
+                        TextView rawDetails = findText(trace, tool + "\n" + raw);
+                        assertNotNull(rawDetails);
+                        assertEquals(View.GONE, rawDetails.getVisibility());
+                        for (TextView label : List.of(verb, argument, detail)) {
+                            assertNotNull(label.getLayout());
+                            for (int line = 0; line < label.getLineCount(); line++) {
+                                assertEquals(0, label.getLayout().getEllipsisCount(line));
+                            }
+                        }
+                        Rect subject = boundsIn(trace, argument);
+                        Rect status = boundsIn(trace, detail);
+                        assertTrue(boundsIn(trace, verb).bottom <= subject.top);
+                        assertTrue(subject.right <= status.left);
+                        assertTrue(status.right <= trace.getWidth());
+                        View toggle = (View) detail.getParent();
+                        assertTrue(toggle.getHeight() >= Math.round(48 * density));
+                        assertTrue(toggle.getContentDescription().toString().contains(target));
+                        assertTrue(toggle.performClick());
+                        assertEquals(View.VISIBLE, rawDetails.getVisibility());
+                        assertTrue(rawDetails.isTextSelectable());
+                        assertTrue(toggle.performClick());
+                        assertEquals(View.GONE, rawDetails.getVisibility());
+                    }
+                }
+            }
         });
-
-        TraceFeedView trace = traceRef.get();
-        TextView verb = verbRef.get();
-        TextView argument = argumentRef.get();
-        TextView detail = detailRef.get();
-        assertNotNull(verb);
-        assertNotNull(argument);
-        assertNotNull(detail);
-        assertEquals(1, verb.getLineCount());
-        assertEquals(0, verb.getLayout().getEllipsisCount(0));
-
-        Rect verbBounds = boundsIn(trace, verb);
-        Rect argumentBounds = boundsIn(trace, argument);
-        Rect detailBounds = boundsIn(trace, detail);
-        assertTrue(verbBounds.right <= argumentBounds.left);
-        assertTrue(argumentBounds.right <= detailBounds.left);
-        assertTrue(detailBounds.right <= trace.getWidth());
     }
 
     @Test

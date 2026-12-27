@@ -184,11 +184,18 @@ public final class ServerProgress {
     public static final class Tap extends FilterInputStream {
         private final byte[] line = new byte[MAX_LINE_BYTES];
         private final LongClock clock;
+        private final Runnable onListening;
+        private boolean listeningNotified;
         private int length;
 
         public Tap(InputStream input, LongClock clock) {
+            this(input, clock, null);
+        }
+
+        public Tap(InputStream input, LongClock clock, Runnable onListening) {
             super(input);
             this.clock = clock;
+            this.onListening = onListening;
         }
 
         @Override
@@ -207,11 +214,25 @@ public final class ServerProgress {
 
         private void observe(byte value) {
             if (value == '\n') {
-                publish(parse(new String(line, 0, length, StandardCharsets.UTF_8), clock.now()));
+                String text = new String(line, 0, length, StandardCharsets.UTF_8);
+                publish(parse(text, clock.now()));
+                if (!listeningNotified && onListening != null && isListeningLine(text)) {
+                    listeningNotified = true;
+                    try {
+                        onListening.run();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
                 length = 0;
             } else if (length < line.length) {
                 line[length++] = value;
             }
+        }
+
+        static boolean isListeningLine(String text) {
+            return text != null && (text.contains("server is listening on")
+                    || text.contains("HTTP server listening")
+                    || text.contains("llama_server: listening on"));
         }
     }
 

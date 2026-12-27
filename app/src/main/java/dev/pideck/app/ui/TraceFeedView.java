@@ -1,211 +1,244 @@
 package dev.pideck.app.ui;
 
-import android.animation.ObjectAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 import dev.pideck.app.core.UiLanguage;
 
-/**
- * The live tool trace: what the agent is touching, one line per call.
- *
- * <p>A long run collapses to its first three calls and its last one, because those are the two
- * things worth reading at a glance — where it started and where it is now. Everything between
- * stays one tap away rather than being dropped.
- */
+/** Tool summaries and expandable original arguments, in execution order. */
 @SuppressLint("ViewConstructor")
 public final class TraceFeedView extends LinearLayout {
-    /** Verbs that create or change something, and so are drawn in the success colour. */
-    private static final List<String> WRITING_VERBS = List.of("write", "create", "edit", "delete");
-
     private static final int ALWAYS_LEADING = 3;
-
     private final DeckStyle style;
-    private final LinearLayout rows;
-    private final TextView expander;
-    private final List<View> rowViews = new ArrayList<>();
-    private ObjectAnimator expanderPulse;
-    private boolean expanded;
     private final UiLanguage language;
+    private final List<ToolRow> rows = new ArrayList<>();
+    private final TextView expander;
+    private boolean expanded;
 
     public TraceFeedView(Context context, DeckStyle style, UiLanguage language) {
         super(context);
         this.style = style;
         this.language = language == null ? UiLanguage.RUSSIAN : language;
-        setOrientation(HORIZONTAL);
-
-        View rule = new View(context);
-        rule.setBackgroundColor(style.palette.stroke);
-        addView(rule, new LayoutParams(style.dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
-
-        rows = new LinearLayout(context);
-        rows.setOrientation(VERTICAL);
-        LayoutParams rowsLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        rowsLp.leftMargin = style.dp(14);
-        addView(rows, rowsLp);
-
-        expander = style.monoTrace("", style.palette.muted);
-        expander.setPadding(0, style.dp(9), 0, style.dp(9));
-        expander.setVisibility(GONE);
-        style.clickable(expander, () -> {
+        setOrientation(VERTICAL);
+        setBackground(style.outlined(style.palette.cardFill, style.palette.strokeFaint, 16));
+        setPadding(style.dp(4), style.dp(4), style.dp(4), style.dp(4));
+        expander = style.inlineAction("", style.palette.accent, () -> {
+            style.hapticTick(this);
             expanded = !expanded;
             applyCollapse();
         });
     }
 
-    /** Appends one call and re-applies the collapse rule. */
-    public void add(String verb, String argument, String detail) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(HORIZONTAL);
-        row.setGravity(Gravity.TOP);
-        row.setPadding(0, style.dp(4), 0, style.dp(5));
-
-        TextView verbView = style.monoTrace(
-                verb, isWriting(verb) ? style.palette.ok : style.palette.accentAlt
-        );
-        verbView.setSingleLine(true);
-        verbView.setEllipsize(TextUtils.TruncateAt.END);
-        verbView.setMaxWidth(style.dp(100));
-        row.addView(verbView, new LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
-
-        TextView argumentView = style.monoTrace(argument, style.palette.muted);
-        argumentView.setSingleLine(true);
-        argumentView.setEllipsize(TextUtils.TruncateAt.END);
-        LayoutParams argumentLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        argumentLp.leftMargin = style.dp(6);
-        row.addView(argumentView, argumentLp);
-
-        if (detail != null && !detail.isEmpty()) {
-            TextView detailView = style.monoTrace(detail, style.palette.muted);
-            detailView.setSingleLine(true);
-            detailView.setEllipsize(TextUtils.TruncateAt.END);
-            detailView.setMaxWidth(style.dp(80));
-            detailView.setGravity(Gravity.END);
-            LayoutParams detailLp = new LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            detailLp.leftMargin = style.dp(8);
-            row.addView(detailView, detailLp);
+    private static String target(String argument) {
+        String value = argument == null ? "" : argument.trim();
+        if (!value.startsWith("{")) return value;
+        try {
+            JSONObject args = new JSONObject(value);
+            for (String key : new String[]{"request", "location", "path", "file", "filePath",
+                    "command", "pattern", "query", "host", "capability"}) {
+                String field = args.optString(key, "").trim();
+                if (!field.isEmpty()) return field;
+            }
+        } catch (JSONException ignored) {
+            // Older transcripts can hold an incomplete JSON object. Preserve it in details.
         }
+        return "";
+    }
 
-        // Tap a call to read its full argument and result; tap again to fold it back.
-        row.setMinimumHeight(style.dp(32));
-        style.clickable(row, () -> toggleRow(row));
-        row.setContentDescription(verb + " " + argument
-                + (detail == null || detail.isEmpty() ? "" : ", " + detail));
+    private static String pageAddress(String value) {
+        if (!value.regionMatches(true, 0, "http://", 0, 7)
+                && !value.regionMatches(true, 0, "https://", 0, 8)) return "";
+        try {
+            URI uri = URI.create(value);
+            if (uri.getHost() == null) return "";
+            String path = uri.getRawPath();
+            return uri.getHost() + (uri.getPort() < 0 ? "" : ":" + uri.getPort())
+                    + (path == null || path.equals("/") ? "" : path);
+        } catch (IllegalArgumentException ignored) {
+            return "";
+        }
+    }
 
-        rows.removeView(expander);
-        rows.addView(row);
-        rowViews.add(row);
+    /** Same concise label for the phase indicator and the transcript. */
+    public static String operation(String verb, String argument, UiLanguage language) {
+        UiLanguage l = language == null ? UiLanguage.RUSSIAN : language;
+        String key = verb == null ? "" : verb.trim().toLowerCase(Locale.ROOT);
+        if (key.startsWith("pideck_")) key = key.substring(7);
+        return switch (key) {
+            case "web_research" -> pageAddress(target(argument)).isEmpty()
+                    ? l.pick("Веб-поиск", "Web search") : l.pick("Чтение страницы", "Reading page");
+            case "weather" -> l.pick("Прогноз погоды", "Weather forecast");
+            case "ping" -> l.pick("Проверка связи", "Checking connection");
+            case "read" -> l.pick("Чтение файла", "Reading file");
+            case "write" -> l.pick("Запись файла", "Writing file");
+            case "create" -> l.pick("Создание файла", "Creating file");
+            case "edit", "edit_text", "replace_lines" -> l.pick("Изменение файла", "Editing file");
+            case "delete" -> l.pick("Удаление файла", "Deleting file");
+            case "bash" -> l.pick("Запуск команды", "Running command");
+            case "code_nav", "grep", "find" -> l.pick("Поиск по проекту", "Project search");
+            case "ls" -> l.pick("Просмотр папки", "Listing folder");
+            case "run_tests" -> l.pick("Запуск тестов", "Running tests");
+            case "load_tools" -> l.pick("Загрузка инструментов", "Loading tools");
+            case "", "tool" -> l.pick("Вызов инструмента", "Tool call");
+            default -> verb;
+        };
+    }
+
+    public void add(String verb, String argument, String detail) {
+        ToolRow row = new ToolRow(getContext(), verb, argument, detail);
+        rows.add(row);
+        addView(row, fullWidth());
         applyCollapse();
     }
 
-    static final int EXPANDED_MAX_LINES = 12;
-
-    private void toggleRow(LinearLayout row) {
-        if (row.getChildCount() < 2) return;
-        TextView argument = (TextView) row.getChildAt(1);
-        boolean open = argument.getMaxLines() == 1;
-        for (int index = 1; index < row.getChildCount(); index++) {
-            TextView column = (TextView) row.getChildAt(index);
-            column.setSingleLine(!open);
-            column.setMaxLines(open ? EXPANDED_MAX_LINES : 1);
-            column.setEllipsize(TextUtils.TruncateAt.END);
-            if (index > 1) column.setMaxWidth(open ? style.dp(140) : style.dp(80));
-        }
-    }
-
-    /** Fills in the result column of the call that is still open. */
     public void completeLast(String detail) {
-        if (rowViews.isEmpty() || detail == null || detail.isEmpty()) return;
-        LinearLayout row = (LinearLayout) rowViews.get(rowViews.size() - 1);
-        TextView detailView = style.monoTrace(detail, style.palette.muted);
-        detailView.setSingleLine(true);
-        detailView.setEllipsize(TextUtils.TruncateAt.END);
-        detailView.setMaxWidth(style.dp(80));
-        detailView.setGravity(Gravity.END);
-        if (row.getChildCount() > 2) row.removeViewAt(2);
-        LayoutParams detailLp = new LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        detailLp.leftMargin = style.dp(8);
-        row.addView(detailView, detailLp);
+        if (rows.isEmpty() || detail == null || detail.isBlank()) return;
+        rows.get(rows.size() - 1).setResult(detail);
     }
 
     public int size() {
-        return rowViews.size();
+        return rows.size();
+    }
+
+    private static LayoutParams fullWidth() {
+        return new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+    }
+
+    private final class ToolRow extends LinearLayout {
+        private final LinearLayout summary;
+        private final TextView state;
+        private final View arrow;
+        private final TextView details;
+        private final String description;
+
+        ToolRow(Context context, String verb, String argument, String detail) {
+            super(context);
+            setOrientation(VERTICAL);
+            Palette p = style.palette;
+            String name = operation(verb, argument, language);
+            String value = target(argument);
+            String address = pageAddress(value);
+            if (!address.isEmpty()) value = address;
+            description = name + (value.isBlank() ? "" : ", " + value);
+
+            summary = new LinearLayout(context) {
+                @Override public CharSequence getAccessibilityClassName() {
+                    return android.widget.Button.class.getName();
+                }
+            };
+            summary.setOrientation(HORIZONTAL);
+            summary.setGravity(Gravity.CENTER_VERTICAL);
+            summary.setBaselineAligned(false);
+            summary.setPadding(style.dp(12), style.dp(8), style.dp(12), style.dp(8));
+            summary.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+            summary.setBackground(style.pressable(0, p.cardFillHover, 0, 14));
+            LinearLayout labels = new LinearLayout(context);
+            labels.setOrientation(VERTICAL);
+            labels.addView(style.rowTitle(name), fullWidth());
+            if (!value.isBlank()) {
+                TextView subject = style.monoTrace(value, p.textSecondary);
+                subject.setMaxLines(1);
+                subject.setEllipsize(TextUtils.TruncateAt.END);
+                LayoutParams lp = fullWidth();
+                lp.topMargin = style.dp(4);
+                labels.addView(subject, lp);
+            }
+            summary.addView(labels, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+            state = style.monoLabel("", p.accent);
+            state.setMaxWidth(style.dp(104));
+            state.setGravity(Gravity.END);
+            LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            lp.setMarginStart(style.dp(8));
+            summary.addView(state, lp);
+            arrow = new View(context) {
+                private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                @Override protected void onDraw(Canvas canvas) {
+                    pen.setStrokeWidth(style.dpf(1.75f));
+                    pen.setStrokeCap(Paint.Cap.ROUND);
+                    pen.setColor(p.textSecondary);
+                    float x = getWidth() / 2f, y = getHeight() / 2f, d = style.dpf(4);
+                    canvas.drawLine(x - d, y - d / 2, x, y + d / 2, pen);
+                    canvas.drawLine(x, y + d / 2, x + d, y - d / 2, pen);
+                }
+            };
+            arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            summary.addView(arrow, new LayoutParams(style.dp(24), style.dp(24)));
+            addView(summary, fullWidth());
+
+            String raw = argument == null || argument.isBlank() ? "" : "\n" + argument;
+            details = style.monoTrace(verb + raw, p.textSecondary);
+            details.setTypeface(style.monoTypeface());
+            details.setTextIsSelectable(true);
+            details.setBackground(style.round(p.background, 14));
+            details.setPadding(style.dp(12), style.dp(12), style.dp(12), style.dp(12));
+            details.setVisibility(GONE);
+            addView(details, fullWidth());
+            style.clickable(summary, () -> {
+                style.hapticTick(summary);
+                boolean open = details.getVisibility() != VISIBLE;
+                details.setVisibility(open ? VISIBLE : GONE);
+                arrow.setRotation(open ? 180 : 0);
+                updateDescription();
+            });
+            setResult(detail);
+        }
+
+        void setResult(String detail) {
+            String value = detail == null ? "" : detail.trim();
+            String lower = value.toLowerCase(Locale.ROOT);
+            int color = style.palette.textSecondary;
+            if (value.isEmpty()) {
+                value = language.pick("В работе", "Running");
+                color = style.palette.accent;
+            } else if (lower.equals("готово") || lower.equals("done") || lower.equals("ok")) {
+                value = language.pick("Готово", "Done");
+                color = style.palette.ok;
+            } else if (lower.equals("ошибка") || lower.equals("error")) {
+                value = language.pick("Ошибка", "Error");
+                color = style.palette.errorText;
+            } else if (lower.contains("passed") || lower.contains("прошли")) {
+                color = style.palette.ok;
+            } else if (lower.matches(".*(error|fail|denied|blocked|ошиб|сбой|отказ|упали|timed out|истекло).*")) {
+                color = style.palette.errorText;
+            }
+            state.setText(value);
+            state.setTextColor(color);
+            updateDescription();
+        }
+
+        private void updateDescription() {
+            summary.setContentDescription(description + ", " + state.getText() + ". "
+                    + (details.getVisibility() == VISIBLE
+                    ? language.pick("Скрыть подробности", "Hide details")
+                    : language.pick("Показать подробности", "Show details")));
+        }
     }
 
     private void applyCollapse() {
-        int hidden = Math.max(0, rowViews.size() - ALWAYS_LEADING - 1);
-        if (hidden == 0 || expanded) {
-            for (View row : rowViews) row.setVisibility(VISIBLE);
-            rows.removeView(expander);
-            stopExpanderPulse();
-            if (hidden > 0) {
-                // Expanded: keep the affordance so the list can be folded back up.
-                showExpander(hidden, true);
-            }
-            return;
+        removeView(expander);
+        int hidden = rows.size() - ALWAYS_LEADING - 1;
+        for (int i = 0; i < rows.size(); i++) {
+            rows.get(i).setVisibility(expanded || i < ALWAYS_LEADING || i == rows.size() - 1 ? VISIBLE : GONE);
         }
-        for (int index = 0; index < rowViews.size(); index++) {
-            boolean visible = index < ALWAYS_LEADING || index == rowViews.size() - 1;
-            rowViews.get(index).setVisibility(visible ? VISIBLE : GONE);
-        }
-        showExpander(hidden, false);
-    }
-
-    private void showExpander(int hidden, boolean open) {
-        expander.setText(open
-                ? language.pick("⋯ свернуть", "⋯ collapse")
-                : String.format(
-                        language.locale,
-                        language.pick("⋯ ещё %d · развернуть", "⋯ %d more · expand"),
-                        hidden
-                ));
-        expander.setVisibility(VISIBLE);
-        rows.removeView(expander);
-        // The last call always stays in view, so the affordance sits above it.
-        int index = open ? rows.getChildCount() : Math.min(ALWAYS_LEADING, rows.getChildCount());
-        rows.addView(expander, index);
-        if (open) {
-            stopExpanderPulse();
-        } else {
-            startExpanderPulse();
-        }
-    }
-
-    private void startExpanderPulse() {
-        if (expanderPulse != null) return;
-        expanderPulse = style.boundedPulse(expander, 0.2f, 1_800L);
-    }
-
-    private void stopExpanderPulse() {
-        if (expanderPulse == null) return;
-        expanderPulse.cancel();
-        expanderPulse = null;
-        expander.setAlpha(1f);
-    }
-
-    @Override
-    protected void onDetachedFromWindow() {
-        stopExpanderPulse();
-        super.onDetachedFromWindow();
-    }
-
-    private static boolean isWriting(String verb) {
-        return WRITING_VERBS.contains(verb.toLowerCase(Locale.ROOT));
+        if (hidden <= 0) return;
+        expander.setText(expanded ? language.pick("Свернуть список", "Collapse list")
+                : language.pick("Показать ещё ", "Show more · ") + hidden);
+        addView(expander, expanded ? getChildCount() : ALWAYS_LEADING, fullWidth());
     }
 }

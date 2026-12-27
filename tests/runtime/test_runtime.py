@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest import mock
 
@@ -58,7 +60,7 @@ def tiny_model(content: bytes, expected_sha: str | None = None) -> dict:
         },
         "runtime": {
             "serverFlavor": "stock",
-            "minimumLlamaCppVersion": "b10092",
+            "minimumLlamaCppVersion": "b13159",
             "recommendedContext": 1024,
             "maximumTestedContext": 2048,
             "parallelSlots": 1,
@@ -334,12 +336,12 @@ class RuntimeTestCase(unittest.TestCase):
 
     def test_probe_requires_every_managed_extension_including_tool_router(self) -> None:
         compatibility = {
-            "pi": {"version": "0.82.1"},
+            "pi": {"version": "1.12.0"},
             "node": {"minimumVersion": "22.19.0"},
             "llamaCpp": {
                 "owner": "android-native",
-                "minimumVersion": "b10092",
-                "maximumTestedVersion": "b10092",
+                "minimumVersion": "b13159",
+                "maximumTestedVersion": "b13159",
             },
         }
         common.atomic_write_json(
@@ -363,7 +365,7 @@ class RuntimeTestCase(unittest.TestCase):
             path.write_text("fixture\n", encoding="utf-8")
 
         versions = [
-            mock.Mock(returncode=0, stdout="0.82.1\n"),
+            mock.Mock(returncode=0, stdout="1.12.0\n"),
             mock.Mock(returncode=0, stdout="v22.19.0\n"),
             mock.Mock(returncode=0, stdout="Python 3.14.0\n"),
         ]
@@ -377,7 +379,7 @@ class RuntimeTestCase(unittest.TestCase):
 
         bridge.TOOL_ROUTER_EXTENSION.write_text("fixture\n", encoding="utf-8")
         versions = [
-            mock.Mock(returncode=0, stdout="0.82.1\n"),
+            mock.Mock(returncode=0, stdout="1.12.0\n"),
             mock.Mock(returncode=0, stdout="v22.19.0\n"),
             mock.Mock(returncode=0, stdout="Python 3.14.0\n"),
         ]
@@ -392,30 +394,30 @@ class RuntimeTestCase(unittest.TestCase):
     def test_probe_reads_linked_pi_version_without_starting_node(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pideck-pi-link-") as directory:
             root = Path(directory)
-            package = root / "pi" / "0.82.1" / "node_modules" / "@earendil-works" / "pi-coding-agent"
-            (package / "dist").mkdir(parents=True)
-            (package / "dist" / "cli.js").write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            package = root / "pi" / "1.12.0" / "node_modules" / "@earendil-works" / "pi-coding-agent"
+            (package / "dist" / "bundle").mkdir(parents=True)
+            (package / "dist" / "bundle" / "cli.js").write_text("#!/usr/bin/env node\n", encoding="utf-8")
             manifest = package / "package.json"
             manifest.write_text(json.dumps(
-                {"name": "@earendil-works/pi-coding-agent", "version": "0.82.1"}
+                {"name": "@earendil-works/pi-coding-agent", "version": "1.12.0"}
             ), encoding="utf-8")
             dot_bin = package.parents[1] / ".bin"
             dot_bin.mkdir()
-            (dot_bin / "pi").symlink_to("../@earendil-works/pi-coding-agent/dist/cli.js")
+            (dot_bin / "pi").symlink_to("../@earendil-works/pi-coding-agent/dist/bundle/cli.js")
             link = root / "bin" / "pi"
             link.parent.mkdir()
             link.symlink_to(dot_bin / "pi")
-            self.assertEqual("0.82.1", launcher.installed_pi_version(link))
+            self.assertEqual("1.12.0", launcher.installed_pi_version(link))
 
             manifest.write_text(json.dumps(
-                {"name": "someone-else", "version": "0.82.1"}
+                {"name": "someone-else", "version": "1.12.0"}
             ), encoding="utf-8")
             self.assertIsNone(launcher.installed_pi_version(link))
             manifest.write_text('{"name": "@earendil-works/pi-coding-agent"}', encoding="utf-8")
             self.assertIsNone(launcher.installed_pi_version(link))
             manifest.write_text("not json", encoding="utf-8")
             self.assertIsNone(launcher.installed_pi_version(link))
-            (package / "dist" / "cli.js").unlink()
+            (package / "dist" / "bundle" / "cli.js").unlink()
             self.assertIsNone(launcher.installed_pi_version(link), "a dangling link was trusted")
             self.assertIsNone(launcher.installed_pi_version(root / "missing"))
 
@@ -912,6 +914,267 @@ class RuntimeTestCase(unittest.TestCase):
             bridge.incomplete_answer_reason(fragment, "桥梁", False, True),
         )
 
+    def _tarkh_model(self):
+        model = tiny_model(b"native")
+        model.update(id="qwen4-tarkh", status="CANDIDATE")
+        model["runtime"].update(serverFlavor="tarkh", minimumLlamaCppVersion="tarkh-2.4.2",
+                                recommendedContext=16384, maximumTestedContext=16384, requiresJinja=False)
+        model["agent"]["maxTokens"] = 768
+        model["artifact"] = dict(file="Qwen4-35B-A3B-Tarkh-v2-M.tarkh", bytes=8544550912,
+                                 sha256="40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993")
+        install_catalog(model)
+        return model
+
+    def test_tarkh_pinned_artifact_is_native_only(self):
+        model = self._tarkh_model()
+        self.assertEqual(model_store.model_by_id(model["id"]), model)
+        self.assertFalse(model_store.slot_snapshots(model))
+        self.assertFalse(model_store.adaptive_reasoning_budget_enabled(model))
+        self.assertFalse(model_store.adaptive_thinking_enabled(model))
+        for section, field, value in [
+            ("runtime", "serverFlavor", "stock"), ("runtime", "requiresJinja", True),
+            ("runtime", "recommendedContext", 6144), ("runtime", "maximumTestedContext", 12288),
+            ("runtime", "maximumTestedContext", 16384.0), ("runtime", "maximumTestedContext", 32768),
+            ("runtime", "minimumLlamaCppVersion", "tarkh-2.3.0"),
+            ("runtime", "minimumLlamaCppVersion", "b13159"), ("runtime", "serverArgs", ["--jinja"]),
+            ("artifact", "file", "other.tarkh"), ("artifact", "sha256", "a" * 64),
+            ("artifact", "bytes", 1),
+        ]:
+            with self.subTest(field=field):
+                changed = json.loads(json.dumps(model))
+                changed[section][field] = value
+                with self.assertRaises(common.PiDeckError):
+                    model_store.validate_model(changed)
+        fake = tiny_model(b"GGUF")
+        fake["artifact"]["file"] = model["artifact"]["file"]
+        with self.assertRaises(common.PiDeckError):
+            model_store.validate_model(fake)
+        with self.assertRaises(common.PiDeckError) as exc:
+            server_supervisor.effective_server_arguments(model, Path("/private/model"), 5, 8080, "A"*43)
+        self.assertEqual(exc.exception.code, "NATIVE_RUNTIME_REQUIRED")
+        with mock.patch.object(server_supervisor, "verify_private") as verify:
+            with self.assertRaises(common.PiDeckError) as exc:
+                server_supervisor.start_server(dict(operationId=operation_id(), modelId=model["id"]))
+            self.assertEqual(exc.exception.code, "NATIVE_RUNTIME_REQUIRED")
+            verify.assert_not_called()
+
+    def test_tarkh_default_and_explicit_windows(self):
+        catalog = json.loads((RUNTIME_ROOT.parent / "models-v2.json").read_text())
+        common.atomic_write_json(model_store.CATALOG_PATH, catalog)
+        for entry in catalog["models"]:
+            model_id = entry["id"]
+            request = {"modelId": model_id}
+            with self.subTest(model=model_id):
+                self.assertEqual(model_store.model_by_id(model_id, request), entry)
+                if model_id != "qwen4-tarkh":
+                    self.assertIsNone(model_store.tarkh_context(request))
+                    with self.assertRaises(common.PiDeckError):
+                        model_store.model_by_id(model_id, dict(request, tarkhContext=16384))
+                    continue
+                self.assertEqual(model_store.tarkh_context(request), 16384)
+                self.assertEqual(entry["runtime"]["recommendedContext"], 16384)
+                self.assertEqual(entry["runtime"]["maximumTestedContext"], 16384)
+                for size in (4096, 8192, 12288, 16384):
+                    selected = model_store.model_by_id(model_id, dict(request, tarkhContext=size))
+                    self.assertEqual(selected["runtime"]["recommendedContext"], size)
+                    self.assertEqual(model_store.pi_advertised_context_window(selected), size + 4096)
+                    settings = model_store.ensure_pi_compaction_settings(selected)
+                    self.assertEqual(size - 768, size + 4096 - settings["reserveTokens"])
+                self.assertEqual(model_store.model_by_id(model_id), entry)
+        stale = self._tarkh_model()
+        stale["runtime"]["recommendedContext"] = 8192
+        install_catalog(stale)
+        with self.assertRaises(common.PiDeckError) as failure:
+            model_store.model_by_id(stale["id"])
+        self.assertEqual(failure.exception.code, "INVALID_CATALOG")
+
+    def test_tarkh_prefill_respects_physical_window(self):
+        value = fake_bridge()
+        value.config["modelId"] = "qwen4-tarkh"
+        op = value.active_operation_id = operation_id()
+        for size in (4096, 8192, 12288, 16384):
+            value.context_window = size
+            value._mark_operation(op)
+            cursor = value.journal.sequence
+            for attempt, processed, total in [(1, size, size), (2, size + 1, size + 1),
+                                               (3, size, size + 4096)]:
+                value._handle_extension_ui({
+                    "method": "setStatus", "statusKey": "pideck-prefill",
+                    "statusText": json.dumps(dict(operationId=op, attempt=attempt,
+                                                  processed=processed, total=total)),
+                })
+            _, events = value.journal.after(cursor, 0)
+            self.assertEqual([e["payload"]["prefill"] for e in events],
+                             [dict(processed=size, total=size)])
+
+    def test_tarkh_authenticated_adoption(self):
+        m = self._tarkh_model()
+        req = dict(operationId=operation_id(), modelId=m["id"], modelSha256=m["artifact"]["sha256"],
+                   owner="android-native", runtimeBuild="tarkh-2.4.2", port=8080, apiKey="A"*43, pid=4242,
+                   decodeThreads=5, batchThreads=8, decodeCpuSet="3-7", batchCpuSet="0-7")
+        for field, value in (("owner", "termux"), ("runtimeBuild", "b13159"), ("port", 1234),
+                             ("modelSha256", "b"*64), ("apiKey", "short")):
+            with self.subTest(field=field), mock.patch.object(server_supervisor, "strict_health") as probe:
+                with self.assertRaises(common.PiDeckError):
+                    server_supervisor.adopt_external_server({**req, field: value})
+                probe.assert_not_called()
+
+        def reply(code, payload):
+            return mock.Mock(status=code, read=mock.Mock(return_value=json.dumps(payload).encode()))
+
+        for ctx in (None, False, "16384", 16384.0, 4096, 8192, 12288, 32768):
+            with self.subTest(max_ctx=ctx), mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn:
+                conn.return_value.getresponse.side_effect = [
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": ctx})
+                ]
+                with self.assertRaises(common.PiDeckError):
+                    server_supervisor.adopt_external_server(req)
+                self.assertFalse(server_supervisor.PI_MODELS.exists())
+        for health, version, challenge, answer, alias in [
+            ("loading", "2.4.2", 401, 200, m["id"]), ("ok", "2.3.0", 401, 200, m["id"]),
+            ("ok", "2.4.2", 200, 200, m["id"]), ("ok", "2.4.2", 401, 302, m["id"]),
+            ("ok", "2.4.2", 401, 401, m["id"]), ("ok", "2.4.2", 401, 200, "wrong"),
+        ]:
+            with self.subTest(case=(health, version, challenge, answer, alias)), mock.patch.object(
+                server_supervisor.http.client, "HTTPConnection"
+            ) as conn:
+                conn.return_value.getresponse.side_effect = [
+                    reply(200, {"status": health, "engine_version": version, "max_ctx": 16384}),
+                    reply(challenge, {}), reply(answer, {"data": [{"id": alias}]})
+                ]
+                with self.assertRaises(common.PiDeckError):
+                    server_supervisor.adopt_external_server(req)
+                self.assertFalse(server_supervisor.SERVER_API_KEY.exists())
+                self.assertFalse(server_supervisor.PI_MODELS.exists())
+
+        with mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn, \
+             mock.patch.object(server_supervisor, "_wake_lock"):
+            conn.return_value.getresponse.side_effect = [
+                reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 16384}),
+                reply(401, {}), reply(200, {"data": [{"id": m["id"]}]})
+            ]
+            result = server_supervisor.adopt_external_server(req)
+            self.assertEqual(result["state"], "READY")
+            self.assertEqual(result["tarkhContext"], 16384)
+            self.assertNotIn(req["apiKey"], json.dumps(result))
+            self.assertEqual(conn.return_value.request.call_args_list, [
+                mock.call("GET", "/health", headers={}), mock.call("GET", "/v1/models", headers={}),
+                mock.call("GET", "/v1/models", headers={"Authorization": "Bearer " + req["apiKey"]}),
+            ])
+            profile = common.read_json(server_supervisor.PI_MODELS)["providers"]["pideck"]
+            self.assertEqual(profile["baseUrl"], "http://127.0.0.1:8080/v1")
+            self.assertEqual(profile["models"][0]["contextWindow"], 20480)
+            self.assertFalse(profile["models"][0]["reasoning"])
+            self.assertNotIn("thinkingFormat", profile["compat"])
+            status = common.read_json(server_supervisor.SERVER_STATUS)
+            self.assertNotIn(req["apiKey"], json.dumps(status))
+            common.atomic_write_json(server_supervisor.SERVER_STATUS, {**status, "runtimeBuild": "b13159"})
+            self.assertEqual(server_supervisor.read_server_status()["state"], "CRASHED")
+
+    def test_tarkh_window_is_request_local_and_checked_against_native_health(self):
+        m = self._tarkh_model()
+        req = dict(operationId=operation_id(), modelId=m["id"], modelSha256=m["artifact"]["sha256"],
+                   owner="android-native", runtimeBuild="tarkh-2.4.2", port=8080, apiKey="A"*43, pid=4242,
+                   decodeThreads=5, batchThreads=8, decodeCpuSet="3-7", batchCpuSet="0-7")
+        with mock.patch.object(server_supervisor, "strict_health") as health:
+            for bad in [None, True, 4095, 4097, "4096", 8192.0, "16384", 16384.0, 16385, 32768, [8192]]:
+                with self.subTest(value=bad), self.assertRaises(common.PiDeckError):
+                    server_supervisor.adopt_external_server(dict(req, tarkhContext=bad))
+            with self.assertRaises(common.PiDeckError):
+                server_supervisor.adopt_external_server(req, dict(req, tarkhContext=4096))
+            health.assert_not_called()
+        for size in (4096, 8192, 12288, 16384):
+            profile = dict(req, tarkhContext=size)
+            model = model_store.model_by_id(m["id"], profile)
+            settings = model_store.ensure_pi_compaction_settings(model)
+            self.assertEqual(settings["keepRecentTokens"], min(3072, size // 4))
+            self.assertEqual(settings["reserveTokens"], 4096 + 768)
+            reply = lambda code, data: mock.Mock(status=code, read=mock.Mock(return_value=json.dumps(data).encode()))
+            with mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn, mock.patch.object(server_supervisor, "_wake_lock"):
+                conn.return_value.getresponse.side_effect = [
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": size}),
+                    reply(401, {}), reply(200, {"data": [{"id": m["id"]}]}),
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 4096 if size!=4096 else 8192}),
+                ]
+                server_supervisor.adopt_external_server(profile, profile)
+                self.assertEqual(server_supervisor.read_server_status()["state"], "CRASHED")
+            desc = common.read_json(server_supervisor.PI_MODELS)["providers"]["pideck"]["models"][0]
+            self.assertEqual(desc["contextWindow"], size + 4096)
+            self.assertEqual(common.read_json(server_supervisor.SERVER_STATUS)["tarkhContext"], size)
+            self.assertEqual(model_store.model_by_id(m["id"]), m)
+        other = tiny_model(b"foo")
+        install_catalog(other)
+        with self.assertRaises(common.PiDeckError):
+            model_store.model_by_id(other["id"], dict(modelId=other["id"], tarkhContext=4096))
+
+    def test_tarkh_legacy_or_stale_window_requires_readoption(self):
+        m = self._tarkh_model()
+        legacy = dict(modelId=m["id"], state="READY", owner="android-native", modelSha256=m["artifact"]["sha256"],
+                      runtimeBuild="tarkh-2.4.2", port=8080)
+        common.atomic_write_json(server_supervisor.SERVER_STATUS, legacy)
+        with mock.patch.object(server_supervisor, "strict_health") as health:
+            self.assertEqual(server_supervisor.read_server_status()["state"], "CRASHED")
+            health.assert_not_called()
+        server_supervisor._write_pi_models("A"*43, 8080, m)
+        with self.assertRaises(common.PiDeckError) as failure:
+            launcher.agent_once(dict(modelId=m["id"], agentMode="agent", accessProfile="read_only",
+                               operationId=operation_id(), prompt="read fixture", tarkhContext=4096))
+        self.assertEqual(failure.exception.code, "INVALID_CONTEXT")
+
+    def test_tarkh_reconfigure_validates_context_and_restores_usage(self):
+        m = self._tarkh_model()
+        value = fake_bridge()
+        request = dict(schemaVersion=1, modelId=m["id"], operationId=operation_id(),
+                       accessProfile="read_only", sessionId=value.session_id, tarkhContext=12288)
+        common.atomic_write_bytes(server_supervisor.SERVER_API_KEY, b"A"*43, 0o600)
+        common.atomic_write_json(bridge.SESSION_CHECKPOINT, dict(schemaVersion=1,
+            sessionId=value.session_id, sessionStats=dict(contextUsage=dict(tokens=3072, contextWindow=4096))))
+        server = dict(modelId=m["id"], state="READY", modelSha256=m["artifact"]["sha256"], port=8080, tarkhContext=4096)
+        with mock.patch.object(bridge, "read_server_status", return_value=server), \
+             mock.patch.object(bridge, "strict_health"), mock.patch.object(bridge.PiRpcChild, "start"):
+            with self.assertRaises(common.PiDeckError):
+                value.reconfigure(request)
+            self.assertFalse(value.child.stopped)
+            server["tarkhContext"] = 12288
+            self.assertEqual(value.reconfigure(request)["tarkhContext"], 12288)
+            self.assertEqual(value.config["tarkhContext"], 12288)
+            self.assertEqual(value.context_window, 12288)
+            self.assertEqual(value.session_stats["contextUsage"]["percent"], 25)
+            self.assertEqual(common.read_json(bridge.BRIDGE_CONFIG)["tarkhContext"], 12288)
+            self.assertEqual(value.state()["tarkhContext"], 12288)
+            other = tiny_model(b"other")
+            install_catalog(other)
+            server.pop("tarkhContext")
+            server.update(modelId=other["id"], modelSha256=other["artifact"]["sha256"])
+            request.pop("tarkhContext")
+            request.update(modelId=other["id"], operationId=operation_id())
+            self.assertNotIn("tarkhContext", value.reconfigure(request))
+            self.assertNotIn("tarkhContext", value.state())
+            self.assertNotIn("tarkhContext", common.read_json(bridge.BRIDGE_CONFIG))
+            self.assertEqual(value.context_window, other["runtime"]["recommendedContext"])
+
+    def test_tarkh_pi_omits_llama_cache_in_rpc_and_once(self):
+        m = self._tarkh_model()
+        for path in RUNTIME_ROOT.glob("pideck-*"):
+            if path.name != "pideck-local-cache.ts":
+                shutil.copyfile(path, common.BASE / "runtime" / path.name)
+        request = dict(modelId=m["id"], agentMode="agent", accessProfile="read_only", operationId=operation_id(),
+                       bootstrapOperationId=operation_id(), prompt="read fixture")
+        for size in (16384, 4096, 8192, 12288):
+            if size != 16384:
+                request["tarkhContext"] = size
+            for launch in (bridge.PiRpcChild(mock.Mock(config=request)).start, lambda: launcher.agent_once(request)):
+                with mock.patch.object(subprocess, "Popen", side_effect=InterruptedError) as popen:
+                    with self.assertRaises(InterruptedError):
+                        launch()
+                    self.assertNotIn(str(bridge.LOCAL_CACHE_EXTENSION), popen.call_args.args[0])
+                    self.assertIn("--no-mcp", popen.call_args.args[0])
+                    env = popen.call_args.kwargs["env"]
+                    for key in ("SLOT_SNAPSHOTS", "CROSS_SESSION_PREFIX", "ADAPTIVE_THINKING",
+                                "ADAPTIVE_REASONING_BUDGET", "STABLE_TOOL_CHOICE_PREFIX"):
+                        self.assertEqual(env["PIDECK_" + key], "0")
+                    self.assertEqual(env["PIDECK_REAL_CONTEXT_WINDOW"], str(size))
+
     def test_external_server_adoption_is_health_bound_and_exact(self) -> None:
         model = tiny_model(b"GGUF")
         install_catalog(model)
@@ -921,7 +1184,7 @@ class RuntimeTestCase(unittest.TestCase):
             "modelId": model["id"],
             "modelSha256": model["artifact"]["sha256"],
             "owner": "android-native",
-            "runtimeBuild": "b10092",
+            "runtimeBuild": "b13159",
             "port": 8080,
             "apiKey": "A" * 43,
             "pid": 4242,
@@ -987,7 +1250,7 @@ class RuntimeTestCase(unittest.TestCase):
                 )
 
                 request["operationId"] = operation_id()
-                request["runtimeBuild"] = "b10092"
+                request["runtimeBuild"] = "b13159"
                 with self.assertRaises(common.PiDeckError) as raised:
                     server_supervisor.adopt_external_server(request)
                 self.assertEqual("WRONG_RUNTIME", raised.exception.code)
@@ -1025,7 +1288,7 @@ class RuntimeTestCase(unittest.TestCase):
         )
 
         request["operationId"] = operation_id()
-        request["runtimeBuild"] = "b10092"
+        request["runtimeBuild"] = "b13159"
         with self.assertRaises(common.PiDeckError) as raised:
             server_supervisor.adopt_external_server(request)
         self.assertEqual("WRONG_RUNTIME", raised.exception.code)
@@ -1099,8 +1362,18 @@ class RuntimeTestCase(unittest.TestCase):
     def test_terminal_prefix_reuse_requires_the_measured_artifact_and_runtime(self) -> None:
         catalog = json.loads((Path(__file__).resolve().parents[2]
                               / "app/src/main/assets/models-v2.json").read_text("utf-8"))
-        expected = {"lfm2.5-2.6b-qad", "k2-horizon-3.7b", "qwen3.8-4b-distill",
-                    "bonsai2-4b", "bonsai2-9b"}
+        expected = {
+            "qwen3.5-0.8b",
+            "lfm3-1.7b-qad",
+            "lfm2.5-2.6b-qad",
+            "minicpm5-2b",
+            "nanbeige4.3-3b",
+            "qwen3.5-4b-q4_0",
+            "k2-horizon-3.7b",
+            "qwen3.8-4b-distill",
+            "bonsai2-4b",
+            "bonsai2-9b",
+        }
         for entry in catalog["models"]:
             with self.subTest(model=entry["id"]):
                 self.assertEqual(entry["id"] in expected,
@@ -1123,7 +1396,7 @@ class RuntimeTestCase(unittest.TestCase):
                 runtime = entry["runtime"]
                 self.assertEqual(
                     (runtime["serverFlavor"], runtime["minimumLlamaCppVersion"])
-                    == ("stock", "b10092"),
+                    == ("stock", "b13159"),
                     model_store.cross_session_prefix(entry),
                 )
         stock = tiny_model(b"GGUF")
@@ -1220,7 +1493,7 @@ class RuntimeTestCase(unittest.TestCase):
             "modelId": model["id"],
             "modelSha256": model["artifact"]["sha256"],
             "owner": "android-native",
-            "runtimeBuild": "b10092",
+            "runtimeBuild": "b13159",
             "port": 8080,
             "apiKey": "A" * 43,
             "decodeThreads": 5,
@@ -1569,6 +1842,7 @@ class RuntimeTestCase(unittest.TestCase):
             )
 
         self.assertTrue(matches(existing))
+        self.assertFalse(matches(dict(existing, tarkhContext=8192)))
         stale_version = dict(existing)
         stale_version.pop("piContextContractVersion")
         self.assertFalse(matches(stale_version))
@@ -3971,6 +4245,56 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertEqual("ABORT_UNCONFIRMED", events[-1]["payload"]["code"])
         self.assertEqual(target, value.active_operation_id)
 
+    def test_ping_result_requires_a_matching_unexpired_android_approval(self) -> None:
+        value = fake_bridge()
+        op = operation_id()
+        value._prompt(op, {"message": "Попингуй яндекс"})
+        request = {"id": "ping1", "method": "input", "title": "pideck_ping",
+                   "placeholder": "yandex.ru"}
+        value._handle_extension_ui(request)
+        event = value.journal.after(0, 0)[1][-1]
+        self.assertEqual("APPROVAL_REQUESTED", event["type"])
+        self.assertEqual({"kind": "ping", "host": "yandex.ru"}, event["payload"]["decision"])
+        result = "Ответов 0/4, потери 100%. Задержку измерить не удалось."
+        reply = {"approvalId": "ping1", "confirmed": True, "pingResult": result}
+        for identifier, payload in [(operation_id(), reply), (op, {**reply, "pingResult": ""}),
+                                    (op, {**reply, "pingResult": "a" * 2049})]:
+            with self.assertRaises(common.PiDeckError):
+                value._approval_decision(identifier, payload)
+        value._approval_decision(op, reply)
+        self.assertEqual(result, value.child.sent[-1]["value"])
+        with self.assertRaises(common.PiDeckError):
+            value._approval_decision(op, reply)
+        value._handle_extension_ui({**request, "id": "ping2"})
+        value._approval_decision(op, {**reply, "approvalId": "ping2", "confirmed": False})
+        self.assertTrue(value.child.sent[-1]["cancelled"])
+        self.assertNotIn("value", value.child.sent[-1])
+        value.handle_pi_message({"type": "tool_execution_end", "toolName": "pideck_ping",
+                                 "result": {"details": {"cancelled": True}}})
+        trace = value.journal.after(0, 0)[1][-1]["payload"]
+        self.assertEqual("cancelled", trace["verificationStatus"])
+        self.assertNotIn("testReceipt", trace)
+        value._handle_extension_ui({**request, "id": "ping3"})
+        value.pending_approvals["ping3"]["expiresMonotonic"] = 0
+        with self.assertRaises(common.PiDeckError):
+            value._approval_decision(op, {**reply, "approvalId": "ping3"})
+        self.assertTrue(value.child.sent[-1]["cancelled"])
+        self.assertNotIn(result, bridge.AUDIT_LOG.read_text(encoding="utf-8"))
+
+    def test_ping_rejects_shell_text_and_restricted_modes(self) -> None:
+        for mode, profile, host in [
+            ("chat", "confirm_changes", "yandex.ru"), ("agent", "read_only", "yandex.ru"),
+            ("agent", "unknown", "yandex.ru"), ("agent", "confirm_changes", "x; pwd"),
+            ("agent", "autonomous", "a.b\n"), ("agent", "confirm_changes", "a" * 254)
+        ]:
+            value = fake_bridge()
+            value.config.update(agentMode=mode, accessProfile=profile)
+            value.active_operation_id, value.active_operation_kind = operation_id(), "prompt"
+            value._handle_extension_ui({"id": "invalid", "method": "input",
+                                        "title": "pideck_ping", "placeholder": host})
+            self.assertFalse(value.pending_approvals)
+            self.assertTrue(value.child.sent[-1]["cancelled"])
+
     def test_approval_ttl_replay_and_restart_are_deny_by_default(self) -> None:
         value = fake_bridge()
         identifier = operation_id()
@@ -4186,6 +4510,41 @@ class RuntimeTestCase(unittest.TestCase):
             )
             fsync.assert_called_once()
 
+    def test_bridge_streams_events_with_tcp_nodelay_on_a_reused_socket(self) -> None:
+        value = fake_bridge()
+        socket_options = []
+
+        class InspectHandler(bridge.BridgeHandler):
+            def setup(self) -> None:
+                super().setup()
+                socket_options.append(
+                    self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                )
+
+        with bridge.BridgeHttpServer(("127.0.0.1", 0), value) as server:
+            server.RequestHandlerClass = InspectHandler
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            client = HTTPConnection(*server.server_address, timeout=2)
+            try:
+                for cursor, text in enumerate(("ab", "cd")):
+                    event = value.journal.append(
+                        "MODEL_OUTPUT_DELTA", "turn", value.session_id, {"delta": text}
+                    )
+                    client.request(
+                        "GET",
+                        f"/v1/events?after={cursor}&timeoutMs=0",
+                        headers={"X-PiDeck-Token": value.token.decode("ascii")},
+                    )
+                    with client.getresponse() as response:
+                        self.assertEqual(200, response.status)
+                        self.assertEqual([event], json.loads(response.read())["events"])
+                self.assertEqual([1], socket_options)
+            finally:
+                client.close()
+                server.shutdown()
+                thread.join(timeout=3)
+
     def test_http_bridge_requires_token_and_uses_constant_contract(self) -> None:
         value = fake_bridge()
         server = bridge.BridgeHttpServer(("127.0.0.1", 0), value)
@@ -4377,6 +4736,19 @@ class SessionListingTestCase(unittest.TestCase):
     def setUp(self) -> None:
         shutil.rmtree(common.BASE, ignore_errors=True)
         common.ensure_private_layout()
+
+    def test_delete_preview_counts_archived_entries_without_following_links(self) -> None:
+        for name in ("one", "two"):
+            (common.BASE / "sessions" / name).mkdir()
+        launcher.archive_sessions()
+        (common.BASE / "sessions" / "three").mkdir()
+        launcher.archive_sessions()
+        (common.BASE / "sessions" / "four").mkdir()
+        (common.BASE / "session-archive" / "link").symlink_to(common.BASE / "sessions")
+        listing = launcher.list_sessions()
+        self.assertEqual(3, listing["archivedCount"])
+        self.assertEqual(1, listing["count"])
+        self.assertTrue((common.BASE / "sessions" / "four").exists())
 
     def test_empty_session_directory_lists_nothing(self) -> None:
         listing = launcher.list_sessions()
@@ -4628,6 +5000,108 @@ class SessionListingTestCase(unittest.TestCase):
         self.assertEqual(
             sum(child.stat().st_size for child in folder.iterdir()), session["bytes"]
         )
+
+    def test_required_live_tools_respects_negations_and_avoids_bare_seichas(self) -> None:
+        self.assertEqual(
+            frozenset(),
+            bridge.required_live_tools("Не проверяй в сети, какая текущая версия алгоритма"),
+        )
+        self.assertEqual(
+            frozenset(),
+            bridge.required_live_tools("Что сейчас значит слово погода в контексте алгоритма?"),
+        )
+        self.assertEqual(
+            frozenset(),
+            bridge.required_live_tools("Почему сейчас падает тест погоды?"),
+        )
+        self.assertEqual(
+            frozenset({"web_research", "weather"}),
+            bridge.required_live_tools("Погода сейчас в Москве?"),
+        )
+
+    def test_tool_markup_detects_minicpm5_and_python_pseudo_calls(self) -> None:
+        self.assertTrue(
+            bridge.looks_like_tool_markup(
+                '<function name="read"><param name="path">README.md</param></function>'
+            )
+        )
+        self.assertTrue(
+            bridge.looks_like_tool_markup(
+                "```python\npideck_edit_text(path='a.py', oldText='1', newText='2')\n```"
+            )
+        )
+        self.assertTrue(bridge.looks_like_tool_markup("<|call>code_nav(query='divide')"))
+        self.assertFalse(
+            bridge.looks_like_tool_markup("```python\ndef add(a, b):\n    return a + b\n```")
+        )
+
+    def test_adaptive_reasoning_budget_covers_b13159_reasoning_models(self) -> None:
+        model = tiny_model(b"GGUF")
+        model["runtime"]["reasoningMode"] = "on"
+        model["runtime"]["serverArgs"] = ["--reasoning-budget", "384", "--cache-ram", "512"]
+        model["source"]["architecture"] = "lfm3"
+        self.assertFalse(model_store.adaptive_thinking_enabled(model))
+        self.assertTrue(model_store.adaptive_reasoning_budget_enabled(model))
+        self.assertEqual(384, model_store.deep_reasoning_budget(model))
+
+        for arch in ("qwen3.5", "minicpm5", "nanbeige"):
+            model["source"]["architecture"] = arch
+            self.assertTrue(model_store.adaptive_thinking_enabled(model), arch)
+
+    def test_bridge_reconfigure_updates_idle_bridge_and_rejects_active_turn(self) -> None:
+        model = tiny_model(b"GGUF")
+        install_catalog(model)
+        common.atomic_write_bytes(server_supervisor.SERVER_API_KEY, ("K" * 43).encode("ascii"), 0o600)
+        common.atomic_write_json(
+            server_supervisor.SERVER_STATUS,
+            {
+                "schemaVersion": 1,
+                "state": "READY",
+                "owner": server_supervisor.EXTERNAL_OWNER,
+                "modelId": model["id"],
+                "modelSha256": model["artifact"]["sha256"],
+                "port": 8080,
+                "updatedAt": common.utc_now(),
+            },
+        )
+        value = fake_bridge()
+        value.active_operation_id = operation_id()
+        with self.assertRaises(common.PiDeckError) as busy_error:
+            value.reconfigure(
+                {
+                    "schemaVersion": 1,
+                    "operationId": operation_id(),
+                    "modelId": model["id"],
+                    "accessProfile": "read_only",
+                    "agentMode": "agent",
+                    "systemPromptMode": "append",
+                    "systemPrompt": "",
+                }
+            )
+        self.assertEqual("BRIDGE_BUSY", busy_error.exception.code)
+
+        value.active_operation_id = None
+        started: list[bool] = []
+        stopped: list[bool] = []
+        value.child.stop = lambda: (stopped.append(True) or True)  # type: ignore[method-assign]
+        with mock.patch.object(server_supervisor, "strict_health", return_value={"status": "ok", "modelId": model["id"]}), \
+             mock.patch.object(bridge, "strict_health", return_value={"status": "ok", "modelId": model["id"]}), \
+             mock.patch.object(bridge.PiRpcChild, "start", lambda _self: started.append(True)):
+            response = value.reconfigure(
+                {
+                    "schemaVersion": 1,
+                    "operationId": operation_id(),
+                    "modelId": model["id"],
+                    "accessProfile": "read_only",
+                    "agentMode": "agent",
+                    "systemPromptMode": "append",
+                    "systemPrompt": "",
+                }
+            )
+        self.assertTrue(response["reconfigured"])
+        self.assertEqual("read_only", value.config["accessProfile"])
+        self.assertEqual([True], stopped)
+        self.assertEqual([True], started)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
         <item name="android:windowBackground">@color/deck_background</item>
         <item name="android:colorAccent">@color/deck_accent</item>
         <item name="android:navigationBarColor">@color/deck_background</item>
-        <item name="android:statusBarColor">@color/deck_background</item>
+        <item name="android:statusBarColor">@color/deck_panel</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowNoTitle">true</item>
     </style>

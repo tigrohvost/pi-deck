@@ -19,6 +19,7 @@ public final class NativeStartupMonitor {
     private final Scheduler scheduler;
     private final LongSupplier clock;
     private final Driver driver;
+    private final long startedAt;
     private final long deadline;
     private Handle pending;
     private boolean finished;
@@ -28,10 +29,21 @@ public final class NativeStartupMonitor {
         this.scheduler = scheduler;
         this.clock = clock;
         this.driver = driver;
-        deadline = clock.getAsLong() + timeoutMs;
+        startedAt = clock.getAsLong();
+        deadline = startedAt + timeoutMs;
     }
 
     public synchronized void start() { schedule(0L); }
+
+    /** Accelerates the next health probe immediately (e.g. when server stdout reports listening). */
+    public synchronized void wakeNow() {
+        if (!active()) return;
+        if (pending != null) {
+            pending.cancel();
+            pending = null;
+        }
+        schedule(0L);
+    }
 
     public void cancel() {
         synchronized (this) {
@@ -81,7 +93,10 @@ public final class NativeStartupMonitor {
         } catch (IOException | RuntimeException error) {
             lastError = error.getMessage();
         }
-        if (active()) schedule(250L);
+        if (active()) {
+            long elapsed = clock.getAsLong() - startedAt;
+            schedule(elapsed < 3_000L ? 100L : 200L);
+        }
     }
 
     private synchronized void fail(String message) {

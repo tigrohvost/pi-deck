@@ -98,6 +98,54 @@ public class RpcBridgeClientTest {
         }
     }
 
+    @Test
+    public void reconfigurePostsJsonWithBridgeToken() throws Exception {
+        AtomicReference<String> seenLine = new AtomicReference<>();
+        AtomicReference<String> seenToken = new AtomicReference<>();
+        AtomicReference<String> seenBody = new AtomicReference<>();
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            Thread acceptor = new Thread(() -> {
+                try (Socket socket = server.accept();
+                     BufferedReader input = new BufferedReader(new InputStreamReader(
+                             socket.getInputStream(), StandardCharsets.UTF_8))) {
+                    seenLine.set(input.readLine());
+                    int contentLength = 0;
+                    String header;
+                    while ((header = input.readLine()) != null && !header.isEmpty()) {
+                        if (header.toLowerCase().startsWith("x-pideck-token:")) {
+                            seenToken.set(header.substring("x-pideck-token:".length()).trim());
+                        } else if (header.toLowerCase().startsWith("content-length:")) {
+                            contentLength = Integer.parseInt(header.substring("content-length:".length()).trim());
+                        }
+                    }
+                    char[] buf = new char[contentLength];
+                    int read = 0;
+                    while (read < contentLength) {
+                        int n = input.read(buf, read, contentLength - read);
+                        if (n < 0) break;
+                        read += n;
+                    }
+                    seenBody.set(new String(buf, 0, read));
+                    respond(socket, "{\"schemaVersion\":1,\"ok\":true,\"reconfigured\":true,\"state\":{\"schemaVersion\":1,\"modelId\":\"lfm3-1.7b-qad\"}}");
+                } catch (IOException ignored) {
+                }
+            });
+            acceptor.start();
+            RpcBridgeClient client = new RpcBridgeClient(TOKEN, server.getLocalPort());
+            JSONObject payload = new JSONObject()
+                    .put("modelId", "lfm3-1.7b-qad")
+                    .put("profile", "coding_safe")
+                    .put("serverPort", 8080);
+            JSONObject reply = client.reconfigure(payload);
+            acceptor.join(2_000L);
+            assertEquals("POST /v1/reconfigure HTTP/1.1", seenLine.get());
+            assertEquals(TOKEN, seenToken.get());
+            assertEquals("lfm3-1.7b-qad", new JSONObject(seenBody.get()).getString("modelId"));
+            assertTrue(reply.optBoolean("reconfigured"));
+            client.close();
+        }
+    }
+
     private static void respond(Socket socket, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

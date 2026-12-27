@@ -118,6 +118,19 @@ try {
         assert.equal(latest.phase, "unverified");
         assert.equal(latest.items.filter(item => item.status === "verified").length, 0);
         input(); await handlers.get("agent_end")(plan, ctx);
+        const other = { toolName: "read", toolCallId: "other", input: { path: "b.py" } };
+        handlers.get("tool_call")(other, ctx);
+        handlers.get("tool_result")({ ...other, isError: false }, ctx);
+        handlers.get("turn_end")(done, ctx);
+        assert.equal(latest.items[0].status, "done_unverified", "an unrelated read verified the inspection");
+        input(); await handlers.get("agent_end")(plan, ctx);
+        const raced = { toolName: "read", toolCallId: "changed", input: { path: "a.py" } };
+        handlers.get("tool_call")(raced, ctx);
+        writeFileSync(join(cwd, "a.py"), "value=0\n");
+        handlers.get("tool_result")({ ...raced, isError: false }, ctx);
+        handlers.get("turn_end")(done, ctx);
+        assert.equal(latest.items[0].status, "done_unverified", "a changed workspace verified the inspection");
+        input(); await handlers.get("agent_end")(plan, ctx);
         handlers.get("tool_call")({ toolName: "read", toolCallId: "r", input: { path: "a.py" } }, ctx);
         handlers.get("tool_result")({ toolName: "read", toolCallId: "r", input: { path: "a.py" }, isError: false }, ctx);
         handlers.get("turn_end")({ message: { role: "assistant", content: [{ type: "text", text: "Read\n[DONE:1]" }] } }, ctx);
@@ -148,6 +161,32 @@ try {
         assert.equal(handlers.get("before_agent_start")({}, ctx), undefined, "old plan authorization leaked into a new operation");
         if (previousHome === undefined) delete process.env.PIDECK_HOME;
         else process.env.PIDECK_HOME = previousHome;
+    });
+
+    await check("AG-02 test evidence must match the declared path and remain current", async () => {
+        const handlers = new Map();
+        let latest;
+        planner.default({ on(name, callback) { handlers.set(name, callback); },
+            appendEntry(_type, value) { latest = structuredClone(value); }, sendUserMessage() {} });
+        const cwd = join(area, "plan-tests");
+        mkdirSync(cwd);
+        const ctx = { cwd, hasUI: true, mode: "rpc", ui: { confirm: async () => true, setStatus() {} } };
+        const file = join(cwd, "test_one.py");
+        writeFileSync(file, "def test_one():\n    pass\n");
+        handlers.get("input")({ text: planner.PLAN_REQUEST_PREFIX + "verify" }, ctx);
+        await handlers.get("agent_end")({ messages: [{ role: "assistant", content: [{ type: "text",
+            text: "Plan:\n1. Check file [test:test_one.py]\n2. Check other [test:other.py]\n3. Report findings" }] }] }, ctx);
+        const input = { path: "test_one.py" };
+        const result = await runTests.execute("plan", input, undefined, undefined, ctx);
+        handlers.get("tool_result")({ toolName: "run_tests", toolCallId: "plan", input, details: result.details }, ctx);
+        const done = { message: { role: "assistant", content: [{ type: "text", text: "[DONE:1] [DONE:2]" }] } };
+        handlers.get("turn_end")(done, ctx);
+        assert.equal(latest.items[0].status, "verified");
+        assert.equal(latest.items[0].verificationKind, "test");
+        assert.equal(latest.items[1].status, "done_unverified");
+        writeFileSync(file, "def test_one():\n    assert False\n");
+        handlers.get("turn_end")({ message: { role: "assistant", content: [] } }, ctx);
+        assert.equal(latest.items[0].status, "done_unverified", "stale evidence survived an unmarked turn");
     });
 
     const oldSearch = (text, details) => [

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "appVersion": "0.3.0-alpha21",
+  "appVersion": "0.3.0-alpha33",
   "baselineCommit": "34daad9173318545e0bebaf52b6a1fc87cfa2a6c",
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
-    "version": "0.82.1",
-    "npmIntegrity": "sha512-zbkAhoIuDPMF3pKuja0ajZabrMWU29FUMV9A/XMXT/XC1yXs5xt6t6t13GogQFsDrDqbFP4DkZQO1w8rWRAzYA==",
-    "npmShasum": "39c00809ff5531b6552b9ecb2c41f4c3529ec988",
-    "gitHead": "b4f293684bba718d59cc1157679bcf6157b3a7f5"
+    "version": "1.12.0",
+    "npmIntegrity": "sha512-DI7YaoRnLoudJD1Foj+eN1aqTuXowMkM8Biix+IAstlSNPOMSdcESqQO8/YGLenf/JZOBzt5Cgc4FZs+ZANtXQ==",
+    "npmShasum": "5a23b5234b5053655486e445f0d1138980d54c5a",
+    "gitHead": "145f6b3a1f9239e82e587ad60a17290227ae1b55"
   },
   "fallbackPi": {
     "package": "@mariozechner/pi-coding-agent",
@@ -20,10 +20,22 @@
     "minimumVersion": "22.19.0",
     "maximumTestedVersion": null
   },
+  "tarkh": {
+    "build": "tarkh-2.4.2",
+    "repository": "https://github.com/RubenTorney/tarkh.git",
+    "commit": "df0d18bc0749624697911ce4133bbbb0af01cfb6",
+    "apkUrl": "https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk",
+    "apkSha256": "e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e",
+    "file": "libquanta_core_i8mm.so",
+    "sha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376",
+    "owner": "android-native",
+    "recommendedContext": 16384,
+    "maximumTestedContext": 16384
+  },
   "llamaCpp": {
     "owner": "android-native",
-    "minimumVersion": "b10092",
-    "maximumTestedVersion": "b10092",
+    "minimumVersion": "b13159",
+    "maximumTestedVersion": "b13159",
     "requiredCapabilities": [
       "server",
       "jinja",
@@ -47,8 +59,8 @@
         "file": "libpideck_k2horizon_server.so",
         "optimizedFile": "libpideck_k2horizon_i8mm_server.so",
         "patchSha256": "04fe290be17bf608e862471e555320f1b924896cf096fe3e1d4b9073dc7b0d0b",
-        "sha256": "695d3cdc03d098a392dd1a33788cc4c3c7a8aa040381fc87456551885bef0069",
-        "optimizedSha256": "202c2565a098dd91b1a00871631ce3e6b43f714dbc065bb7b8e40ee45ef41287"
+        "sha256": "54bf7107379b2438e18b296eeb7d0ab92a0db07ceb9e0c24f665876e5009f389",
+        "optimizedSha256": "81f15c4254dc9ab75054805ecb19e852fff94c98477a61ea27e08934d7788dcd"
       },
       {
         "flavor": "prism",

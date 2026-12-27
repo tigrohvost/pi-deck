@@ -48,6 +48,8 @@ public final class NativeLlamaService extends Service {
     public static final String EXTRA_TASK_ID = "task_operation_id";
     public static final String EXTRA_MODEL_ID = "model_id";
     public static final String EXTRA_MODEL_PATH = "model_path";
+    public static final String EXTRA_MODEL_SHA256 = "model_sha256";
+    public static final String EXTRA_RUNTIME_BUILD = "runtime_build";
     public static final String EXTRA_SERVER_FLAVOR = "server_flavor";
     public static final String EXTRA_PROFILE = "profile";
     public static final String EXTRA_ARGUMENTS = "arguments";
@@ -73,6 +75,7 @@ public final class NativeLlamaService extends Service {
     private String inferenceTask = "";
     private Thread monitor;
     private PowerManager.WakeLock inferenceWakeLock;
+    private PowerManager.WakeLock startupWakeLock;
     private final android.os.Handler idleHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable idleShutdown = this::onIdleTimeout;
@@ -155,6 +158,8 @@ public final class NativeLlamaService extends Service {
                 .putExtra(EXTRA_GENERATION, generation)
                 .putExtra(EXTRA_MODEL_ID, model.id)
                 .putExtra(EXTRA_MODEL_PATH, modelFile.getAbsolutePath())
+                .putExtra(EXTRA_MODEL_SHA256, model.sha256)
+                .putExtra(EXTRA_RUNTIME_BUILD, model.nativeRuntimeBuild())
                 .putExtra(EXTRA_SERVER_FLAVOR, model.serverFlavor)
                 .putExtra(EXTRA_PROFILE, profile.toString())
                 .putStringArrayListExtra(EXTRA_ARGUMENTS, new ArrayList<>(arguments));
@@ -289,6 +294,7 @@ public final class NativeLlamaService extends Service {
         if ((ACTION_READY.equals(action) || ACTION_INFERENCE_ACTIVE.equals(action) || ACTION_INFERENCE_IDLE.equals(action))
                 && (!generationRunning(generation) || !generation.equals(activeGeneration))) return START_NOT_STICKY;
         if (ACTION_READY.equals(action)) {
+            releaseStartupWakeLock();
             if (!inferenceTask.isBlank()) return START_NOT_STICKY;
             promote(t("Локальная модель готова", "Local model ready"));
             armIdleTimer();
@@ -346,6 +352,8 @@ public final class NativeLlamaService extends Service {
         String operationId = intent.getStringExtra(EXTRA_OPERATION_ID);
         String modelId = intent.getStringExtra(EXTRA_MODEL_ID);
         String modelPath = intent.getStringExtra(EXTRA_MODEL_PATH);
+        String modelSha256 = intent.getStringExtra(EXTRA_MODEL_SHA256);
+        String runtimeBuild = intent.getStringExtra(EXTRA_RUNTIME_BUILD);
         String serverFlavor = intent.getStringExtra(EXTRA_SERVER_FLAVOR);
         String profile = intent.getStringExtra(EXTRA_PROFILE);
         ArrayList<String> arguments = intent.getStringArrayListExtra(EXTRA_ARGUMENTS);
@@ -356,11 +364,13 @@ public final class NativeLlamaService extends Service {
             inferenceTask = "";
             RuntimeTelemetry.get(this).setInferenceActive(false);
             releaseInferenceWakeLock();
+            acquireStartupWakeLock();
             writeState("STARTING", operationId, modelId, profile, -1L, "");
         }
         new Thread(
                 () -> launch(
-                        operationId, generation, modelId, modelPath, serverFlavor, profile, arguments
+                        operationId, generation, modelId, modelPath, modelSha256,
+                        runtimeBuild, serverFlavor, profile, arguments
                 ),
                 "pideck-native-llama-launch"
         ).start();
@@ -371,6 +381,7 @@ public final class NativeLlamaService extends Service {
     public void onDestroy() {
         RuntimeTelemetry.get(this).setCoreRunning(false);
         idleHandler.removeCallbacks(idleShutdown);
+        releaseStartupWakeLock();
         releaseInferenceWakeLock();
         Process current = server;
         if (current != null && current.isAlive()) {
@@ -410,6 +421,8 @@ public final class NativeLlamaService extends Service {
             String generation,
             String modelId,
             String modelPath,
+            String modelSha256,
+            String runtimeBuild,
             String serverFlavor,
             String profile,
             ArrayList<String> arguments
@@ -426,6 +439,15 @@ public final class NativeLlamaService extends Service {
             if (!model.getPath().startsWith(allowed.getPath() + File.separator)
                     || !model.isFile()) {
                 throw new IOException(t("GGUF находится вне приватного model store", "The GGUF is outside the private model store"));
+            }
+            boolean tarkh = TarkhRuntime.FLAVOR.equals(serverFlavor);
+            if (tarkh) {
+                File expected = new File(new File(allowed, TarkhFiles.ID), TarkhFiles.MODEL);
+                if (!expected.equals(model)) {
+                    throw new IOException("Tarkh model is outside its private directory");
+                }
+                TarkhRuntime.validate(new File(modelPath), modelId, runtimeBuild, modelSha256,
+                        CpuProfile.supportsI8mm());
             }
             File libraryDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
             File executable = new File(
@@ -450,6 +472,16 @@ public final class NativeLlamaService extends Service {
                 builder.environment().put("LD_LIBRARY_PATH", libraryDir.getAbsolutePath());
                 builder.environment().put("PIDECK_OPERATION_ID", operationId);
                 builder.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
+                if (tarkh) {
+                    NativeLlamaController.authorizeTarkh(this, builder.environment(), operationId, generation);
+                } else if ("stock".equals(serverFlavor)) {
+                    String cacheKey = RepackCacheDirectory.cacheKey(modelSha256, runtimeBuild);
+                    File repackDir = RepackCacheDirectory.prepare(getCacheDir(), cacheKey);
+                    if (repackDir != null && cacheKey != null) {
+                        builder.environment().put("PIDECK_REPACK_CACHE_DIR", repackDir.getAbsolutePath());
+                        builder.environment().put("PIDECK_REPACK_CACHE_KEY", cacheKey);
+                    }
+                }
                 launched = builder.start();
                 server = launched;
                 liveServerProcess = launched;
@@ -465,7 +497,7 @@ public final class NativeLlamaService extends Service {
                 }
                 writeState("STARTING", operationId, modelId, profile, pid, "");
             }
-            pumpLog(launched.getInputStream());
+            pumpLog(launched.getInputStream(), generation);
             monitor = new Thread(
                     () -> monitorProcess(launched, generation, operationId, modelId, profile),
                     "pideck-native-llama-monitor"
@@ -477,6 +509,7 @@ public final class NativeLlamaService extends Service {
     }
 
     static String serverLibraryForFlavor(String flavor) {
+        if (TarkhRuntime.FLAVOR.equals(flavor)) return TarkhRuntime.LIBRARY;
         if ("stock".equals(flavor)) return "libpideck_llama_server.so";
         if ("nanbeige42".equals(flavor)) return "libpideck_nanbeige_server.so";
         if ("prism".equals(flavor)) return "libpideck_prism_server.so";
@@ -486,14 +519,18 @@ public final class NativeLlamaService extends Service {
         throw new IllegalArgumentException("Unknown native runtime: " + safeLabel(flavor));
     }
 
-    private void pumpLog(InputStream input) {
+    private void pumpLog(InputStream input, String generation) {
         File directory = new File(getFilesDir(), "logs");
         if (!directory.isDirectory()) directory.mkdirs();
         File log = new File(directory, "native-llama-server.log");
         Thread pump = new Thread(() -> {
             try {
                 BoundedLogFile.copy(
-                        new ServerProgress.Tap(input, SystemClock::uptimeMillis),
+                        new ServerProgress.Tap(
+                                input,
+                                SystemClock::uptimeMillis,
+                                () -> NativeLlamaController.notifyServerListening(generation)
+                        ),
                         log,
                         MAX_NATIVE_LOG_BYTES,
                         RETAIN_NATIVE_LOG_BYTES,
@@ -590,6 +627,7 @@ public final class NativeLlamaService extends Service {
         }
         synchronized (GENERATION_LOCK) {
             if (!generation.equals(REQUEST.get().generation()) || !REQUEST.get().stopped()) return;
+            releaseStartupWakeLock();
             releaseInferenceWakeLock();
             inferenceTask = "";
             writeState(stopped ? "STOPPED" : "FAILED", before.operationId, before.modelId, before.profile, -1L,
@@ -627,6 +665,7 @@ public final class NativeLlamaService extends Service {
     private void fail(String generation, String operationId, String modelId, String profile, String error) {
         synchronized (GENERATION_LOCK) {
             if (!generationRunning(generation) || !generation.equals(activeGeneration)) return;
+            releaseStartupWakeLock();
             releaseInferenceWakeLock();
             writeState("FAILED", operationId, modelId, profile, -1L, error);
             finishService(generation);
@@ -694,6 +733,27 @@ public final class NativeLlamaService extends Service {
     private synchronized void releaseInferenceWakeLock() {
         if (inferenceWakeLock == null || !inferenceWakeLock.isHeld()) return;
         inferenceWakeLock.release();
+    }
+
+    private synchronized void acquireStartupWakeLock() {
+        if (startupWakeLock == null) {
+            PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+            if (power == null) return;
+            startupWakeLock = power.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "pideck:local-model-load"
+            );
+            startupWakeLock.setReferenceCounted(false);
+        }
+        if (!startupWakeLock.isHeld()) {
+            // Bounded to 5 minutes so screen-off never stalls model loading on little cores.
+            startupWakeLock.acquire(5L * 60L * 1000L);
+        }
+    }
+
+    private synchronized void releaseStartupWakeLock() {
+        if (startupWakeLock == null || !startupWakeLock.isHeld()) return;
+        startupWakeLock.release();
     }
 
     private void promote(String text) {

@@ -13,12 +13,24 @@ import java.util.stream.Collectors;
 /** The shipped choices are separate from the broad historical parser fixture. */
 public final class CuratedModelCatalogTest {
     @Test
-    public void bundledCatalogHasExactlyThreeChoicesAndNoRetiredIds() throws Exception {
+    public void bundledCatalogHasVerifiedLate2026ChoicesAndNoRetiredIds() throws Exception {
         ModelCatalog catalog = bundled();
-        assertEquals(List.of("qwen3.5-0.8b", "lfm2.5-2.6b-qad", "bonsai2-9b"),
+        assertEquals(List.of(
+                        "qwen3.5-0.8b",
+                        "lfm3-1.7b-qad",
+                        "lfm2.5-2.6b-qad",
+                        "lfm2.5-2.6b-heretic-i1",
+                        "minicpm5-2b",
+                        "qwen4-tarkh",
+                        "nanbeige4.3-3b",
+                        "qwen3.5-4b-q4_0",
+                        "bonsai2-9b"),
                 catalog.all().stream().map(model -> model.id).collect(Collectors.toList()));
         assertFalse(catalog.byId("bonsai2-27b").isPresent());
         assertFalse(catalog.byId("qwen3.8-4b-distill").isPresent());
+        for (String candidateId : List.of("qwen4-tarkh", "lfm3-1.7b-qad", "lfm2.5-2.6b-heretic-i1", "minicpm5-2b", "nanbeige4.3-3b", "qwen3.5-4b-q4_0", "bonsai2-9b")) {
+            assertFalse(ModelCatalog.isRecommendable(catalog.byId(candidateId).orElseThrow()));
+        }
     }
 
     @Test

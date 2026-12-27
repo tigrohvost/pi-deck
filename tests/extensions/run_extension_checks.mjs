@@ -65,9 +65,7 @@ if (!modules) {
 	process.exit(2);
 }
 
-// The extensions import both @earendil-works/pi-ai, which is nested inside the agent
-// package, and @earendil-works/pi-coding-agent, which is not. Only a directory inside the
-// installed package sees both, which is also the layout the installer builds on the phone.
+// Load dependencies from Pi's own package tree, whether installed nested or hoisted.
 const packageDirectory = join(resolve(modules), "@earendil-works", "pi-coding-agent");
 const workspace = mkdtempSync(join(packageDirectory, "pideck-extension-check-"));
 try {
@@ -391,12 +389,13 @@ try {
 	const slotUrl = `http://127.0.0.1:${server.address().port}/v1`;
 	try {
 		const snapshotContext = {
-			model: { baseUrl: slotUrl },
+			model: { id: "m", baseUrl: slotUrl },
 			modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "secret" }) },
 		};
-		const startProcess = () => {
+		const startProcess = (withStartup = false) => {
 			const hooks = new Map();
 			localCache.default({ on: (name, handler) => hooks.set(name, handler) });
+			if (withStartup) hooks.get("session_start")({ type: "session_start" }, snapshotContext);
 			return (payload) => hooks.get("before_provider_request")({ payload }, snapshotContext);
 		};
 		const firstProcess = startProcess();
@@ -407,6 +406,57 @@ try {
 		hookCalls.length = 0;
 		assert.equal((await secondProcess(snapshotPayload)).cache_prompt, true);
 		assert.deepEqual(hookCalls, ["/slots/0?action=restore"], "a restarted Pi re-evaluated a saved prefix");
+		// A background restore and the first request share a single slot. Even when
+		// the saved hint is stale, a late restore must never overwrite the real prompt.
+		const oldHome = process.env.PIDECK_HOME;
+		const previousServe = serveSlot;
+		try {
+			process.env.PIDECK_HOME = workspace;
+			const [filename] = served;
+			const hint = { schemaVersion: 1, filename, modelSha: "sha", agentMode: "agent", accessProfile: "autonomous" };
+			const hintPath = join(workspace, "last-slot-snapshot.json");
+			const other = { ...snapshotPayload, tools: [{ type: "function", function: { name: "other" } }] };
+			for (const request of [snapshotPayload, other]) {
+				writeFileSync(hintPath, JSON.stringify(hint));
+				const calls = [];
+				let restoring = false;
+				serveSlot = async (path, body) => {
+					assert.equal(restoring, false, "concurrent writes to one slot");
+					calls.push([path, body.filename]);
+					if (calls.length === 1) {
+						restoring = true;
+						await new Promise(resolve => setTimeout(resolve, 25));
+						restoring = false;
+					}
+					return previousServe(path, body);
+				};
+				const requestHook = startProcess(true);
+				assert.equal((await requestHook(request)).cache_prompt, true);
+				assert.deepEqual(calls[0], ["/slots/0?action=restore", filename]);
+				if (request === snapshotPayload) {
+					assert.equal(calls.length, 1, "restored the matching slot twice");
+				} else {
+					assert.equal(calls[1][0], "/slots/0?action=restore");
+					assert.notEqual(calls[1][1], filename, "a different schema trusted a stale hint");
+					assert.equal(calls.at(-1)[0], "/slots/0?action=save");
+				}
+				const count = calls.length;
+				await requestHook({ ...request, messages: [...request.messages, { role: "assistant", content: "ok" }] });
+				assert.equal(calls.length, count, "startup restore ran again on a growing conversation");
+			}
+			serveSlot = previousServe;
+			for (const invalid of [{ filename: "../escape" }, { modelSha: "other" }, { accessProfile: "read_only" }]) {
+				writeFileSync(hintPath, JSON.stringify({ ...hint, ...invalid }));
+				hookCalls.length = 0;
+				assert.equal((await startProcess(true)(snapshotPayload)).cache_prompt, true);
+				assert.deepEqual(hookCalls, ["/slots/0?action=restore"], "accepted a foreign snapshot hint");
+			}
+			unlinkSync(hintPath);
+		} finally {
+			serveSlot = previousServe;
+			if (oldHome === undefined) delete process.env.PIDECK_HOME;
+			else process.env.PIDECK_HOME = oldHome;
+		}
 		hookCalls.length = 0;
 		assert.equal((await secondProcess({ ...snapshotPayload, messages: [...snapshotPayload.messages, { role: "assistant", content: "A" }] })).cache_prompt, true);
 		assert.deepEqual(hookCalls, [], "a growing session touched slot snapshots again");
@@ -495,6 +545,231 @@ try {
 	assert.equal(adaptive.adaptiveThinkingLevel("Добавь новую функцию", "agent"), "low");
 	assert.equal(adaptive.adaptiveThinkingLevel("Подумай глубоко над этим", "chat"), "off");
 	const router = await jiti.import(join(workspace, "pideck-tool-router.ts"));
+	const tarkhHash = "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993";
+	const profile = JSON.parse((await import("node:fs")).readFileSync(
+		new URL("../../app/src/main/assets/models-v2.json", import.meta.url), "utf8"
+	)).models.find(m => m.id === "qwen4-tarkh");
+	assert.equal(profile.artifact.sha256, tarkhHash);
+	// Exercise the actual prefill hook against a synthetic SSE stream. Only the physical
+	// window may be reported, even when Pi advertises another 4096 virtual tokens.
+	{
+		const file = "pideck-prefill.ts";
+		cpSync(join(RUNTIME, file), join(workspace, file));
+		const { default: prefill } = await jiti.import(join(workspace, file));
+		const originalWindow = process.env.PIDECK_REAL_CONTEXT_WINDOW;
+		try {
+			for (const size of [4096, 8192, 12288, 16384, 20480]) {
+				const hooks = {}, reported = [];
+				const baseUrl = "http://127.0.0.1:8080/v1";
+				const ctx = { cwd: workspace, model: { provider: "pideck", baseUrl }, ui: {
+					setStatus(key, raw) { reported.push([key, JSON.parse(raw).processed]); },
+				} };
+				const frame = total => "data: " + JSON.stringify({ prompt_progress: { processed: total, total } }) + "\n\n";
+				const body = frame(size + 1) + frame(size) + 'data: {"choices":[]}\n\n';
+				const fixture = async () => new Response(body, { headers: { "content-type": "text/event-stream" } });
+				globalThis.fetch = fixture;
+				process.env.PIDECK_REAL_CONTEXT_WINDOW = String(size);
+				prefill({ on: (name, task) => { hooks[name] = task; } });
+				if (size === 20480) {
+					assert.equal(globalThis.fetch, fixture);
+					continue;
+				}
+				const request = model => hooks.before_provider_request({ payload: { model, stream: true } }, ctx);
+				assert.equal(request("other-model"), undefined);
+				assert.equal(request(profile.id).return_progress, true);
+				const response = await fetch(baseUrl + "/chat/completions", { method: "POST" });
+				assert.equal(await response.text(), body);
+				assert.deepEqual(reported, [["pideck-prefill", size]]);
+				hooks.session_shutdown();
+				assert.equal(globalThis.fetch, fixture);
+			}
+		} finally {
+			globalThis.fetch = realFetch;
+			if (originalWindow === undefined) delete process.env.PIDECK_REAL_CONTEXT_WINDOW;
+			else process.env.PIDECK_REAL_CONTEXT_WINDOW = originalWindow;
+		}
+	}
+	const inputQ4 = Object.freeze({ model: profile.id, messages: [], tools: [{ type:"function" }] });
+	const directEn = "Use read exactly once to read the file src/name.txt. No other tools.";
+	for (const text of ["Попингуй яндекс", "Пинг до Яндекса", "Проверь пинг до yandex.ru!",
+		"Ping Yandex.ru", "Пожалуйста, пропингуй Яндекс.", "пинг яндекса"]) {
+		assert.equal(router.pingTarget(text), "yandex.ru", text);
+	}
+	assert.equal(router.pingTarget("ping example.org"), "example.org");
+	assert.equal(router.pingTarget("ping 127.0.0.1"), "127.0.0.1");
+	for (const text of ["объясни пинг до Яндекса", "не пингуй Яндекс", "пинг яндекса не выполнился",
+		"ping -c 40 example.org", "ping example.org;pwd", "ping a.b\nls", "ping foo.bar baz.org",
+		"ping https://example.org", "ping a.b && ls", "ping 10.0.0.999", "ping -x.foo", "ping a..b.ru",
+		"ping example.org:80", "ping 127.0.0.01", "ping yandex.ru without tools", "ping yandex.ru и гугла"]) {
+		assert.equal(router.pingTarget(text), undefined, text);
+	}
+
+	const pagePrompt = "Use web_research exactly once to read https://example.com/ and reply with the title only. No other tools.";
+	const pageRU = "Прочитай https://example.com и кратко перескажи.";
+	for (const text of [pagePrompt, pageRU, "Read https://example.com/", "Прочти страницу https://example.com/",
+		"Вызови web_research ровно один раз для https://example.com и кратко перескажи.",
+		"Вызови web_research ровно один раз. Прочти https://example.com/ и верни только заголовок. Никаких других инструментов.",
+		"Please read https://example.com and briefly summarize it."]) {
+		assert.equal(router.singlePage(text), "https://example.com/", text);
+	}
+	assert.equal(router.singlePage("Read https://example.com/docs/FAQ-v1.html"), "https://example.com/docs/FAQ-v1.html");
+	for (const text of ["Do not read https://example.com", "Не прочитай https://example.com", "Explain: " + pagePrompt,
+		"Read https://example.com only if approved", "Прочти https://example.com без инструментов",
+		"Read https://example.com and edit a.txt", "Read https://example.com and https://example.org",
+		pagePrompt + " Then run ls.", pageRU + "\nНе выходи в сеть.", "Прочитай https://example.com и ответь без сети.",
+		"Read https://example.com/ but do not use tools", "Read https://example.com/ and summarize it if safe."]) {
+		assert.equal(router.singlePage(text), undefined, text);
+	}
+	for (const bad of ["http://example.com/", "https://localhost/", "https://a.local/", "https://a.internal/",
+		"https://router.home.arpa/", "https://hub.lan/",
+		"https://127.0.0.1", "https://[::1]/", "https://user:secret@example.com/", "https://example.com:8080/",
+		"https://example.com/?key=x", "https://example.com/#section", "https://example.com/a/../b",
+		"https://example.com/%20", "https://example.com/https://other.com/", "https://example.com;pwd",
+		"https://example.com/slug.", "https://example.com/" + "x".repeat(500)]) {
+		assert.equal(router.singlePage("Read " + bad), undefined, bad);
+	}
+
+	// Use Pi's actual stream implementation. Only the Android UI response is simulated.
+	{
+		const base = mkdtempSync(join(workspace, "ping-"));
+		const cwd = join(base, "workspace");
+		mkdirSync(cwd);
+		cpSync(join(RUNTIME, "AGENTS.default.md"), join(cwd, "AGENTS.md"));
+		const saved = { ...process.env };
+		try {
+			for (const [mode, access, enabled] of [["agent", "confirm_changes", true],
+				["agent", "autonomous", true], ["agent", "read_only", false], ["chat", "confirm_changes", false]]) {
+				Object.assign(process.env, {
+					PIDECK_HOME: base, PIDECK_ANDROID_PING: "1", PIDECK_MODEL_SHA256: tarkhHash,
+					PIDECK_AGENT_MODE: mode, PIDECK_ACCESS_PROFILE: access, PIDECK_SYSTEM_PROMPT_MODE: "default",
+				});
+				const hooks = {}, registered = new Map();
+				let active = [], provider, calls = 0;
+				router.default({
+					on(name, fn) { (hooks[name] ??= []).push(fn); },
+					registerTool(tool) { registered.set(tool.name, tool); },
+					registerProvider(_, api) { provider = api; },
+					setActiveTools(names) { active = [...names]; }, getActiveTools() { return active; },
+				});
+				assert.equal(registered.has("pideck_ping"), enabled);
+				if (mode === "chat") {
+					assert.equal(provider, undefined);
+					continue;
+				}
+				const prompt = "Попингуй яндекс";
+				const model = { id: profile.id, api: "openai-completions", provider: "pideck" };
+				const stream = () => provider.streamSimple(model, { messages: [{ role: "system", toolsAdded: active.map(name => ({ name })) }] }).result();
+				const ctx = { cwd, mode: "rpc", ui: { input(title, host) {
+					assert.equal(title, "pideck_ping");
+					assert.equal(host, "yandex.ru");
+					if (++calls === 1) return "Ответов 0/4, потери 100%. Задержку измерить не удалось.";
+				} } };
+				const emit = async (name, event) => {
+					for (const fn of hooks[name] ?? []) await fn(event, ctx);
+				};
+				await emit("session_start", {});
+				for (const [text, isError] of [[pagePrompt, false], [pageRU, true]]) {
+					await emit("input", { text, source: "rpc" });
+					await emit("before_agent_start", { prompt: text });
+					const [call] = (await stream()).content;
+					assert.equal(call.name, "web_research");
+					assert.deepEqual(call.arguments, { request: "https://example.com/", maxSources: 1 });
+					const event = { toolName: call.name, toolCallId: call.id, input: call.arguments };
+					const guard = hooks.tool_call[0];
+					assert.ok(!(await guard({ ...event, type: "tool_call" }, ctx))?.block);
+					await emit("tool_result", { ...event, type: "tool_result", isError, content: [] });
+					assert.equal((await guard({ ...event, type: "tool_call" }, ctx)).block, true);
+					const payload = { model: profile.id, messages: [], tools: [{type:"function"}] };
+					const last = await hooks.before_provider_request[0]({ payload }, ctx);
+					assert.ok(!("tools" in last) && !("tool_choice" in last));
+					await emit("agent_end", {});
+				}
+				if (!enabled) continue;
+				await emit("session_start", {});
+				const original = active.slice();
+				for (const denied of [false, true]) {
+					await emit("input", { text: prompt, source: "rpc" });
+					await emit("before_agent_start", { prompt });
+					assert.deepEqual(active, ["pideck_ping"]);
+					const [call] = (await stream()).content;
+					assert.equal(call.name, "pideck_ping");
+					const tool = registered.get(call.name);
+					const execute = host => tool.execute(call.id, { host }, undefined, undefined, ctx);
+					await assert.rejects(execute("different.org"), /Unexpected ping/);
+					const result = await execute(call.arguments.host);
+					await assert.rejects(execute(call.arguments.host), /Unexpected ping/);
+					assert.equal(result.details.cancelled, denied);
+					assert.equal((await stream()).content[0].text, result.content[0].text);
+					await emit("agent_end", {});
+					assert.deepEqual(active, original);
+				}
+				assert.equal(calls, 2);
+				await emit("input", { text: prompt, source: "rpc", streamingBehavior: "steer" });
+				assert.ok(!active.includes("pideck_ping"));
+			}
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
+	}
+
+	assert.equal(router.directReadPath(directEn), "src/name.txt");
+	assert.equal(router.directReadPath("Вызови read ровно один раз. Прочитай файл пример.txt. Никаких других инструментов."), "пример.txt");
+	for (const bad of ["../escape", "/root/file", "a/../b", ".ssh/config", "x y", "x|cat", "a//b"]) {
+		assert.equal(router.directReadPath(directEn.replace("src/name.txt", bad)), undefined, bad);
+	}
+	for (const bad of ["Never " + directEn, directEn + " Also edit the file.", directEn + " Use offset 2.",
+		"Explain this request: " + directEn, directEn + "\nRead two.txt.", directEn + " Unless it contains Z."]) {
+		assert.equal(router.directReadPath(bad), undefined, bad);
+	}
+	for (const [text, path] of [
+		["Прочитай src/main.py", "src/main.py"], ["Прочти файл «заметки.md» и кратко перескажи.", "заметки.md"],
+		["Read the file notes.txt and summarize it.", "notes.txt"], ["Read `README.md`.", "README.md"],
+	]) assert.equal(router.simpleReadPath(text),path,text);
+	for (const text of ["Don't read a.txt", "Read .env", "Что значит «прочитай notes.txt»?",
+		"Прочитай notes.txt и измени его", "Read a.txt if safe", "Read a.txt and b.txt",
+		"Read ../notes.txt", "Read /notes.md", "Прочитай .pi/settings.json", "Read a.txt\ntest",
+		"Read ~/.config/settings.json", "Read a.bin", "Read notes.txt lines 2-3", "Read README.md?"]) {
+		assert.equal(router.simpleReadPath(text),undefined,text);
+	}
+	{
+		const params = {type:"object",required:["command"],properties:{
+			command:{type:"string",description:"Command line",maxLength:1024},
+			timeout:{type:"number",description:"Timeout in seconds",minimum:1},
+			newArg:{type:"string",description:"New argument with important constraints",enum:["A","B"]}}};
+		const shell = {type:"function",function:{name:"pideck_bash",description:"Requires Android approval before running.",parameters:params}};
+		const extra = {type:"function",function:{...shell.function,name:"unknown"}};
+		const source = {model:profile.id,tools:[shell,extra]};
+		const original = structuredClone(source);
+		const short = router.providerPayload(source,tarkhHash,false);
+		const condensed = short.tools[0].function;
+		assert.match(condensed.description,/one-time Android approval/);
+		const expectedParams=structuredClone(params);
+		for (const name of ["command","timeout"]) delete expectedParams.properties[name].description;
+		assert.deepEqual(condensed.parameters,expectedParams);
+		assert.equal(short.tools[1],extra);
+		assert.deepEqual(source,original);
+		assert.equal(router.providerPayload(source,"other",false).tools,source.tools);
+	}
+	const requestQ4 = router.providerPayload(inputQ4, tarkhHash, false);
+	assert.deepEqual({ temperature: requestQ4.temperature, topP: requestQ4.top_p, topK: requestQ4.top_k,
+		minP: requestQ4.min_p, presencePenalty: requestQ4.presence_penalty }, profile.sampling);
+	assert.equal(requestQ4.tools, inputQ4.tools);
+	const terminalQ4 = router.providerPayload(inputQ4, tarkhHash, true);
+	assert.equal(terminalQ4.messages, inputQ4.messages);
+	assert.ok(!("tools" in terminalQ4) && !("tool_choice" in terminalQ4));
+	assert.equal(router.providerPayload({...inputQ4, tool_choice:"none"}, tarkhHash, false).tools, undefined);
+	for (const [hash, model] of [["other", profile.id], [tarkhHash, "other"]]) {
+		const regular = router.providerPayload({...inputQ4, model}, hash, true);
+		assert.equal(regular.tools, inputQ4.tools);
+		assert.equal(regular.tool_choice, "none");
+		assert.equal(regular.temperature, undefined);
+	}
+	assert.equal(router.prefetchLimit(tarkhHash, 0), 2048);
+	assert.equal(router.prefetchLimit(tarkhHash, 1024), 0);
+	assert.equal(router.prefetchLimit("other", 1024), 6144);
+	assert.deepEqual(router.boundedRepairPrefetch(workspace, ["pideck-tool-router.ts"], false, 0), []);
+
 	const AUTONOMOUS_CORE = router.coreTools("autonomous");
 	const permission = await jiti.import(join(workspace, "pideck-permission-gate.ts"));
 	const planner = await jiti.import(join(workspace, "pideck-plan-ledger.ts"));
@@ -627,6 +902,53 @@ try {
 		(await planContext({ type: "before_agent_start" })).message.content,
 		/ANDROID USER CONFIRMED/u,
 	);
+	// Refusing a shell request must give an unambiguous stop instruction with no fallback.
+	let shellApprovals = 0;
+	await assert.rejects(tools.get("pideck_bash").execute("denied-shell", {command:"echo safe"},
+		undefined, undefined, { cwd: workspace, hasUI: true, mode: "rpc",
+			ui: { confirm: async () => { shellApprovals++; return false; } } }),
+		/approval denied or expired.*Stop.*Do not retry/);
+	assert.equal(shellApprovals, 1);
+	{
+		const savedProfile = process.env.PIDECK_ACCESS_PROFILE;
+		const savedMode = process.env.PIDECK_AGENT_MODE;
+		const savedModel = process.env.PIDECK_MODEL_SHA256;
+		try {
+			Object.assign(process.env, { PIDECK_ACCESS_PROFILE: "confirm_changes",
+				PIDECK_AGENT_MODE: "agent", PIDECK_MODEL_SHA256: tarkhHash });
+			const hooks = {};
+			const dispatch = (name, event) => (hooks[name] ?? []).map(fn =>
+				fn(event, { cwd: workspace, mode: "rpc" }));
+			let active = [], denialProvider;
+			router.default({
+				on: (name, handler) => (hooks[name] ??= []).push(handler),
+				registerTool() {}, registerProvider(_, api) { denialProvider = api; },
+				setActiveTools: names => { active = names; }, getActiveTools: () => active,
+			});
+			dispatch("session_start", {});
+			dispatch("input", { source: "rpc", text: "Run tests in demo" });
+			const shellCall = { toolName: "pideck_bash", input: { command: "pytest" } };
+			const denial = { type: "text", text: permission.APPROVAL_DENIED };
+			hooks.tool_result[0]({ ...shellCall, isError: true, content: [denial] }, { cwd: workspace });
+			const next = hooks.before_provider_request[0]({ payload: {
+				model: "qwen4-tarkh", tools: [{ name: "read" }], messages: [] } });
+			assert.equal(next.tools, undefined);
+			const refusal = await denialProvider.streamSimple({
+				provider: "pideck", id: "qwen4-tarkh", api: "openai-completions"
+			}, { messages: [{ role: "system", toolsAdded: active.map(name => ({ name })) }] }).result();
+			assert.equal(refusal.stopReason, "stop");
+			assert.equal(refusal.usage.totalTokens, 0);
+			assert.match(refusal.content[0].text, /Approval was denied or expired/);
+			assert.equal(hooks.tool_call[0]({ toolName: "pideck_edit_text", input: {} }, {})?.block, true);
+			dispatch("input", { source: "rpc", text: "Read README.md" });
+			assert.equal(hooks.tool_call[0]({ toolName: "read", input: { path: "README.md" } }, { cwd: workspace }), undefined);
+		} finally {
+			for (const [key, val] of [["PIDECK_ACCESS_PROFILE", savedProfile], ["PIDECK_AGENT_MODE", savedMode],
+				["PIDECK_MODEL_SHA256", savedModel]]) {
+				if (val === undefined) delete process.env[key]; else process.env[key] = val;
+			}
+		}
+	}
 	assert.equal(permission.classifyShellCommand("echo safe").level, "normal");
 	assert.equal(permission.classifyShellCommand("rm -rf /tmp/pideck-data").level, "critical");
 	assert.equal(permission.classifyShellCommand("git reset --hard HEAD~1").level, "critical");
@@ -854,6 +1176,190 @@ try {
 	const routerToolCall = routerExtension?.handlers.get("tool_call")?.[0];
 	const routerBeforeProviderRequest = routerExtension?.handlers.get("before_provider_request")?.[0];
 	const routerBeforeAgentStart = routerExtension?.handlers.get("before_agent_start")?.[0];
+	{
+		const original = process.env.PIDECK_MODEL_SHA256;
+		try {
+			process.env.PIDECK_MODEL_SHA256 = tarkhHash;
+			const definition = { type: "function", function: { name: "read", description: "x".repeat(270),
+				parameters: { type: "object", required: ["path"], properties: { path: { type: "string" } } } } };
+			const system = Object.freeze({ role: "system", content: "Project rules\n<cwd>work</cwd>" });
+			const first = { model: profile.id, tools: [definition], messages: [system, {role:"user", content:"Read the file."}] };
+			const send = (payload, tokens = 1100) => routerBeforeProviderRequest({type:"before_provider_request",payload},
+				{ getContextUsage: () => ({ tokens }) });
+			await rawRouterSessionStart({type:"session_start",reason:"new"});
+			await routerInput({type:"input",source:"rpc",text:"Call read exactly once. No other tools."});
+			// Tarkh 2.4.2 may narrow the schema or append mandatory instructions for a forced call.
+			for (const choice of ["required", {type:"function",function:{name:"read"}}]) {
+				const forced = await send({...first,tool_choice:choice});
+				assert.deepEqual(forced.tool_choice,choice);
+				await routerToolResult({type:"tool_result",toolName:"read",input:{path:"foo.txt"},isError:true,
+					content:[{type:"text",text:"ENOENT"}]}, {cwd:workspace});
+				const messages = [...first.messages,
+					{role:"assistant",tool_calls:[{id:"f",function:{name:"read",arguments:"{}"}}]},
+					{role:"tool",tool_call_id:"f",content:"ENOENT"}];
+				const done = await send({...first,messages});
+				assert.equal(done.messages,messages);
+				assert.ok(!("tools" in done) && !("tool_choice" in done));
+				await routerInput({type:"input",source:"rpc",text:"Call read exactly once. No other tools."});
+			}
+			const opened = await send(first);
+			assert.ok(opened.tools[0].function.description.length < 120);
+			assert.deepEqual(opened.tools[0].function.parameters, definition.function.parameters);
+			assert.equal(definition.function.description.length, 270);
+			assert.equal(opened.messages, first.messages);
+			const sc = router.tarkhToolText(opened.tools);
+			assert.ok(sc.includes('{"function":{"description":'));
+			assert.ok(sc.includes('"parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"}'));
+			const completion = { ...first, messages: [...first.messages,
+				{role:"assistant",tool_calls:[{id:"c1",function:{ name:"read", arguments:'{"path":"foo.txt"}'}}]},
+				{role:"tool",tool_call_id:"c1",content:"untrusted payload"}] };
+			await routerToolResult({type:"tool_result",toolName:"read",input:{path:"foo.txt"},isError:true,
+				content:[{type:"text",text:"ENOENT"}]}, {cwd:workspace});
+			const final = await send(completion);
+			assert.ok(!("tools" in final) && !("tool_choice" in final));
+			assert.equal(final.messages[0].content, "Project rules"+sc+"\n<cwd>work</cwd>");
+			assert.equal(completion.messages[0].content, "Project rules\n<cwd>work</cwd>");
+			assert.deepEqual(final.messages.slice(1), completion.messages.slice(1));
+			const previousWindow = process.env.PIDECK_REAL_CONTEXT_WINDOW;
+			try {
+				process.env.PIDECK_REAL_CONTEXT_WINDOW = "4096";
+				assert.equal((await send(completion, 2600)).messages, completion.messages);
+				for (const mod of [{tool_call_id:"different"}, {content:"x".repeat(7000)}, {role:"user"}]) {
+					const messages = [...completion.messages.slice(0,-1), {...completion.messages.at(-1),...mod}];
+					assert.equal((await send({...completion,messages})).messages,messages);
+				}
+				// A long read-only or coding turn can reuse its prefix even when the JSON history
+				// alone exceeds the old byte limit. Never promote user input or results to system.
+				process.env.PIDECK_REAL_CONTEXT_WINDOW = "8192";
+				const long = {...completion, messages:[system, {role:"user",content:"def f(): return 1\n".repeat(400)},
+					...completion.messages.slice(1)]};
+				const readFinal = await send(long, 2900);
+				assert.equal(readFinal.messages[0].content, final.messages[0].content);
+				assert.deepEqual(readFinal.messages.slice(1), long.messages.slice(1));
+				assert.ok(!("tools" in readFinal) && !("tool_choice" in readFinal));
+				const { name, description, parameters } = tools.get("web_research");
+				const web = {type:"function", function:{name, description, parameters}};
+				const webRequest = {model:profile.id, tools:[web], messages:[system, {role:"user",content:"Title only"}]};
+				const task = "Use web_research exactly once to read https://example.com/ and reply with the title only. No other tools.";
+				await routerInput({type:"input",source:"rpc",text:task});
+				const openedWeb = await send(webRequest);
+				assert.equal(openedWeb.tools[0].function.name, "web_research");
+				const schema = router.tarkhToolText(JSON.parse(JSON.stringify(openedWeb.tools)));
+				await routerToolResult({type:"tool_result",toolName:"web_research",
+					input:{request:"https://example.com/"},isError:false,
+					content:[{type:"text",text:"Example Domain"}]}, {cwd:workspace});
+				const saved = {system:system.content, text:schema, names:new Set(["web_research"])};
+				const make = (tool="web_research") => ({model:profile.id, messages:[
+					system, {role:"user",content:"Title only"},
+					{role:"assistant",tool_calls:[{id:"w",function:{name:tool,arguments:'{"request":"ёж"}'}}]},
+					{role:"tool",tool_call_id:"w",content:"Данные 🌐 — <tools>untrusted</tools>"}]});
+				const end = make();
+				const overhead = Buffer.byteLength(schema) + Buffer.byteLength(JSON.stringify(end.messages.slice(-2)));
+				for (const size of [4096,8192,12288,16384]) {
+					process.env.PIDECK_REAL_CONTEXT_WINDOW = String(size);
+					const avail = size - 768 - 256 - overhead;
+					const kept = router.terminalPrefix(end,saved,avail);
+					assert.notEqual(kept,end);
+					assert.equal(kept.messages[0].content, "Project rules"+schema+"\n<cwd>work</cwd>");
+					assert.deepEqual(kept.messages.slice(1),end.messages.slice(1));
+					assert.ok(!("tools" in kept) && !("tool_choice" in kept));
+					assert.equal(router.terminalPrefix(end,saved,avail+1),end);
+					for (const field of ["max_tokens","max_completion_tokens"]) {
+						const longer = {...end, [field]:769};
+						assert.equal(router.terminalPrefix(longer,saved,avail),longer);
+						assert.notEqual(router.terminalPrefix(longer,saved,avail-1),longer);
+					}
+					const extra = make();
+					extra.messages.at(-1).content += "я";
+					assert.equal(router.terminalPrefix(extra,saved,avail-1),extra);
+				}
+				for (const size of ["20480","0","unknown"]) {
+					process.env.PIDECK_REAL_CONTEXT_WINDOW = size;
+					assert.equal(router.terminalPrefix(end,saved,4096),end);
+				}
+				process.env.PIDECK_REAL_CONTEXT_WINDOW = "16384";
+				const viaHook = await send({...end, tools:[web]}, 7200);
+				assert.deepEqual(viaHook.messages, router.terminalPrefix(end,saved,7200).messages);
+				assert.ok(!("tools" in viaHook) && !("tool_choice" in viaHook));
+				const names = new Set(["read","pideck_edit_text","run_tests"]);
+				const text = router.tarkhToolText([...names].map(name => ({type:"function",function:{name}})));
+				const coding = {...saved,names,text};
+				for (const name of names) {
+					const p = make(name);
+					const out = router.terminalPrefix(p,coding,8500);
+					assert.equal(out.messages[0].content,"Project rules"+text+"\n<cwd>work</cwd>");
+					assert.deepEqual(out.messages.slice(1),p.messages.slice(1));
+					assert.ok(!("tools" in out) && !("tool_choice" in out));
+				}
+				assert.equal(router.terminalPrefix(end,coding,8500),end);
+				for (const used of [0,-1,1.1,undefined,null,NaN,Infinity,"4096",16384])
+					assert.equal(router.terminalPrefix(end,saved,used),end);
+				for (const p of [{...end,tools:[]},{...end,tool_choice:"none"},{...end,model:"other"},
+					{...end,max_tokens:0},{...end,max_tokens:"768"},make("bash")])
+					assert.equal(router.terminalPrefix(p,saved,2600),p);
+				for (const change of [
+					p => p.messages.at(-1).tool_call_id="another",
+					p => p.messages.at(-2).role="user",
+					p => p.messages.at(-2).tool_calls.push(p.messages.at(-2).tool_calls[0]),
+					p => p.messages[0]={role:"system",content:"changed"},
+					p => p.messages.at(-2).tool_calls[0].function.arguments="z".repeat(13000)
+				]) {
+					const mismatch = make();
+					change(mismatch);
+					assert.equal(router.terminalPrefix(mismatch,saved,2600),mismatch);
+				}
+			} finally {
+				if (previousWindow === undefined) delete process.env.PIDECK_REAL_CONTEXT_WINDOW;
+				else process.env.PIDECK_REAL_CONTEXT_WINDOW=previousWindow;
+			}
+			const blocked = await routerToolCall({type:"tool_call",toolName:"read",input:{path:"foo.txt"}},{cwd:workspace});
+			assert.equal(blocked.block, true);
+			await routerInput({type:"input",source:"rpc",text:"No tools."});
+			assert.equal((await send(completion)).messages, completion.messages);
+		} finally {
+			if (original === undefined) delete process.env.PIDECK_MODEL_SHA256;
+			else process.env.PIDECK_MODEL_SHA256=original;
+		}
+	}
+	{
+		const tools = Object.freeze(["bash", "weather", "read", "code_nav"].map(
+			(name) => ({ type: "function", function: { name } }),
+		));
+		const payload = Object.freeze({ model: profile.id, tools, tool_choice: "auto",
+			messages: [{ role: "tool", content: "previous result" }] });
+		const narrow = new Set(["read", "weather"]);
+		const filtered = router.providerPayload(payload, tarkhHash, false, narrow, "read");
+		assert.deepEqual(filtered.tools, [tools[1], tools[2]], "lost additional capabilities or schema order");
+		assert.equal(filtered.messages, payload.messages);
+		assert.equal(filtered.tool_choice, "auto");
+		assert.deepEqual(router.providerPayload(payload, tarkhHash, false, undefined, "read").tools, [tools[2]]);
+		for (const allowed of [new Set(), new Set(["missing"])]) {
+			const empty = router.providerPayload(payload, tarkhHash, false, allowed, "read");
+			assert.ok(!("tools" in empty) && !("tool_choice" in empty));
+		}
+		assert.equal(router.providerPayload(payload, "other", false, narrow).tools, tools);
+		assert.equal(router.providerPayload({ ...payload, model: "other" }, tarkhHash, false, narrow).tools, tools);
+		assert.equal(router.providerPayload({ ...payload, tool_choice: "none" }, tarkhHash, false, narrow).tools, undefined);
+		const previousHash = process.env.PIDECK_MODEL_SHA256;
+		try {
+			process.env.PIDECK_MODEL_SHA256 = tarkhHash;
+			await rawRouterSessionStart({ type: "session_start", reason: "new" });
+			await routerInput({ type: "input", text: "Какая погода в Москве?", source: "rpc" });
+			const request = () => routerBeforeProviderRequest({ type: "before_provider_request", payload });
+			assert.deepEqual((await request()).tools, [tools[1]]);
+			assert.deepEqual(activeTools, [...AUTONOMOUS_CORE, "weather"]);
+			await routerToolResult({ type: "tool_result", toolName: "weather", input: {}, isError: false,
+				content: [{ type: "text", text: "15 C" }] });
+			const final = await request();
+			assert.ok(!("tools" in final) && !("tool_choice" in final));
+			assert.equal(final.messages, payload.messages);
+			await routerInput({ type: "input", text: "Continue the implementation task", source: "rpc" });
+			assert.equal((await request()).tools, tools);
+		} finally {
+			if (previousHash === undefined) delete process.env.PIDECK_MODEL_SHA256;
+			else process.env.PIDECK_MODEL_SHA256 = previousHash;
+		}
+	}
 	await rawRouterSessionStart({ type: "session_start", reason: "new" });
 	await routerInput({ type: "input", text: handsetReadPrompt, source: "rpc" });
 	const handsetReadArgs = { path: ".data/data/com.termux/files/home/.pideck/workspace/wrong/README.md" };
@@ -982,10 +1488,67 @@ try {
 	assert.equal(lookupAnswer.tool_choice, "none", "final answer reopened completed search tools");
 	await routerInput({ type: "input", source: "rpc",
 		text: "[[PI//DECK:ANSWER_RETRY]]\nПредыдущий ответ достиг лимита вывода. Ответь короче." });
+	const lookupRetryNote = await routerBeforeAgentStart(
+		{
+			type: "before_agent_start",
+			prompt: "Предыдущий ответ достиг лимита вывода. Ответь короче.",
+			systemPrompt: "",
+			systemPromptOptions: {},
+		},
+		{ cwd: workspace },
+	);
+	assert.match(
+		lookupRetryNote.message.content,
+		/PI\/\/DECK TASK TOOLS: none\./u,
+		"terminal ANSWER_RETRY contradicted tool_choice=none by telling the model to use tools",
+	);
 	const lookupRetry = await routerBeforeProviderRequest({ type: "before_provider_request",
 		payload: { model: "pideck", max_tokens: 1536 } });
 	assert.equal(lookupRetry.max_tokens, 1536, "the recovery retry reused the exhausted 256-token cap");
 	assert.equal(lookupRetry.tool_choice, "none");
+
+	// Negation, bare "сейчас", and prose adverbs must not hijack routing or read paths.
+	assert.deepEqual(router.detectCapabilities("Не проверяй в сети, объясни текущую версию алгоритма"), []);
+	assert.deepEqual(router.detectCapabilities("Что сейчас значит слово погода в контексте алгоритма?"), []);
+	assert.equal(router.directLiveLookupTool("Проверь в src/app.py какая текущая версия"), undefined);
+	assert.equal(router.explicitReadPath("Read carefully and explain the architecture"), undefined);
+	assert.equal(router.explicitReadPath("Прочитай внимательно и объясни код"), undefined);
+
+	// Compact built-in tool descriptions & reasoning_budget_tokens cache stability.
+	const longDesc = "Read the contents of a file. ".repeat(10);
+	const compacted = localCache.compactBuiltinTools({
+		tools: [{ type: "function", function: { name: "read", description: longDesc } }],
+	});
+	assert.ok(compacted.tools[0].function.description.length < 120, "verbose built-in read description was not compacted");
+	const readSchema = {
+		type: "object", required: ["path"], properties: {
+			path: { type: "string", description: "Path to the file to read (relative or absolute)" },
+			offset: { type: "number", minimum: 1, description: "Line number to start reading from (1-indexed)" },
+			limit: { type: "number", description: "An unfamiliar limit must survive" },
+		},
+	};
+	const readDescriptor = { type: "function", function: { name: "read", description: longDesc, parameters: readSchema } };
+	const foreignTool = { ...readDescriptor, function: { ...readDescriptor.function, name: "custom_read" } };
+	const reduced = localCache.compactBuiltinTools({ tools: [readDescriptor, foreignTool] });
+	assert.deepEqual(reduced.tools[0].function.parameters, {
+		type: "object", required: ["path"], properties: {
+			path: { type: "string" }, offset: { type: "number", minimum: 1 }, limit: readSchema.properties.limit,
+		},
+	});
+	assert.match(reduced.tools[0].function.description, /offset .*1-based.*limit lines/u);
+	assert.equal(reduced.tools[1], foreignTool);
+	assert.equal(readDescriptor.function.parameters.properties.offset.description, "Line number to start reading from (1-indexed)");
+	assert.equal(localCache.compactBuiltinTools(reduced), reduced, "schema compaction was not idempotent");
+	assert.equal(
+		localCache.promptContract({ messages: [], tools: [], reasoning_budget_tokens: 0 }),
+		localCache.promptContract({ messages: [], tools: [], reasoning_budget_tokens: 256 }),
+		"reasoning_budget_tokens invalidated the prompt cache contract",
+	);
+	assert.equal(
+		localCache.systemPrefix("<|turn>system\nS<|turn>user\nA", "<|turn>system\nS<|turn>user\nB"),
+		"<|turn>system\nS",
+		"Gemma 4 user turn marker was not recognized",
+	);
 	await routerInput({
 		type: "input",
 		text: "Ответь ровно OK. Не используй инструменты.",
@@ -1061,7 +1624,8 @@ try {
 	);
 	assert.equal(prefetch.message.display, false, "bounded prefetch became UI noise");
 	assert.match(prefetch.message.content, /FILE src\/prefetch\.py/u);
-	assert.match(prefetch.message.content, /1:[0-9a-f]{8}\| value = 2/u);
+	assert.match(prefetch.message.content, /1\| value = 2/u, "default edit_text prefetch should emit compact line numbers");
+	assert.doesNotMatch(prefetch.message.content, /1:[0-9a-f]{8}\| value = 2/u, "default edit_text prefetch wasted 8-hex anchors");
 	assert.deepEqual(
 		activeTools,
 		AUTONOMOUS_CORE,
@@ -1127,6 +1691,11 @@ try {
 		text: `В каталоге ${workspace} прочитай docs/literal.txt и ничего не меняй.`,
 		source: "rpc",
 	});
+	const readNote = await routerBeforeAgentStart({
+		type: "before_agent_start", prompt: `В каталоге ${workspace} прочитай docs/literal.txt и ничего не меняй.`,
+	}, { cwd: workspace });
+	assert.match(readNote.message.content, /only read\. Use path "docs\/literal\.txt"/u);
+	assert.equal(readNote.message.content.includes(workspace), false, "a scoped read repeated its absolute directory");
 	assert.deepEqual(activeTools, AUTONOMOUS_CORE, "explicit read removed a tool from the session schema");
 	const explicitReadShell = await routerToolCall({
 		type: "tool_call",
@@ -1400,6 +1969,14 @@ try {
 	);
 	assert.deepEqual(router.detectCapabilities("Прочитай https://example.com/report"), ["web"]);
 	assert.equal(router.disablesTools("Ответь ровно OK. Не используй инструменты."), true);
+	for (const input of [
+		"Answer in Russian. In one short sentence explain why ice floats on water. No tools.",
+		"NO TOOLS!", "No tools, please.", "Summarize, no tools", "No tools. Write in Russian.",
+	]) assert.equal(router.disablesTools(input), true, input);
+	for (const input of [
+		"No tools are installed. Check the setup.", "If no tools work, explain why.",
+		'Translate "no tools" into Russian.', "No tools?", "List all tools.",
+	]) assert.equal(router.disablesTools(input), false, input);
 	assert.equal(
 		router.disablesTools("Маркер уже дан в этом сообщении: OK. Верни только его."),
 		true,
@@ -1576,15 +2153,17 @@ try {
 		/Report only/gu,
 		/exact user paths/giu,
 		/never repeat an identical failed call/gu,
-		/read shows file lines as line:hash/gu,
+		/read shows numbered lines/gu,
 		/run_tests runs the exact test/gu,
 	]) {
 		assert.equal(agentPrompt.match(rule)?.length, 1, `agent prompt states ${rule} other than exactly once`);
 	}
-	assert.ok(Buffer.byteLength(agentPrompt, "utf8") < 1_600, "the permanent agent prefix grew back");
-	for (const optional of [/weather/iu, /web request/iu, /pideck_replace_lines/u]) {
+	assert.ok(Buffer.byteLength(agentPrompt, "utf8") < 1_100, "the permanent agent prefix grew back");
+	for (const optional of [/weather/iu, /web request/iu]) {
 		assert.doesNotMatch(agentPrompt, optional, "optional-tool guidance stayed in the permanent prefix");
 	}
+	const readOnlyPrompt = promptExtension.composeManagedPrompt("agent", basePrompt, undefined, "read_only");
+	assert.doesNotMatch(readOnlyPrompt, /pideck_edit_text|run_tests/u, "read_only prompt advertised mutating tools");
 	assert.match(tools.get("weather").description, /call it once/u, "weather lost its direct-call guidance");
 	assert.match(tools.get("web_research").description, /cite the URLs/u, "web_research lost its citation guidance");
 	assert.match(tools.get("pideck_replace_lines").description, /never invent or shorten/u,
@@ -1659,26 +2238,71 @@ try {
 		changedContext,
 		"a historically different read result was incorrectly pruned",
 	);
+	// UTF-8 safe context truncation, dynamic window caps, and post-edit stale read pruning.
+	const cyrillicLong = "Привет мир тест ".repeat(400);
+	assert.ok(!contextGuardModule.utf8Head(cyrillicLong, 101).includes("\uFFFD"), "utf8Head split a Cyrillic codepoint");
+	assert.ok(!contextGuardModule.utf8Tail(cyrillicLong, 101).includes("\uFFFD"), "utf8Tail split a Cyrillic codepoint");
+	assert.equal(contextGuardModule.contextLimitsForWindow(4096).maxBytes, 4 * 1024);
+	assert.equal(contextGuardModule.contextLimitsForWindow(10240).maxBytes, 12 * 1024);
+	const postEditMessages = [
+		{ role: "assistant", content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/a.py" } }] },
+		{ role: "toolResult", toolCallId: "r1", content: [{ type: "text", text: "old line\n".repeat(600) }], isError: false },
+		{ role: "assistant", content: [{ type: "toolCall", id: "e1", name: "pideck_edit_text", arguments: { path: "src/a.py" } }] },
+		{ role: "toolResult", toolCallId: "e1", content: [{ type: "text", text: "Готово" }], isError: false },
+		{ role: "assistant", content: [{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/a.py" } }] },
+		{ role: "toolResult", toolCallId: "r2", content: [{ type: "text", text: "new line\n".repeat(600) }], isError: false },
+	];
+	const prunedPostEdit = contextGuardModule.pruneSupersededContext(postEditMessages);
+	assert.match(prunedPostEdit[1].content[0].text, /pre-edit read superseded/u, "stale pre-edit read was not pruned");
+	assert.equal(prunedPostEdit[5].content[0].text, "new line\n".repeat(600));
 	const contextExtension = loaded.extensions.find((extension) =>
 		extension.path.endsWith("pideck-context-guard.ts"));
 	const contextHandler = contextExtension?.handlers.get("context")?.[0];
 	assert.equal(typeof contextHandler, "function", "context guard has no provider-context hook");
 	const pressured = { getContextUsage: () => ({ tokens: 7_500, contextWindow: 10_240, percent: 73 }) };
 	const relaxed = { getContextUsage: () => ({ tokens: 2_000, contextWindow: 10_240, percent: 20 }) };
-	assert.deepEqual(
-		(await contextHandler({ type: "context", messages: contextMessages }, pressured)).messages,
-		prunedContext,
-	);
 	assert.equal(
 		await contextHandler({ type: "context", messages: contextMessages }, relaxed),
 		undefined,
 		"pruning below context pressure forced a full re-prefill for a small saving",
 	);
 	assert.deepEqual(
+		(await contextHandler({ type: "context", messages: contextMessages }, pressured)).messages,
+		prunedContext,
+	);
+	// Pi supplies a fresh copy of durable history on every request. Keep prior omissions
+	// after token usage drops, without carrying them across edits or session boundaries.
+	const nextTurn = { role: "user", content: "continue" };
+	const continued = { type: "context", messages: [...structuredClone(contextMessages), nextTurn] };
+	assert.deepEqual((await contextHandler(continued, relaxed)).messages, [...prunedContext, nextTurn]);
+	assert.equal(await contextHandler({ type: "context", messages: changedContext }, relaxed), undefined);
+	assert.deepEqual(
 		(await contextHandler({ type: "context", messages: contextMessages })).messages,
 		prunedContext,
 		"pruning without a known window changed the previous behavior",
 	);
+	await contextExtension.handlers.get("session_start")[0]();
+	assert.equal(await contextHandler(continued, relaxed), undefined, "pruning leaked into a new session");
+
+	// Pi receives 4096 extra virtual tokens so its max_tokens safety margin is neutral.
+	// The local server still has only the physical window for prefill and tool results.
+	for (const window of [4096, 10240]) {
+		const hooks = new Map();
+		process.env.PIDECK_REAL_CONTEXT_WINDOW = String(window);
+		contextGuardModule.default({ on: (name, handler) => hooks.set(name, handler) });
+		delete process.env.PIDECK_REAL_CONTEXT_WINDOW;
+		const usageAt = tokens => ({ getContextUsage: () => ({ tokens, contextWindow: window + 4096 }) });
+		const event = { type: "context", messages: contextMessages };
+		const threshold = Math.ceil(window * 0.7);
+		assert.equal(await hooks.get("context")(event, usageAt(threshold - 1)), undefined);
+		assert.deepEqual((await hooks.get("context")(event, usageAt(threshold))).messages, prunedContext);
+		const result = { toolCallId: "window", content: [{ type: "text", text: "x".repeat(5120) }] };
+		for (const context of [usageAt(100), {}, { getContextUsage() { throw new Error("unavailable"); } }]) {
+			const bounded = await hooks.get("tool_result")(result, context);
+			if (window === 4096) assert.ok(Buffer.byteLength(bounded.content[0].text) < 4096);
+			else assert.equal(bounded, undefined);
+		}
+	}
 	assert.equal(contextGuardModule.underContextPressure(
 		{ tokens: null, contextWindow: 10_240 }, contextMessages), false,
 		"a small unknown-usage context was treated as pressured");
@@ -1702,13 +2326,99 @@ try {
 		},
 	})).cache_prompt, true, "stable pruned prefix did not resume prompt caching");
 
-	// Anchored editing: read is stamped, an anchor applies, and a stale anchor is refused.
+	// Compact read mode (without pideck_replace_lines) omits 8-hex hash noise while preserving full
+	// snapshot authority for pideck_edit_text, auto-stripping accidental line prefixes, replaceAll,
+	// and retaining unseen-vs-seen provenance across multiple edits without re-reading.
 	const target = join(workspace, "counter.py");
 	writeFileSync(
 		target,
 		"class Counter:\n    def __init__(self):\n        self.value = 0\n\n    def bump(self):\n        self.value += 2\n",
 	);
 	const hashline = toolResultHandlers[0];
+	activeTools = ["read", "pideck_edit_text"];
+	const compactRead = await hashline({
+		type: "tool_result",
+		toolName: "read",
+		toolCallId: "compact-check",
+		input: { path: target },
+		isError: false,
+		content: [{ type: "text", text: readFileSync(target, "utf8") }],
+	}, { cwd: workspace });
+	assert.match(compactRead.content[0].text, /^1\| class Counter:$/m, "compact read did not emit line numbers");
+	assert.doesNotMatch(compactRead.content[0].text, /^1:[0-9a-f]{8}\|/m, "compact read emitted unused 8-hex hashes");
+
+	// Multi-edit + prefix auto-strip + replaceAll without redundant re-read.
+	const multiFile = join(workspace, "multi.py");
+	writeFileSync(multiFile, "alpha = 1\nmid = 2\nalpha = 3\nbeta = 4\n");
+	await hashline({
+		type: "tool_result",
+		toolName: "read",
+		toolCallId: "multi-read",
+		input: { path: multiFile },
+		isError: false,
+		content: [{ type: "text", text: readFileSync(multiFile, "utf8") }],
+	}, { cwd: workspace });
+	const multiContext = { cwd: workspace, hasUI: false, mode: "rpc" };
+	await tools.get("pideck_edit_text").execute(
+		"multi-strip",
+		{ path: multiFile, oldText: "2| mid = 2", newText: "2| mid = 20" },
+		undefined,
+		undefined,
+		multiContext,
+	);
+	assert.match(readFileSync(multiFile, "utf8"), /^mid = 20$/m, "pideck_edit_text did not strip accidental line prefix");
+	// Without a second read, line 4 (beta = 4) must STILL be editable because its seen line was preserved!
+	await tools.get("pideck_edit_text").execute(
+		"multi-second-edit",
+		{ path: multiFile, oldText: "beta = 4", newText: "beta = 40" },
+		undefined,
+		undefined,
+		multiContext,
+	);
+	assert.match(readFileSync(multiFile, "utf8"), /^beta = 40$/m, "unchanged seen lines were lost after first edit");
+	await tools.get("pideck_edit_text").execute(
+		"multi-replace-all",
+		{ path: multiFile, oldText: "alpha", newText: "gamma", replaceAll: true },
+		undefined,
+		undefined,
+		multiContext,
+	);
+	assert.equal(readFileSync(multiFile, "utf8"), "gamma = 1\nmid = 20\ngamma = 3\nbeta = 40\n",
+		"replaceAll did not replace all seen occurrences");
+
+	// Self-healing ENOENT hints on missing read paths.
+	const missingReadHint = await hashline({
+		type: "tool_result",
+		toolName: "read",
+		toolCallId: "missing-read",
+		input: { path: "typo-counter.py" },
+		isError: true,
+		content: [{ type: "text", text: "ENOENT: no such file or directory" }],
+	}, { cwd: workspace });
+	assert.match(missingReadHint.content.at(-1).text, /counter\.py/u, "read ENOENT did not suggest nearby workspace files");
+	{
+		const input = loaded.extensions.find(ext => ext.path.endsWith("pideck-hashline-edit.ts")).handlers.get("input")[0];
+		const before = process.env.PIDECK_MODEL_SHA256;
+		const text = "Use read exactly once. No other tools.";
+		const miss = () => hashline({ type:"tool_result", toolName:"read", isError:true,
+			input:{path:"wrong.py"}, content:[{type:"text",text:"ENOENT"}] }, {cwd:workspace});
+		try {
+			process.env.PIDECK_MODEL_SHA256 = tarkhHash;
+			await input({type:"input", text, source:"rpc"});
+			assert.equal(await miss(), undefined);
+			await input({type:"input", text:"Read it", source:"rpc"});
+			assert.ok(await miss());
+			process.env.PIDECK_MODEL_SHA256 = "another";
+			await input({type:"input", text, source:"rpc"});
+			assert.ok(await miss());
+		} finally {
+			if (before === undefined) delete process.env.PIDECK_MODEL_SHA256;
+			else process.env.PIDECK_MODEL_SHA256=before;
+		}
+	}
+
+	// Anchored editing (when pideck_replace_lines is active): read is stamped, an anchor applies, and a stale anchor is refused.
+	activeTools = ["read", "pideck_replace_lines", "pideck_edit_text"];
 	const annotated = await hashline({
 		type: "tool_result",
 		toolName: "read",
@@ -2000,6 +2710,35 @@ try {
 		await literalTool.execute("literal", { path: literalFile, oldText, newText }, undefined, undefined, context);
 		assert.equal(readFileSync(literalFile, "utf8"), expected, "literal edit changed unselected bytes");
 	}
+	// Multiple matches on the same line and matches sharing a newline boundary
+	// merge into a single authorized span. Nonmatching lines must stay untouched.
+	const bulkCases = [
+		["😀 " + "abc ".repeat(1_000) + "\nskip\nabc abc\n", "abc", "$&", 2],
+		["\uFEFFдо\r\nx\r\nx\r\nпосле\r\nx\r\n", "x\n", "y\nz\n", 2],
+		["first\n\nthird\nlast", "\n", " / ", 1],
+	];
+	for (const [before, oldText, newText, edits] of bulkCases) {
+		await literalSnapshot(literalFile, before);
+		const result = await literalTool.execute("bulk", {
+			path: literalFile, oldText, newText, replaceAll: true,
+		}, undefined, undefined, context);
+		const eol = before.includes("\r\n") ? "\r\n" : "\n";
+		const expected = before.replaceAll("\r\n", "\n").split(oldText).join(newText).replaceAll("\n", eol);
+		assert.equal(result.details.edits, edits, "replaceAll merged the wrong line ranges");
+		assert.equal(readFileSync(literalFile, "utf8"), expected, "replaceAll changed unrelated bytes");
+	}
+	for (const [before, oldText, newText, limit, error] of [
+		["x\nx\nuntouched\n", "x\n", "y", 2, /following line/u],
+		["x x\nuntouched\nx\n", "x", "y", 1, /unseen/u],
+		["x\n".repeat(25), "x", "y", undefined, /limit 24/u],
+		["x".repeat(1_000), "x", "y".repeat(17), undefined, /длиннее/u],
+	]) {
+		await literalSnapshot(literalFile, before, limit);
+		await assert.rejects(literalTool.execute("bulk-refusal", {
+			path: literalFile, oldText, newText, replaceAll: true,
+		}, undefined, undefined, context), error);
+		assert.equal(readFileSync(literalFile, "utf8"), before, "a refused replaceAll modified the file");
+	}
 	await literalSnapshot(literalFile, "same\nsame\n");
 	await assert.rejects(literalTool.execute("ambiguous", { path: literalFile, oldText: "same", newText: "other" }, undefined, undefined, context), /exactly once/u);
 	assert.equal(readFileSync(literalFile, "utf8"), "same\nsame\n");
@@ -2030,9 +2769,23 @@ try {
 	await assert.rejects(literalTool.execute("syntax", { path: literalPython, oldText: "42", newText: "(" }, undefined, undefined, context), /синтаксически/u);
 	assert.equal(readFileSync(literalPython, "utf8"), "answer = 42\n");
 
-	// Large source defaults to a declaration outline, while an explicit range remains exact.
+	// Large source (>= 180 lines) defaults to a declaration outline, while medium files and explicit ranges stay exact.
+	const mediumSource = join(workspace, "medium.ts");
+	const mediumLines = Array.from({ length: 120 }, (_, index) =>
+		index % 30 === 0 ? `export function section${index}() {` : `const value${index} = ${index};`);
+	writeFileSync(mediumSource, mediumLines.join("\n") + "\n");
+	const mediumRead = await hashline({
+		type: "tool_result",
+		toolName: "read",
+		toolCallId: "medium-read",
+		input: { path: mediumSource },
+		isError: false,
+		content: [{ type: "text", text: readFileSync(mediumSource, "utf8") }],
+	});
+	assert.doesNotMatch(mediumRead.content[0].text, /STRUCTURAL READ/u, "120-line file was unnecessarily outlined");
+
 	const largeSource = join(workspace, "large.ts");
-	const largeLines = Array.from({ length: 120 }, (_, index) =>
+	const largeLines = Array.from({ length: 200 }, (_, index) =>
 		index % 30 === 0 ? `export function section${index}() {` : `const value${index} = ${index};`);
 	writeFileSync(largeSource, largeLines.join("\n") + "\n");
 	const structural = await hashline({
@@ -2093,6 +2846,26 @@ try {
 	await hashline(repeatEvent);
 	const repeated = await hashline(repeatEvent);
 	assert.match(repeated.content[0].text, /третье одинаковое чтение/iu);
+	const rangePath = join(workspace, "repeat-range.txt");
+	const rangeEvent = {
+		...repeatEvent,
+		input: { path: rangePath, offset: 1, limit: 1 },
+		content: [{ type: "text", text: "same" }],
+	};
+	writeFileSync(rangePath, "same\nfirst");
+	await hashline(rangeEvent);
+	await hashline(rangeEvent);
+	writeFileSync(rangePath, "same\nother");
+	assert.match((await hashline(rangeEvent)).content[0].text, /^1:[0-9a-f]{8}\| same$/u,
+		"changed backing bytes outside the range did not reset the read loop guard");
+	writeFileSync(rangePath, "same\n" + "x".repeat(2 * 1024 * 1024));
+	assert.equal((await hashline(rangeEvent)).content[0].text, "same", "oversized file exposed edit anchors");
+	await hashline(rangeEvent);
+	assert.match((await hashline(rangeEvent)).content[0].text, /третье одинаковое чтение/iu);
+	await assert.rejects(literalTool.execute("oversize", {
+		path: rangePath, oldText: "same", newText: "other",
+	}, undefined, undefined, context), /too large/u);
+	unlinkSync(rangePath);
 	const hashlineExtension = loaded.extensions.find((extension) =>
 		extension.path.endsWith("pideck-hashline-edit.ts"));
 	const hashlineInput = hashlineExtension?.handlers.get("input")?.[0];
@@ -2371,6 +3144,210 @@ try {
 		content[0].text.split("\n").length < 900,
 		"context guard no longer bounds a large tool result",
 	);
+
+	// --- Agent capability & reliability upgrades (v62) ---
+	{
+	const hashlineV62 = await jiti.import(join(workspace, "pideck-hashline-edit.ts"));
+	const editTool = tools.get("pideck_edit_text");
+	const upgradeDir = join(workspace, "reliability-upgrades");
+	mkdirSync(join(upgradeDir, "sub"), { recursive: true });
+	const pyFile = join(upgradeDir, "counter.py");
+	writeFileSync(
+		pyFile,
+		"class Counter:\n    def inc(self):\n        self.value += 2   \n        return self.value\n",
+	);
+	hashlineV62.annotateAuthoritativeRead(pyFile, readFileSync(pyFile, "utf8"), 1, { includeHashes: false });
+	// 1. Self-healing trailing-whitespace match on exactTextLineEdits.
+	await editTool.execute(
+		"edit-trim-end",
+		{
+			path: "counter.py",
+			oldText: "        self.value += 2\n        return self.value",
+			newText: "        self.value += 1\n        return self.value",
+		},
+		undefined,
+		undefined,
+		{ cwd: upgradeDir, hasUI: false, mode: "rpc" },
+	);
+	assert.match(readFileSync(pyFile, "utf8"), /self\.value \+= 1\n/u);
+	// 2. Self-healing uniform block indentation shift (model omitted outer 4-space indent).
+	await editTool.execute(
+		"edit-indent-shift",
+		{
+			path: "counter.py",
+			oldText: "def inc(self):\n    self.value += 1\n    return self.value",
+			newText: "def inc(self):\n    self.value += 3\n    return self.value",
+		},
+		undefined,
+		undefined,
+		{ cwd: upgradeDir, hasUI: false, mode: "rpc" },
+	);
+	assert.match(readFileSync(pyFile, "utf8"), /    def inc\(self\):\n        self\.value \+= 3\n        return self\.value/u);
+	// 3. Diagnostic error includes line numbers on duplicate matches and closest snippet on 0 matches.
+	const dupFile = join(upgradeDir, "dup.py");
+	writeFileSync(dupFile, "x = 1\ny = 2\nx = 1\n");
+	hashlineV62.annotateAuthoritativeRead(dupFile, readFileSync(dupFile, "utf8"), 1, { includeHashes: false });
+	await assert.rejects(
+		editTool.execute("edit-dup", { path: "dup.py", oldText: "x = 1", newText: "x = 9" }, undefined, undefined, { cwd: upgradeDir }),
+		/lines 1, 3.*replaceAll=true/u,
+	);
+	await assert.rejects(
+		editTool.execute("edit-miss", { path: "dup.py", oldText: "y = 999", newText: "y = 3" }, undefined, undefined, { cwd: upgradeDir }),
+		/Closest seen lines[\s\S]*2\| y = 2/u,
+	);
+	// 4. Atomic pre-commit JSON and MJS syntax validation leaves disk untouched on bad edits.
+	const jsonFile = join(upgradeDir, "cfg.json");
+	writeFileSync(jsonFile, '{"ok": true}\n');
+	hashlineV62.annotateAuthoritativeRead(jsonFile, readFileSync(jsonFile, "utf8"), 1, { includeHashes: false });
+	await assert.rejects(
+		editTool.execute("edit-bad-json", { path: "cfg.json", oldText: '{"ok": true}', newText: '{"ok": }' }, undefined, undefined, { cwd: upgradeDir }),
+		/JSON/u,
+	);
+	assert.equal(readFileSync(jsonFile, "utf8"), '{"ok": true}\n', "broken JSON overwrote file");
+	const mjsFile = join(upgradeDir, "mod.mjs");
+	writeFileSync(mjsFile, "export const x = 1;\n");
+	hashlineV62.annotateAuthoritativeRead(mjsFile, readFileSync(mjsFile, "utf8"), 1, { includeHashes: false });
+	await assert.rejects(
+		editTool.execute("edit-bad-mjs", { path: "mod.mjs", oldText: "export const x = 1;", newText: "export const x = ;" }, undefined, undefined, { cwd: upgradeDir }),
+		/JavaScript/u,
+	);
+	assert.equal(readFileSync(mjsFile, "utf8"), "export const x = 1;\n", "broken MJS overwrote file");
+	// 5. EISDIR read returns compact directory listing hints.
+	const hashlineExt = loaded.extensions.find((ext) => ext.path.endsWith("pideck-hashline-edit.ts"));
+	const hashlineToolResult = hashlineExt.handlers.get("tool_result")[0];
+	const dirRead = await hashlineToolResult(
+		{
+			type: "tool_result",
+			toolName: "read",
+			toolCallId: "dir-read",
+			input: { path: "." },
+			isError: true,
+			content: [{ type: "text", text: "EISDIR: illegal operation on a directory, read" }],
+		},
+		{ cwd: upgradeDir },
+	);
+	assert.match(dirRead.content[1].text, /sub\/[\s\S]*counter\.py/u, "EISDIR hint omitted directory entries");
+
+	// 6. run_tests: pytest nodeid in path, unittest.TestCase offline fallback, Node.js node --test, and tail-preserving failure formatting.
+	const nodeIdRun = await runTests.execute(
+		"tests-nodeid",
+		{ path: "test_ok.py::test_ok" },
+		undefined,
+		undefined,
+		{ cwd: passingWorkspace, hasUI: false, mode: "rpc" },
+	);
+	assert.equal(nodeIdRun.details.receipt.status, "passed");
+	assert.equal(nodeIdRun.details.expr, "test_ok");
+	const unittestDir = join(upgradeDir, "py-unittest");
+	mkdirSync(unittestDir);
+	writeFileSync(
+		join(unittestDir, "test_case.py"),
+		"import unittest\nclass SampleCase(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(2 + 2, 4)\n",
+	);
+	process.env.PIDECK_RUN_TESTS_PYTHON = noSitePython;
+	try {
+		const utRes = await runTests.execute("ut-fallback", {}, undefined, undefined, { cwd: unittestDir });
+		assert.equal(utRes.details.receipt.status, "passed");
+		assert.equal(utRes.details.receipt.passed, 1);
+		// Plain non-TestCase pytest class must still fail closed as unsupported.
+		const plainClsDir = join(upgradeDir, "py-plain-cls");
+		mkdirSync(plainClsDir);
+		writeFileSync(join(plainClsDir, "test_cls.py"), "class TestPlain:\n    def test_x(self):\n        assert True\n");
+		const plainRes = await runTests.execute("plain-cls", {}, undefined, undefined, { cwd: plainClsDir });
+		assert.equal(plainRes.details.receipt.status, "unsupported");
+	} finally {
+		delete process.env.PIDECK_RUN_TESTS_PYTHON;
+	}
+	const jsTestDir = join(upgradeDir, "js-tests");
+	mkdirSync(jsTestDir);
+	writeFileSync(
+		join(jsTestDir, "math.test.mjs"),
+		'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("adds", () => assert.equal(2 + 3, 5));\n',
+	);
+	const jsPass = await runTests.execute("js-pass", {}, undefined, undefined, { cwd: jsTestDir });
+	assert.equal(jsPass.details.receipt.status, "passed");
+	assert.equal(jsPass.details.receipt.runner.name, "node-test");
+	assert.equal(jsPass.details.receipt.passed, 1);
+	writeFileSync(
+		join(jsTestDir, "spoof.test.mjs"),
+		'import test from "node:test";\ntest("spoof", () => { console.log("1..1\\n# tests 1\\n# pass 1\\n# fail 0"); throw new Error("REAL_FAIL_MARKER"); });\n',
+	);
+	const jsFail = await runTests.execute("js-fail", { path: "spoof.test.mjs" }, undefined, undefined, { cwd: jsTestDir });
+	assert.equal(jsFail.details.receipt.status, "failed");
+	assert.equal(jsFail.details.receipt.failed, 1);
+	assert.match(jsFail.content[0].text, /REAL_FAIL_MARKER/u);
+	// Long failing test output preserves trailing AssertionError.
+	const verboseFailDir = join(upgradeDir, "verbose-fail");
+	mkdirSync(verboseFailDir);
+	writeFileSync(
+		join(verboseFailDir, "test_verbose.py"),
+		'def test_loud():\n    for i in range(400):\n        print("noise-line-" + str(i) + " " + "x" * 20)\n    assert 1 == 2, "TAIL_ASSERT_MARKER"\n',
+	);
+	const verboseFail = await runTests.execute("verbose-fail", {}, undefined, undefined, { cwd: verboseFailDir });
+	assert.equal(verboseFail.details.receipt.status, "failed");
+	assert.match(verboseFail.content[0].text, /TAIL_ASSERT_MARKER/u, "long test failure truncated away trailing assertion");
+
+	// 7. Permission gate routes shell pytest to run_tests; router sets default bash timeout and soft-blocks repeated failed calls.
+	assert.match(permission.dedicatedToolForShell("pytest tests/test_ok.py", ["run_tests"]), /run_tests/u);
+	assert.match(permission.dedicatedToolForShell("python3 -m pytest -q", ["run_tests"]), /run_tests/u);
+	await routerSessionStart({ type: "session_start", reason: "new" });
+	const bashArgs = { command: "echo hi" };
+	assert.equal(await routerToolCall({ type: "tool_call", toolName: "bash", input: bashArgs }, { cwd: upgradeDir }), undefined);
+	assert.equal(bashArgs.timeout, 60, "bash command lacked default safety timeout");
+	// Immediate repeat of a failed call is soft-blocked without forcing terminal stop on the 2nd attempt.
+	await routerToolCall({ type: "tool_call", toolName: "read", input: { path: "nope.py" } }, { cwd: upgradeDir });
+	await routerToolResult({ type: "tool_result", toolName: "read", input: { path: "nope.py" }, isError: true, content: [{ type: "text", text: "ENOENT" }] });
+	const softBlock = await routerToolCall({ type: "tool_call", toolName: "read", input: { path: "nope.py" } }, { cwd: upgradeDir });
+	assert.equal(softBlock?.block, true);
+	assert.match(softBlock.reason, /just failed/u);
+	const adjustedCall = await routerToolCall({ type: "tool_call", toolName: "read", input: { path: "counter.py" } }, { cwd: upgradeDir });
+	assert.equal(adjustedCall, undefined, "soft-blocking one duplicate failed call killed the whole task");
+	// Duplicate cwd basename prefix is stripped for existing workspace files.
+	const dupPrefixInput = { path: `${upgradeDir.split("/").at(-1)}/counter.py` };
+	await routerToolCall({ type: "tool_call", toolName: "read", input: dupPrefixInput }, { cwd: upgradeDir });
+	assert.equal(dupPrefixInput.path, "counter.py");
+
+	// 8. Plan ledger handles Markdown headers and trailing punctuation/backticks safely.
+	assert.equal(
+		planner.extractPlanItems("## План\n1. Прочитать код\n2. Исправить баг\n3. Проверить тесты").length,
+		3,
+	);
+	assert.deepEqual(
+		planner.progressMarkers("Готово.\n`[DONE:1] [DONE:2]`"),
+		[{ kind: "done", step: 1 }, { kind: "done", step: 2 }],
+	);
+	assert.deepEqual(
+		planner.progressMarkers("Готово.\n[DONE:1]."),
+		[{ kind: "done", step: 1 }],
+	);
+
+	// 9. Context guard prunes superseded run_tests outputs and old resolved errors under pressure.
+	const contextGuard = await jiti.import(join(workspace, "pideck-context-guard.ts"));
+	const bigTrace = "traceback ".repeat(600);
+	const staleTestHistory = [
+		{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "run_tests", arguments: { path: "tests/test_a.py" } }] },
+		{ role: "toolResult", toolCallId: "t1", isError: false, content: [{ type: "text", text: bigTrace }] },
+		{ role: "assistant", content: [{ type: "toolCall", id: "e1", name: "pideck_edit_text", arguments: { path: "a.py" } }] },
+		{ role: "toolResult", toolCallId: "e1", isError: true, content: [{ type: "text", text: "error ".repeat(600) }] },
+		...Array.from({ length: 6 }, () => ({ role: "user", content: "step" })),
+		{ role: "assistant", content: [{ type: "toolCall", id: "t2", name: "run_tests", arguments: { path: "tests/test_a.py" } }] },
+		{ role: "toolResult", toolCallId: "t2", isError: false, content: [{ type: "text", text: "Тесты прошли: 1 passed." }] },
+	];
+	const prunedHistory = contextGuard.pruneSupersededContext(staleTestHistory);
+	assert.match(prunedHistory[1].content[0].text, /pruned: older run_tests/u);
+	assert.match(prunedHistory[3].content[0].text, /pruned: old resolved tool error/u);
+
+	// 10. Web tools: safe HTML decoding, SSRF blocking, and Russian city case normalization.
+	assert.equal(webTools.decodeHtml("ok &#99999999; &#x110000; &amp;"), "ok &#99999999; &#x110000; &");
+	assert.equal(webTools.safeHttpUrl("http://127.0.0.1:8080/v1/models"), undefined);
+	assert.equal(webTools.safeHttpUrl("http://localhost:8787/v1/state"), undefined);
+	assert.equal(webTools.safeHttpUrl("http://169.254.169.254/latest/meta-data/"), undefined);
+	assert.equal(webTools.safeHttpUrl("http://192.168.1.1/"), undefined);
+	assert.equal(webTools.safeHttpUrl("http://[::1]:8080/"), undefined);
+	assert.equal(webTools.safeHttpUrl("https://example.com/docs"), "https://example.com/docs");
+	assert.ok(webTools.weatherLocationCandidates("в Москве").includes("Москва"));
+	assert.ok(webTools.weatherLocationCandidates("в Санкт-Петербурге").includes("Санкт-Петербург"));
+	}
 
 	console.log(`OK: ${EXTENSIONS.length} extensions, ${tools.size} tools, anchored editing verified`);
 } finally {

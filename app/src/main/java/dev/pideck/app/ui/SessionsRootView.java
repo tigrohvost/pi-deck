@@ -3,11 +3,18 @@ package dev.pideck.app.ui;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.app.AlertDialog;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ImageButton;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -15,8 +22,8 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 
+
 import dev.pideck.app.core.UiLanguage;
-import dev.pideck.app.R;
 
 /**
  * СЕССИИ: what is on disk, and how to get back to it.
@@ -28,10 +35,11 @@ import dev.pideck.app.R;
 public final class SessionsRootView extends ScrollView {
     /** One saved conversation. */
     public static final class SessionRow {
+        final String id;
         public final String title;
         public final String meta;
         public final boolean current;
-        /** Sessions older than a week are dimmed rather than hidden. */
+        /** Age marker used for older sessions. */
         public final boolean stale;
         public final Runnable open;
         /** Renames the session on this phone only. */
@@ -49,6 +57,12 @@ public final class SessionsRootView extends ScrollView {
                 String title, String meta, boolean current, boolean stale, Runnable open,
                 Runnable rename, Runnable archive
         ) {
+            this("", title, meta, current, stale, open, rename, archive);
+        }
+
+        SessionRow(String id, String title, String meta, boolean current, boolean stale,
+                   Runnable open, Runnable rename, Runnable archive) {
+            this.id = id;
             this.title = title;
             this.meta = meta;
             this.current = current;
@@ -80,7 +94,9 @@ public final class SessionsRootView extends ScrollView {
     }
 
     private final DeckStyle style;
-    private final LinearLayout column;
+    private final LinearLayout header, searchBar, list, actions;
+    private final EditText search;
+    private final TextView clear, noMatches, note;
     private final UiLanguage language;
     private String lastSignature = "";
 
@@ -89,97 +105,172 @@ public final class SessionsRootView extends ScrollView {
         this.style = style;
         this.language = language == null ? UiLanguage.RUSSIAN : language;
         setVerticalScrollBarEnabled(false);
-        setClipToPadding(false);
         setFillViewport(true);
-        column = new LinearLayout(context);
+        LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(style.dp(22), style.dp(18), style.dp(22), style.dp(22));
-        addView(column, new LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        ));
+        column.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(24));
+        column.setFocusableInTouchMode(true);
+        addView(column, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        header = new LinearLayout(context);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        column.addView(header, full(0));
+
+        Palette p = style.palette;
+        searchBar = new LinearLayout(context);
+        searchBar.setGravity(Gravity.CENTER_VERTICAL);
+        searchBar.setBackground(style.outlined(p.cardFill, p.stroke, 16));
+        search = new EditText(context);
+        search.setBackground(null);
+        search.setSingleLine(true);
+        search.setTypeface(style.sansTypeface());
+        search.setTextSize(15f * style.textScale());
+        search.setHint(t("Поиск по названию", "Search by title"));
+        search.setHintTextColor(p.textSecondary);
+        search.setTextColor(p.text);
+        search.setPadding(style.dp(16), style.dp(12), style.dp(12), style.dp(12));
+        search.setMinimumHeight(style.dp(48));
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        search.setOnEditorActionListener((v, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideKeyboard();
+            return true;
+        });
+        searchBar.addView(search, flexible());
+        clear = style.body("×");
+        clear.setGravity(Gravity.CENTER);
+        clear.setContentDescription(t("Очистить поиск", "Clear search"));
+        style.clickable(clear, () -> search.setText(""));
+        searchBar.addView(clear, new LinearLayout.LayoutParams(style.dp(48), style.dp(48)));
+        column.addView(searchBar, full(16));
+        list = new LinearLayout(context);
+        list.setOrientation(LinearLayout.VERTICAL);
+        column.addView(list, full(0));
+        noMatches = style.bodySecondary(t("Совпадений нет", "No matching sessions"));
+        noMatches.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        column.addView(noMatches, full(24));
+        note = style.bodySecondary("");
+        column.addView(note, full(16));
+        actions = new LinearLayout(context);
+        actions.setGravity(Gravity.CENTER);
+        column.addView(actions, 1, full(4));
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) { filter(); }
+        });
+    }
+
+    private LinearLayout.LayoutParams full(int top) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = style.dp(top);
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams flexible() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private void hideKeyboard() {
+        if (!search.hasFocus()) return;
+        InputMethodManager ime = getContext().getSystemService(InputMethodManager.class);
+        if (ime != null) ime.hideSoftInputFromWindow(search.getWindowToken(), 0);
+        search.clearFocus();
+    }
+
+    @Override public void setVisibility(int visibility) {
+        if (visibility != VISIBLE && search != null) hideKeyboard();
+        super.setVisibility(visibility);
     }
 
     public void render(State state) {
         String signature = signature(state);
         if (signature.equals(lastSignature)) return;
         lastSignature = signature;
-        int previousScroll = getScrollY();
-        column.removeAllViews();
-
-        LinearLayout header = new LinearLayout(getContext());
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(style.screenTitle(t("Сессии", "Sessions")), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        ));
+        header.removeAllViews();
+        LinearLayout headings = new LinearLayout(getContext());
+        headings.setOrientation(LinearLayout.VERTICAL);
+        headings.addView(style.screenTitle(t("Сессии", "Sessions")), full(0));
+        TextView summary = style.caption(state.footer);
+        summary.setTextColor(style.palette.textSecondary);
+        headings.addView(summary, full(4));
+        header.addView(headings, flexible());
         if (state.onNewSession != null) {
-            header.addView(style.inlineAction(
-                    t("+ Новая", "+ New"), style.palette.accent, state.onNewSession
-            ));
+            TextView create = style.primaryButton(t("+ Новая", "+ New"), () -> {
+                hideKeyboard();
+                state.onNewSession.run();
+            });
+            create.setContentDescription(t("Новая сессия", "New session"));
+            create.setPadding(style.dp(16), style.dp(12), style.dp(16), style.dp(12));
+            create.setBackground(style.round(style.palette.accent, 16));
+            header.addView(create);
+        }
+
+        // Keep the input attached even while Termux updates the rows.
+        list.removeAllViews();
+        for (Group group : state.groups) {
+            for (SessionRow row : group.rows) if (row.current) list.addView(sessionRow(row));
+        }
+        for (Group group : state.groups) {
+            TextView label = style.rowTitle(group.label);
+            label.setTextColor(style.palette.textSecondary);
+            if (android.os.Build.VERSION.SDK_INT >= 28) label.setAccessibilityHeading(true);
+            list.addView(label, full(24));
+            for (SessionRow row : group.rows) if (!row.current) list.addView(sessionRow(row));
+        }
+        searchBar.setVisibility(state.groups.isEmpty() ? GONE : VISIBLE);
+        if (state.groups.isEmpty() && search.length() > 0) search.setText("");
+        note.setText(state.emptyNote);
+        note.setVisibility(state.emptyNote.isEmpty() ? GONE : VISIBLE);
+        actions.removeAllViews();
+        // Bulk actions stay above the list and disappear while a filter is active.
+        if (state.onArchive != null) {
+            actions.addView(style.inlineAction(state.archiveLabel, style.palette.textSecondary,
+                    () -> confirmArchive(state.onArchive)), flexible());
         }
         if (state.onClear != null) {
-            ImageButton clear = new ImageButton(getContext());
-            clear.setImageResource(R.drawable.ic_delete);
-            clear.setImageTintList(ColorStateList.valueOf(style.palette.muted));
-            String label = t("Очистить сессии", "Clear sessions");
-            clear.setContentDescription(label);
-            clear.setTooltipText(label);
-            clear.setBackground(new android.graphics.drawable.RippleDrawable(
-                    ColorStateList.valueOf(style.palette.stroke), null, style.round(0xffffffff, 24)));
-            int padding = style.dp(14);
-            clear.setPadding(padding, padding, padding, padding);
-            style.clickable(clear, state.onClear);
-            header.addView(clear, new LinearLayout.LayoutParams(style.dp(48), style.dp(48)));
+            TextView clearAll = style.inlineAction(t("Очистить все", "Clear all"),
+                    style.palette.errorText, () -> {
+                        hideKeyboard();
+                        state.onClear.run(); // Activity confirms and checks for active turns.
+                    });
+            clearAll.setContentDescription(t("Очистить все сессии", "Clear all sessions"));
+            actions.addView(clearAll, flexible());
         }
-        column.addView(header);
+        filter();
+    }
 
-        for (Group group : state.groups) {
-            TextView label = style.monoLabel(group.label, style.palette.muted);
-            LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            labelLp.topMargin = style.dp(22);
-            labelLp.bottomMargin = style.dp(11);
-            column.addView(label, labelLp);
-            for (SessionRow row : group.rows) column.addView(sessionRow(row));
+    private void confirmArchive(Runnable archiveAll) {
+        hideKeyboard();
+        DeckDialogs.show(new AlertDialog.Builder(getContext())
+                .setTitle(t("Архивировать все сессии?", "Archive all sessions?"))
+                .setMessage(t("Все сессии, включая текущую, переместятся в архив Termux. "
+                                + "Они больше не будут доступны в этом списке.",
+                        "All sessions, including the current one, will move to the Termux archive. "
+                                + "They will no longer open from this list."))
+                .setNegativeButton(t("Отмена", "Cancel"), null)
+                .setPositiveButton(t("В архив", "Archive"), (d, w) -> archiveAll.run()), style);
+    }
+
+    private void filter() {
+        String query = search.getText().toString().trim().toLowerCase(language.locale);
+        clear.setVisibility(search.length() == 0 ? GONE : VISIBLE);
+        boolean any = false;
+        View heading = null;
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            if (!(child.getTag() instanceof String title)) {
+                heading = child;
+                heading.setVisibility(GONE);
+                continue;
+            }
+            boolean match = title.contains(query);
+            child.setVisibility(match ? VISIBLE : GONE);
+            if (match && heading != null) heading.setVisibility(VISIBLE);
+            any |= match;
         }
-
-        if (!state.emptyNote.isEmpty()) {
-            TextView note = style.bodySecondary(state.emptyNote);
-            LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            noteLp.topMargin = style.dp(18);
-            column.addView(note, noteLp);
-        }
-
-        View spacer = new View(getContext());
-        column.addView(spacer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ));
-
-        View divider = new View(getContext());
-        divider.setBackgroundColor(style.palette.strokeFaint);
-        LinearLayout.LayoutParams dividerLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, style.dp(1)
-        );
-        dividerLp.topMargin = style.dp(18);
-        column.addView(divider, dividerLp);
-
-        LinearLayout footer = new LinearLayout(getContext());
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.setPadding(0, style.dp(11), 0, 0);
-        footer.addView(style.monoTrace(state.footer, style.palette.muted),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (state.onArchive != null) {
-            footer.addView(style.inlineAction(
-                    state.archiveLabel, style.palette.accent, state.onArchive
-            ));
-        }
-        column.addView(footer);
-        post(() -> scrollTo(0, Math.min(
-                previousScroll,
-                Math.max(0, column.getHeight() - getHeight())
-        )));
+        noMatches.setVisibility(!any && !query.isEmpty() ? VISIBLE : GONE);
+        actions.setVisibility(query.isEmpty() && actions.getChildCount() > 0 ? VISIBLE : GONE);
     }
 
     private String signature(State state) {
@@ -193,7 +284,7 @@ public final class SessionsRootView extends ScrollView {
         for (Group group : state.groups) {
             value.append('|').append(group.label);
             for (SessionRow row : group.rows) {
-                value.append('|').append(row.title).append('|').append(row.meta)
+                value.append('|').append(row.id).append('|').append(row.title).append('|').append(row.meta)
                         .append('|').append(row.current).append('|').append(row.stale)
                         .append('|').append(row.open != null)
                         .append('|').append(row.rename != null)
@@ -207,39 +298,52 @@ public final class SessionsRootView extends ScrollView {
         LinearLayout view = new LinearLayout(getContext());
         view.setOrientation(LinearLayout.HORIZONTAL);
         view.setGravity(Gravity.CENTER_VERTICAL);
-        view.setPadding(style.dp(15), style.dp(14), style.dp(15), style.dp(14));
-        view.setMinimumHeight(style.dp(48));
-        view.setBackground(row.current
-                ? style.outlined(style.palette.panel, style.palette.accent, 7)
-                : style.pressable(
-                        style.palette.cardFill, style.palette.cardFillHover, style.palette.stroke, 7
-                ));
-        if (row.stale) view.setAlpha(0.6f);
-        if (row.open != null) style.clickable(view, row.open);
-
+        view.setTag(row.title.toLowerCase(language.locale));
+        view.setPadding(style.dp(16), style.dp(12), style.dp(4), style.dp(12));
+        view.setMinimumHeight(style.dp(64));
+        Palette p = style.palette;
+        view.setBackground(style.pressable(
+                row.current ? p.surfaceTint(p.accent, 0.1f) : p.cardFill,
+                p.cardFillHover, row.current ? p.accent : p.stroke, 16));
+        Runnable open = row.open;
+        if (row.current && getContext() instanceof DeckView.Listener listener) {
+            open = () -> listener.onTabSelected(TabBarView.TAB_CONSOLE);
+        }
+        Runnable action = open;
+        if (action != null) {
+            style.clickable(view, () -> {
+                hideKeyboard();
+                style.hapticTick(view);
+                action.run();
+            });
+        }
         LinearLayout text = new LinearLayout(getContext());
         text.setOrientation(LinearLayout.VERTICAL);
-        text.addView(style.rowTitle(row.title));
-        TextView meta = style.monoTrace(row.meta, style.palette.muted);
-        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        metaLp.topMargin = style.dp(4);
-        text.addView(meta, metaLp);
-        view.addView(text, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        ));
+        if (row.current) text.addView(style.monoLabel(t("Текущая сессия", "Current session"), p.accent));
+        TextView title = style.rowTitle(row.title);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        if (row.stale && !row.current) title.setTextColor(p.textSecondary);
+        text.addView(title, full(row.current ? 4 : 0));
+        TextView meta = style.caption(row.meta);
+        meta.setTextColor(p.textSecondary);
+        text.addView(meta, full(4));
+        view.addView(text, flexible());
 
-        view.addView(row.current
-                ? style.monoAt(t("Сейчас", "Current"), 10f, style.palette.ok, true)
-                : style.monoTrace("›", style.palette.muted));
         if (row.rename != null || row.archive != null) {
-            TextView more = style.monoAt("⋯", 16f, style.palette.muted, false);
+            TextView more = style.cardTitle("•••");
             more.setGravity(Gravity.CENTER);
-            more.setContentDescription(t("Действия с сессией", "Session actions"));
-            style.clickable(more, () -> showActions(more, row));
+            more.setTextColor(p.textSecondary);
+            more.setContentDescription(t("Действия с сессией ", "Session actions for ") + row.title);
+            more.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(style.palette.stroke), null, style.round(p.text, 24)));
+            style.clickable(more, () -> {
+                style.hapticTick(more);
+                showActions(more, row);
+            });
             view.addView(more, new LinearLayout.LayoutParams(style.dp(48), style.dp(48)));
             view.setOnLongClickListener(ignored -> {
+                style.hapticTick(view);
                 showActions(more, row);
                 return true;
             });
@@ -248,12 +352,13 @@ public final class SessionsRootView extends ScrollView {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        lp.bottomMargin = style.dp(8);
+        lp.topMargin = style.dp(row.current ? 16 : 8);
         view.setLayoutParams(lp);
         return view;
     }
 
     private void showActions(View anchor, SessionRow row) {
+        hideKeyboard();
         PopupMenu menu = new PopupMenu(getContext(), anchor);
         if (row.rename != null) menu.getMenu().add(0, 1, 0, t("Переименовать", "Rename"));
         if (row.archive != null) menu.getMenu().add(0, 2, 1, t("В архив", "Archive"));

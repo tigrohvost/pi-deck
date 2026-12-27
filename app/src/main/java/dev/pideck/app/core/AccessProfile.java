@@ -65,7 +65,7 @@ public enum AccessProfile {
         };
     }
 
-    /** Exact Pi 0.82.1 flags verified against its CLI parser. */
+    /** Exact Pi 1.12.0 flags verified against its CLI parser. */
     public List<String> piArguments(String extensionPath) {
         return switch (this) {
             case READ_ONLY -> List.of(

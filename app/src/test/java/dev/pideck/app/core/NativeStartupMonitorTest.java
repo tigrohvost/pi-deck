@@ -8,6 +8,7 @@ import org.junit.Test;
 public class NativeStartupMonitorTest {
     private static final class Fixture implements NativeStartupMonitor.Driver, NativeStartupMonitor.Scheduler {
         final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+        final java.util.ArrayList<Long> delays = new java.util.ArrayList<>();
         long now;
         boolean current = true, healthy;
         String state = "STARTING";
@@ -15,6 +16,7 @@ public class NativeStartupMonitorTest {
         Runnable duringHealth = () -> {};
         final NativeStartupMonitor monitor = new NativeStartupMonitor(this, () -> now, this, 240_000);
         @Override public NativeStartupMonitor.Handle schedule(Runnable run, long delay) {
+            delays.add(delay);
             pending.add(run);
             return () -> pending.remove(run);
         }
@@ -61,5 +63,23 @@ public class NativeStartupMonitorTest {
         Fixture f = new Fixture(); f.healthy = true; f.monitor.start(); f.tick();
         f.monitor.start();
         assertEquals(1, f.adopted); assertTrue(f.pending.isEmpty());
+    }
+
+    @Test public void wakeNowAcceleratesPendingPollWithoutDoubleScheduling() {
+        Fixture f = new Fixture();
+        f.monitor.start();
+        f.tick(); // unhealthy -> schedules delayed poll (100ms)
+        assertEquals(1, f.pending.size());
+        assertEquals(Long.valueOf(100L), f.delays.get(f.delays.size() - 1));
+        f.healthy = true;
+        f.monitor.wakeNow();
+        assertEquals(1, f.pending.size());
+        assertEquals(Long.valueOf(0L), f.delays.get(f.delays.size() - 1));
+        f.tick();
+        assertEquals(1, f.adopted);
+        assertTrue(f.pending.isEmpty());
+        // wakeNow after terminal adoption or cancellation is a no-op.
+        f.monitor.wakeNow();
+        assertTrue(f.pending.isEmpty());
     }
 }

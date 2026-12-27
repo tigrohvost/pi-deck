@@ -53,8 +53,13 @@ public final class DeckPreferences {
     private final SharedPreferences cursor;
 
     public DeckPreferences(Context context) {
-        prefs = context.getSharedPreferences(NAME, Context.MODE_PRIVATE);
-        cursor = context.getSharedPreferences(CURSOR_NAME, Context.MODE_PRIVATE);
+        this(context.getSharedPreferences(NAME, Context.MODE_PRIVATE),
+                context.getSharedPreferences(CURSOR_NAME, Context.MODE_PRIVATE));
+    }
+
+    DeckPreferences(SharedPreferences prefs, SharedPreferences cursor) {
+        this.prefs = prefs;
+        this.cursor = cursor;
     }
 
     public String selectedModelId() {
@@ -214,6 +219,19 @@ public final class DeckPreferences {
 
     public void setThermalPacing(boolean enabled) {
         prefs.edit().putBoolean(KEY_THERMAL_PACING, enabled).apply();
+    }
+
+    private static final String TARKH_CONTEXT = "qwen4_context_v1";
+
+    public int tarkhContext() {
+        Object saved = prefs.getAll().get(TARKH_CONTEXT);
+        return saved instanceof Integer n && TarkhFiles.supportsContext(n)
+                ? n : TarkhFiles.DEFAULT_CONTEXT;
+    }
+
+    public void setTarkhContext(int context) {
+        if (!TarkhFiles.supportsContext(context)) throw new IllegalArgumentException("Invalid context");
+        prefs.edit().putInt(TARKH_CONTEXT, context).apply();
     }
 
     /** Idle checkpointing is on by default because it trades idle compute for much faster replay. */
@@ -552,6 +570,18 @@ public final class DeckPreferences {
         return model.sha256.equalsIgnoreCase(
                 prefs.getString("private_model_" + model.id, "")
         );
+    }
+
+    /** Persist the two verified assets and the selected profile together after a local import. */
+    public boolean commitTarkhSelection(ModelSpec model) {
+        return commitTarkhSelection(prefs, model);
+    }
+
+    static boolean commitTarkhSelection(SharedPreferences prefs, ModelSpec model) {
+        if (!model.isTarkh() || !TarkhFiles.ID.equals(model.id)
+                || !TarkhFiles.MODEL_SHA.equals(model.sha256)) return false;
+        return prefs.edit().putString("private_model_" + model.id, model.sha256)
+                .putString(KEY_MODEL, model.id).commit();
     }
 
     public void setPrivateModelInstalled(ModelSpec model, boolean installed) {

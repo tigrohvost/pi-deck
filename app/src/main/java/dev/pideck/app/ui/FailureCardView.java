@@ -2,8 +2,6 @@ package dev.pideck.app.ui;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.view.Gravity;
-import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -23,7 +21,7 @@ import java.util.List;
 public final class FailureCardView extends LinearLayout {
     private final DeckStyle style;
     private final boolean blocking;
-    private final View stripe;
+    private final TextView category;
     private final LinearLayout body;
     private TextView primaryView;
     private TextView secondaryView;
@@ -36,7 +34,7 @@ public final class FailureCardView extends LinearLayout {
         public final String cause;
         /** What survived — listed so the user does not have to guess. */
         public final List<String> recovered = new ArrayList<>();
-        /** Blocking failures take the error stripe; choices take the warn stripe. */
+        /** Blocking failures keep their recovery actions until the problem is fixed. */
         public final boolean blocking;
         public String primaryLabel = "";
         public Runnable primary;
@@ -81,74 +79,66 @@ public final class FailureCardView extends LinearLayout {
         this.style = style;
         this.blocking = failure.blocking;
         Palette palette = style.palette;
-        int accentColor = failure.blocking ? palette.error : palette.warn;
-        setOrientation(HORIZONTAL);
-
-        stripe = new View(context);
-        stripe.setBackgroundColor(accentColor);
-        addView(stripe, new LayoutParams(style.dp(3), ViewGroup.LayoutParams.MATCH_PARENT));
-
+        setOrientation(VERTICAL);
         body = new LinearLayout(context);
         body.setOrientation(VERTICAL);
-        body.setBackground(style.stripedCard(palette.panel, 8));
-        body.setPadding(style.dp(18), style.dp(18), style.dp(18), style.dp(18));
-        addView(body, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        body.setBackground(style.outlined(palette.panel, palette.stroke, 16));
+        body.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(16));
+        addView(body, matchWidth());
 
-        body.addView(style.monoLabel(
-                failure.category, failure.blocking ? palette.errorText : palette.warn
-        ));
+        category = style.monoLabel(failure.category, failure.blocking ? palette.errorText : palette.warn);
+        body.addView(category, matchWidth());
 
         TextView title = style.cardTitle(failure.title);
+        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         LinearLayout.LayoutParams titleLp = matchWidth();
-        titleLp.topMargin = style.dp(14);
+        titleLp.topMargin = style.dp(8);
         body.addView(title, titleLp);
 
         if (!failure.cause.isEmpty()) {
             TextView cause = style.bodySecondary(failure.cause);
             LinearLayout.LayoutParams causeLp = matchWidth();
-            causeLp.topMargin = style.dp(11);
+            causeLp.topMargin = style.dp(8);
             body.addView(cause, causeLp);
         }
 
         if (!failure.recovered.isEmpty()) {
             LinearLayout saved = new LinearLayout(context);
             saved.setOrientation(VERTICAL);
-            saved.setBackground(style.round(palette.background, 6));
-            saved.setPadding(style.dp(13), style.dp(13), style.dp(13), style.dp(13));
+            saved.setBackground(style.round(palette.background, 14));
+            saved.setPadding(style.dp(12), style.dp(12), style.dp(12), style.dp(12));
             for (int index = 0; index < failure.recovered.size(); index++) {
                 LinearLayout row = new LinearLayout(context);
                 row.setOrientation(HORIZONTAL);
-                row.addView(style.monoTrace("✓", palette.ok), new LayoutParams(
-                        style.dp(16), ViewGroup.LayoutParams.WRAP_CONTENT
-                ));
-                row.addView(style.caption(failure.recovered.get(index)), new LayoutParams(
+                TextView check = style.monoTrace("✓", palette.ok);
+                check.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                LayoutParams mark = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mark.setMarginEnd(style.dp(8));
+                row.addView(check, mark);
+                row.addView(style.bodySecondary(failure.recovered.get(index)), new LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                 ));
                 LinearLayout.LayoutParams rowLp = matchWidth();
-                if (index > 0) rowLp.topMargin = style.dp(6);
+                if (index > 0) rowLp.topMargin = style.dp(8);
                 saved.addView(row, rowLp);
             }
             LinearLayout.LayoutParams savedLp = matchWidth();
-            savedLp.topMargin = style.dp(14);
+            savedLp.topMargin = style.dp(12);
             body.addView(saved, savedLp);
         }
 
         if (failure.primary != null) {
             primaryView = style.primaryButton(failure.primaryLabel, failure.primary);
             LinearLayout.LayoutParams primaryLp = matchWidth();
-            primaryLp.topMargin = style.dp(14);
+            primaryLp.topMargin = style.dp(16);
             body.addView(primaryView, primaryLp);
         }
 
         if (failure.secondary != null) {
-            secondaryView = style.monoLabel(failure.secondaryLabel, palette.muted);
-            secondaryView.setGravity(Gravity.CENTER);
-            secondaryView.setPadding(
-                    style.dp(11), style.dp(14), style.dp(11), style.dp(4)
-            );
-            secondaryView.setMinHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
-            style.clickable(secondaryView, failure.secondary);
-            body.addView(secondaryView, matchWidth());
+            secondaryView = style.outlinedButton(failure.secondaryLabel, palette.textSecondary, failure.secondary);
+            LayoutParams secondaryLp = matchWidth();
+            secondaryLp.topMargin = style.dp(primaryView == null ? 16 : 8);
+            body.addView(secondaryView, secondaryLp);
         }
     }
 
@@ -167,10 +157,10 @@ public final class FailureCardView extends LinearLayout {
             body.removeView(secondaryView);
             secondaryView = null;
         }
-        stripe.setBackgroundColor(style.palette.ok);
+        category.setTextColor(style.palette.textSecondary);
         TextView status = style.monoTrace("✓ " + message, style.palette.ok);
         LinearLayout.LayoutParams statusLp = matchWidth();
-        statusLp.topMargin = style.dp(14);
+        statusLp.topMargin = style.dp(12);
         body.addView(status, statusLp);
     }
 

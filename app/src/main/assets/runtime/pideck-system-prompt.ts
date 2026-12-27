@@ -21,11 +21,15 @@ Chat mode has no tools: do not claim to inspect files, run commands, or fetch cu
  * reporting live in the base prompt; optional tools (web, weather, whole-line edits) carry their
  * own guidance in their descriptions, so a session without them never pays for it.
  */
-const MOBILE_AGENT_GUIDANCE = `Follow the task's allowed tools and repository rules. Permissions are handled by the tools. After an error, correct the cause once; never repeat an identical failed call. A terminal result means answer now.
-read shows file lines as line:hash| text. An outline is not full content: read the relevant offset/limit. Prefetched files are already available, and explicit read is allowed.
-pideck_edit_text replaces unique oldText with newText. Copy literal file text without line:hash prefixes, including enough context for one match. It requires current, seen file contents. For several changes read the updated result between edits.
-code_nav locates paths or symbols without shell discovery. run_tests runs the exact test after edits; its verdict is authoritative.
-If a test passes, finish. If a limit or refusal stops work, state what was actually changed and what remains.`;
+const MOBILE_AGENT_GUIDANCE = `Use only allowed tools. They handle permissions. Correct errors once, never repeat an identical failed call. Answer on terminal results.
+Use code_nav instead of shell discovery. read shows numbered lines. For outlines, read the needed offset/limit. Prefetched files count as read.
+pideck_edit_text needs unique literal oldText from current file content. Omit line| or line:hash| prefixes.`;
+const TARKH_SHA = "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993";
+const TARKH_AGENT_GUIDANCE = `Use allowed tools only, never repeat an identical failed call.
+Find via code_nav. read shows numbered lines. For outlines use offset/limit.
+pideck_edit_text: unique literal oldText from current reads, omit line/hash prefixes.`;
+const MOBILE_READ_ONLY_GUIDANCE = `Read-only. Use only allowed tools. Never claim edits or test runs. Correct errors once, never repeat an identical failed call. Answer on terminal results.
+Use code_nav instead of shell discovery. read shows numbered lines. For outlines, read the needed offset/limit.`;
 
 type PromptSettings = {
 	mode: "append" | "replace";
@@ -38,15 +42,30 @@ function configuredAgentMode(): "chat" | "agent" {
 	throw new Error("PI//DECK system prompt has no valid agent mode");
 }
 
+function configuredAccessProfile(): string | undefined {
+	return process.env.PIDECK_ACCESS_PROFILE;
+}
+
 export function composeManagedPrompt(
 	agentMode: "chat" | "agent",
 	basePrompt: string,
 	settings: PromptSettings | undefined,
+	accessProfile?: string,
+	modelSha?: string,
 ): string {
 	if (settings?.mode === "replace") return settings.text;
+	// Preserve the original base for custom append mode and keep the prefix stable across turns.
+	const compact = modelSha === TARKH_SHA && !settings
+		&& (accessProfile === "confirm_changes" || accessProfile === "autonomous");
+	const tests = accessProfile === "confirm_changes"
+		? "For requested tests call pideck_bash(command) with the exact path. Android approval required. On denial stop and report remaining work."
+		: compact ? "After edits run_tests runs the exact test. Finish on pass or terminal result. If blocked report remaining work."
+		: "run_tests runs the exact test after edits. Trust its verdict and finish on success. If blocked, report changes and remaining work.";
+	const guidance = accessProfile === "read_only" ? MOBILE_READ_ONLY_GUIDANCE
+		: (compact ? TARKH_AGENT_GUIDANCE : MOBILE_AGENT_GUIDANCE) + "\n" + tests;
 	const managedBase = agentMode === "chat"
 		? CHAT_GUIDANCE
-		: [basePrompt, MOBILE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
+		: [basePrompt, guidance].filter(Boolean).join("\n\n");
 	return [managedBase, settings?.text].filter(Boolean).join("\n\n");
 }
 
@@ -85,8 +104,10 @@ function loadPromptSettings(): PromptSettings | undefined {
 export default function pideckSystemPrompt(pi: ExtensionAPI) {
 	const settings = loadPromptSettings();
 	const agentMode = configuredAgentMode();
+	const accessProfile = configuredAccessProfile();
+	const modelSha = process.env.PIDECK_MODEL_SHA256;
 
 	pi.on("before_agent_start", (event) => ({
-		systemPrompt: composeManagedPrompt(agentMode, event.systemPrompt, settings),
+		systemPrompt: composeManagedPrompt(agentMode, event.systemPrompt, settings, accessProfile, modelSha),
 	}));
 }

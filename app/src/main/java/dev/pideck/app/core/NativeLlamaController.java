@@ -2,6 +2,7 @@ package dev.pideck.app.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -32,10 +33,45 @@ public final class NativeLlamaController {
     private static final ScheduledExecutorService PROBES = Executors.newScheduledThreadPool(2);
     private static final ScheduledExecutorService CONTROL = Executors.newScheduledThreadPool(2);
     private static final Map<String, NativeStartupMonitor> ACTIVE = new ConcurrentHashMap<>();
+    private static final Map<String, NativeStartupMonitor> ACTIVE_BY_GENERATION = new ConcurrentHashMap<>();
     public static final String LOAD_CANCELLED = "Загрузка модели отменена · Model load cancelled";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
+    /** Optional bridge config allowing zero-Intent HTTP reconfigure or combined adopt+bridge boot. */
+    public record BridgeLaunchSpec(
+            String token,
+            String accessProfile,
+            long autonomousUntilMs,
+            String agentMode,
+            String sessionId,
+            String systemPromptMode,
+            String systemPrompt
+    ) {
+        JSONObject toBridgePayload(OperationId operationId, String modelId) throws JSONException {
+            JSONObject value = new JSONObject();
+            value.put("schemaVersion", 1);
+            value.put("operationId", operationId.toString());
+            value.put("token", token);
+            value.put("modelId", modelId);
+            value.put("accessProfile", accessProfile);
+            value.put("autonomousUntilMs", autonomousUntilMs);
+            value.put("agentMode", agentMode);
+            if (sessionId != null && !sessionId.isBlank()) value.put("sessionId", sessionId);
+            value.put("port", RpcBridgeClient.DEFAULT_PORT);
+            value.put("systemPromptMode", systemPromptMode);
+            value.put("systemPrompt", systemPrompt == null ? "" : systemPrompt);
+            return value;
+        }
+    }
+
     private NativeLlamaController() {
+    }
+
+    /** Wakes the active startup monitor immediately when llama-server logs its listening socket. */
+    public static void notifyServerListening(String generation) {
+        if (generation == null || generation.isBlank()) return;
+        NativeStartupMonitor monitor = ACTIVE_BY_GENERATION.get(generation);
+        if (monitor != null) monitor.wakeNow();
     }
 
     public static void start(
@@ -44,6 +80,16 @@ public final class NativeLlamaController {
             ModelSpec model,
             NativeModelStore store
     ) {
+        start(context, operationId, model, store, null);
+    }
+
+    public static void start(
+            Context context,
+            OperationId operationId,
+            ModelSpec model,
+            NativeModelStore store,
+            BridgeLaunchSpec bridgeSpec
+    ) {
         Context app = context.getApplicationContext();
         CpuProfile profile = CpuProfile.detect().forModel(model);
         String apiKey = newApiKey();
@@ -51,6 +97,7 @@ public final class NativeLlamaController {
         File modelFile = store.fileFor(model);
         ACTIVE.values().forEach(NativeStartupMonitor::cancel);
         ACTIVE.clear();
+        ACTIVE_BY_GENERATION.clear();
         remember(app, operationId, model, apiKey, profile, generation);
         NativeLlamaService.start(
                 app,
@@ -59,21 +106,28 @@ public final class NativeLlamaController {
                 model,
                 modelFile,
                 profile,
-                model.nativeLlamaServerArguments(
-                        modelFile.getAbsolutePath(),
-                        profile,
-                        PORT,
-                        apiKey,
-                        slotDirectory(app, model)
-                )
+                model.isTarkh()
+                        ? TarkhRuntime.argumentsForDevice(modelFile, model.recommendedContext,
+                                profile.decodeThreads, PORT, Build.MANUFACTURER, Build.MODEL)
+                        : model.nativeLlamaServerArguments(
+                                modelFile.getAbsolutePath(), profile, PORT, apiKey, slotDirectory(app, model))
         );
-        monitorAndAdopt(app, operationId, model, apiKey, profile, generation);
+        monitorAndAdopt(app, operationId, model, apiKey, profile, generation, bridgeSpec);
     }
 
     private static String slotDirectory(Context app, ModelSpec model) {
         if (!model.supportsSlotSnapshots()) return null;
         File directory = SlotSnapshotDirectory.prepare(app.getCacheDir(), model.id);
         return directory == null ? null : directory.getAbsolutePath();
+    }
+
+    public static boolean matchesLaunch(Context context, ModelSpec model, NativeLlamaService.Snapshot state) {
+        if (!model.id.equals(state.modelId)) return false;
+        if (!model.isTarkh()) return true;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return !state.serverGeneration.isBlank()
+                && state.serverGeneration.equals(prefs.getString("server_generation", ""))
+                && model.recommendedContext == prefs.getInt("context_tokens", -1);
     }
 
     /** Reattaches the durable operation after an Activity recreation in the same app process. */
@@ -85,7 +139,8 @@ public final class NativeLlamaController {
         Context app = context.getApplicationContext();
         SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!operationId.toString().equals(prefs.getString("operation_id", ""))
-                || !model.id.equals(prefs.getString("model_id", ""))) {
+                || !model.id.equals(prefs.getString("model_id", ""))
+                || (model.isTarkh() && model.recommendedContext != prefs.getInt("context_tokens", -1))) {
             publishFailure(app, operationId, "Native server recovery metadata is missing");
             return;
         }
@@ -100,7 +155,7 @@ public final class NativeLlamaController {
             publishFailure(app, operationId, "Native server generation is missing");
             return;
         }
-        monitorAndAdopt(app, operationId, model, apiKey, profile, generation);
+        monitorAndAdopt(app, operationId, model, apiKey, profile, generation, null);
     }
 
     /**
@@ -114,7 +169,9 @@ public final class NativeLlamaController {
         monitor.cancel();
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!operationId.toString().equals(prefs.getString("operation_id", ""))) return;
-        NativeLlamaService.stopIfGeneration(context, prefs.getString("server_generation", ""));
+        String generation = prefs.getString("server_generation", "");
+        ACTIVE_BY_GENERATION.remove(generation, monitor);
+        NativeLlamaService.stopIfGeneration(context, generation);
         CONTROL.execute(() -> publishFailure(context.getApplicationContext(), operationId, LOAD_CANCELLED));
     }
 
@@ -122,6 +179,7 @@ public final class NativeLlamaController {
         Context app = context.getApplicationContext();
         ACTIVE.values().forEach(NativeStartupMonitor::cancel);
         ACTIVE.clear();
+        ACTIVE_BY_GENERATION.clear();
         String generation = NativeLlamaService.currentGeneration(app);
         NativeLlamaService.stopIfGeneration(app, generation);
         new NativeStopMonitor((task, delay) -> {
@@ -150,7 +208,8 @@ public final class NativeLlamaController {
             ModelSpec model,
             String apiKey,
             CpuProfile profile,
-            String generation
+            String generation,
+            BridgeLaunchSpec bridgeSpec
     ) {
         String key = operationId.toString();
         long started = System.nanoTime();
@@ -175,7 +234,7 @@ public final class NativeLlamaController {
             @Override public boolean health() throws IOException {
                 NativeLlamaService.Snapshot service = NativeLlamaService.snapshot(context);
                 if (!generation.equals(service.serverGeneration) || !service.processAlive) return false;
-                strictHealth(model.id, apiKey, value -> connection = value);
+                strictHealth(model, apiKey, value -> connection = value);
                 return current() && NativeLlamaService.generationRunning(generation);
             }
             @Override public void adopt() {
@@ -183,13 +242,18 @@ public final class NativeLlamaController {
                     throw new IllegalStateException("Native generation is no longer ready for adoption");
                 }
                 NativeLlamaService.recordLoadMillis(context, model.id, (System.nanoTime() - started) / 1_000_000L);
-                dispatchAdoption(context, operationId, model, apiKey, profile, NativeLlamaService.snapshot(context).pid);
+                dispatchAdoption(
+                        context, operationId, model, apiKey, profile,
+                        NativeLlamaService.snapshot(context).pid, bridgeSpec
+                );
                 ACTIVE.remove(key, holder[0]);
+                ACTIVE_BY_GENERATION.remove(generation, holder[0]);
             }
             @Override public void failed(String message) {
                 if (!current()) return;
                 NativeLlamaService.stopIfGeneration(context, generation);
                 ACTIVE.remove(key, holder[0]);
+                ACTIVE_BY_GENERATION.remove(generation, holder[0]);
                 publishFailure(context, operationId, message);
             }
             @Override public void cancelIo() {
@@ -198,7 +262,10 @@ public final class NativeLlamaController {
             }
         }, 240_000L);
         holder[0] = monitor;
-        if (ACTIVE.putIfAbsent(key, monitor) == null) monitor.start();
+        if (ACTIVE.putIfAbsent(key, monitor) == null) {
+            ACTIVE_BY_GENERATION.put(generation, monitor);
+            monitor.start();
+        }
     }
 
     private static void dispatchAdoption(
@@ -207,58 +274,151 @@ public final class NativeLlamaController {
             ModelSpec model,
             String apiKey,
             CpuProfile profile,
-            long pid
+            long pid,
+            BridgeLaunchSpec bridgeSpec
     ) {
         try {
-            JSONObject request = new JSONObject();
-            request.put("schemaVersion", 1);
-            request.put("operationId", operationId.toString());
-            request.put("modelId", model.id);
-            request.put("modelSha256", model.sha256);
-            request.put("port", PORT);
-            request.put("apiKey", apiKey);
-            request.put("owner", "android-native");
-            request.put("runtimeBuild", model.nativeRuntimeBuild());
-            request.put("pid", pid);
-            request.put("decodeThreads", profile.decodeThreads);
-            request.put("batchThreads", profile.batchThreads);
-            request.put("decodeCpuSet", profile.decodeCpuSet);
-            request.put("batchCpuSet", profile.batchCpuSet);
+            JSONObject serverRequest = new JSONObject();
+            serverRequest.put("schemaVersion", 1);
+            serverRequest.put("operationId", operationId.toString());
+            serverRequest.put("modelId", model.id);
+            serverRequest.put("modelSha256", model.sha256);
+            serverRequest.put("port", PORT);
+            serverRequest.put("apiKey", apiKey);
+            serverRequest.put("owner", "android-native");
+            serverRequest.put("runtimeBuild", model.nativeRuntimeBuild());
+            serverRequest.put("pid", pid);
+            serverRequest.put("decodeThreads", profile.decodeThreads);
+            // quanta_core uses one shared worker pool for prefill and decoding.
+            boolean tarkh = model.isTarkh();
+            if (tarkh) serverRequest.put("tarkhContext", model.recommendedContext);
+            serverRequest.put("batchThreads", tarkh ? profile.decodeThreads : profile.batchThreads);
+            serverRequest.put("decodeCpuSet", profile.decodeCpuSet);
+            serverRequest.put("batchCpuSet", tarkh ? profile.decodeCpuSet : profile.batchCpuSet);
+
+            if (bridgeSpec != null) {
+                JSONObject bridgePayload = bridgeSpec.toBridgePayload(operationId, model.id);
+                if (tarkh) bridgePayload.put("tarkhContext", model.recommendedContext);
+                // Zero-Intent fast path: if the Termux bridge is already alive, adopt the new
+                // native server and swap Pi's model/config over loopback HTTP in ~15 ms.
+                if (tryFastBridgeReconfigure(context, operationId, serverRequest, bridgePayload, bridgeSpec.token())) {
+                    return;
+                }
+                // Cold-boot single-Intent path: adopt server + start bridge in one Python process.
+                JSONObject combined = new JSONObject();
+                combined.put("server", serverRequest);
+                combined.put("bridge", bridgePayload);
+                new TermuxBridge(context).runRuntime(
+                        operationId,
+                        OperationKind.START_SERVER,
+                        "server-adopt-and-bridge",
+                        combined.toString()
+                );
+                return;
+            }
             new TermuxBridge(context).runRuntime(
                     operationId,
                     OperationKind.START_SERVER,
                     "server-adopt",
-                    request.toString()
+                    serverRequest.toString()
             );
         } catch (JSONException | RuntimeException error) {
             throw new IllegalStateException("Could not register native server", error);
         }
     }
 
-    private static void strictHealth(String modelId, String apiKey, java.util.function.Consumer<HttpURLConnection> active) throws IOException {
-        JSONObject health = request("/health", apiKey, active);
+    private static boolean tryFastBridgeReconfigure(
+            Context context,
+            OperationId operationId,
+            JSONObject serverRequest,
+            JSONObject bridgePayload,
+            String token
+    ) {
+        if (token == null || token.length() != 43) return false;
+        try (RpcBridgeClient client = new RpcBridgeClient(token)) {
+            JSONObject body = new JSONObject(bridgePayload.toString());
+            body.remove("token");
+            body.remove("port");
+            body.put("server", serverRequest);
+            JSONObject response = client.reconfigure(body);
+            if (body.has("tarkhContext") && body.getInt("tarkhContext") != response.optInt("tarkhContext", -1)) {
+                return false;
+            }
+            response.put("bridgeReady", true);
+            CommandResult result = new CommandResult(
+                    operationId,
+                    OperationKind.START_SERVER,
+                    response.toString(),
+                    "",
+                    0,
+                    0,
+                    ""
+            );
+            new OperationStore(context).recordResult(result);
+            CommandEvents.publish(result);
+            return true;
+        } catch (IOException | JSONException | IllegalArgumentException ignored) {
+            // Bridge is not running yet (cold boot) or busy; fall back to Termux Intent cleanly.
+            return false;
+        }
+    }
+
+    static void authorizeTarkh(Context app, Map<String, String> environment,
+                               String operation, String generation) throws IOException {
+        TarkhRuntime.authorize(environment,
+                app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getAll(), operation, generation);
+    }
+
+    private static void strictHealth(ModelSpec model, String apiKey, java.util.function.Consumer<HttpURLConnection> active) throws IOException {
+        boolean tarkh = model.isTarkh();
+        JSONObject health = request("/health", tarkh ? null : apiKey, active);
         if (!"ok".equals(health.optString("status"))) {
             throw new IOException("Native health is not ready");
+        }
+        if (tarkh) {
+            if (!TarkhRuntime.VERSION.equals(health.optString("engine_version"))) {
+                throw new IOException("Unexpected Tarkh engine version");
+            }
+            if (health.optInt("max_ctx", -1) != model.recommendedContext) {
+                throw new IOException("Unexpected Tarkh context");
+            }
+            // Tarkh deliberately exposes /health even when the key is missing. Probe a
+            // protected endpoint before passing a credential to this generation.
+            HttpURLConnection probe = openLocal("/v1/models", active);
+            try {
+                if (probe.getResponseCode() != HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    throw new IOException("Tarkh authentication is not active");
+                }
+            } finally {
+                probe.disconnect();
+                active.accept(null);
+            }
         }
         JSONObject models = request("/v1/models", apiKey, active);
         JSONArray data = models.optJSONArray("data");
         int exact = 0;
         for (int index = 0; data != null && index < data.length(); index++) {
             JSONObject item = data.optJSONObject(index);
-            if (item != null && modelId.equals(item.optString("id"))) exact++;
+            if (item != null && model.id.equals(item.optString("id"))) exact++;
         }
         if (exact != 1) throw new IOException("Native server exposed the wrong model");
     }
 
-    private static JSONObject request(String path, String apiKey, java.util.function.Consumer<HttpURLConnection> active) throws IOException {
+    private static HttpURLConnection openLocal(String path, java.util.function.Consumer<HttpURLConnection> active) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(
                 "http://127.0.0.1:" + PORT + path
         ).openConnection();
         active.accept(connection);
         connection.setConnectTimeout(750);
         connection.setReadTimeout(1_500);
-        connection.setRequestProperty("Authorization", "Bearer " + apiKey);
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestProperty("Accept", "application/json");
+        return connection;
+    }
+
+    private static JSONObject request(String path, String apiKey, java.util.function.Consumer<HttpURLConnection> active) throws IOException {
+        HttpURLConnection connection = openLocal(path, active);
+        if (apiKey != null) connection.setRequestProperty("Authorization", "Bearer " + apiKey);
         try {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
@@ -306,6 +466,7 @@ public final class NativeLlamaController {
                 .putString("operation_id", operationId.toString())
                 .putString("server_generation", generation)
                 .putString("model_id", model.id)
+                .putInt("context_tokens", model.recommendedContext)
                 .putString("model_sha256", model.sha256)
                 .putString("api_key", apiKey)
                 .putString("profile", profile.toString())
