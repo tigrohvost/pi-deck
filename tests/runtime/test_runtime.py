@@ -2028,6 +2028,17 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertEqual((124, 4000, 31.0, False), tuple(result[k] for k in
                          ("outputTokens", "decodeDurationMs", "tokensPerSecond", "speedEstimated")))
 
+    def test_tool_argument_stream_has_a_distinct_label_without_arguments(self):
+        value = fake_bridge()
+        value.command({"schemaVersion": 1, "operationId": operation_id(), "type": "PROMPT",
+                       "payload": {"message": "Read a file"}})
+        value.handle_pi_message({"type": "message_update",
+                                 "assistantMessageEvent": {"type": "toolcall_delta", "delta": "PRIVATE"}})
+        _, events = value.journal.after(0, 0)
+        self.assertEqual([{"hiddenChars": 7, "decodeDurationMs": 0, "toolArgs": True}],
+                         [e["payload"] for e in events if "hiddenChars" in e["payload"]])
+        self.assertNotIn("PRIVATE", bridge.EVENT_JOURNAL.read_text())
+
     def test_hidden_counts_reset_between_messages_and_stop_on_abort(self):
         value = fake_bridge()
         def think(at):
@@ -3850,6 +3861,58 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertEqual("", terminal[-1]["payload"]["answer"])
         self.assertIn("сетевого инструмента", terminal[-1]["payload"]["error"])
 
+    def test_web_cards_use_structured_metadata_even_when_preview_is_truncated(self) -> None:
+        value = fake_bridge()
+        value.active_operation_id = operation_id()
+        value.active_operation_kind = "prompt"
+        a, b, c = ("https://docs.example/" + topic for topic in ("a", "b", "c"))
+        details = {
+            "mode": "query", "resultCount": 3, "attemptedCount": 2, "expectedCount": 2,
+            "partial": True, "readUrls": [b], "readCount": 1,
+            "sources": [{"title": "First", "url": a}, {"title": "News\n\u202etoday", "url": b}],
+            "excerpts": ["snippet only", "я" * 2000],
+            "otherSources": [{"title": "Third", "url": c}],
+            "private": "not evidence",
+        }
+        result = {"content": [{"type": "text", "text": "long" * 6000}], "details": details}
+        for tool, failed in (("web_research", False), ("web_research", True), ("weather", False)):
+            value.handle_pi_message({"type": "tool_execution_end", "toolName": tool,
+                                     "toolCallId": "call", "isError": failed, "result": result})
+        _, events = value.journal.after(0, 0)
+        done = [event["payload"] for event in events if event["type"] == "TOOL_CALL_COMPLETED"]
+        self.assertEqual(3, len(done))
+        self.assertNotIn(b, done[0]["resultPreview"])
+        sources = done[0]["webSources"]
+        self.assertTrue(sources["partial"])
+        self.assertEqual((3, 2, 1), (sources["resultCount"], sources["attemptedCount"], sources["readCount"]))
+        self.assertEqual([a, b, c], [page["url"] for page in sources["sources"]])
+        self.assertEqual([False, True, False], [page["read"] for page in sources["sources"]])
+        self.assertEqual(["", "я" * 320, ""], [page["excerpt"] for page in sources["sources"]])
+        self.assertEqual("News today", sources["sources"][1]["title"])
+        self.assertNotIn("private", sources)
+        self.assertNotIn("webSources", done[1])
+        self.assertNotIn("webSources", done[2])
+
+    def test_web_cards_direct_read_and_sensitive_or_inconsistent_metadata(self) -> None:
+        page = {"title": "Docs", "url": "https://docs.example/entry#private-fragment"}
+        direct = {"mode": "url", "characters": 400, "cached": True,
+                  "sources": [page], "excerpts": ["Page excerpt"]}
+        item = bridge._web_sources(direct)
+        self.assertTrue(item["cached"])
+        self.assertFalse(item["partial"])
+        self.assertEqual(1, item["readCount"])
+        self.assertEqual("https://docs.example/entry", item["sources"][0]["url"])
+        for target in ("javascript:bad", "https://user:password@docs.example/a",
+                       "https://docs.example/a?access_token=secret", "https://docs.example/?apiKey=value",
+                       "https://[bad/]", "https://docs.example/a" + "x" * 2000):
+            self.assertIsNone(bridge._web_sources({**direct, "sources": [{"url": target}]}))
+        query = {"mode": "query", "resultCount": 1, "attemptedCount": 1, "expectedCount": 2,
+                 "readCount": 1, "readUrls": [page["url"]], "sources": [page]}
+        self.assertTrue(bridge._web_sources(query)["partial"])
+        for change in ({"readUrls": ["https://unrelated.example/"]}, {"resultCount": 0},
+                       {"readCount": 2}, {"sources": [None]}, {"expectedCount": 6}):
+            self.assertIsNone(bridge._web_sources({**query, **change}))
+
     def test_failed_web_lookup_keeps_provider_status_and_rejects_unverified_answer(self):
         value = fake_bridge()
         value.command({"schemaVersion": 1, "operationId": operation_id(), "type": "PROMPT",
@@ -5067,6 +5130,51 @@ class SessionListingTestCase(unittest.TestCase):
         self.assertEqual("session-068", listing["sessions"][0]["id"])
         updates = [session["updatedAtEpochMs"] for session in listing["sessions"]]
         self.assertEqual(sorted(updates, reverse=True), updates)
+
+    def test_session_pages_reach_older_transcripts_even_when_timestamps_tie(self) -> None:
+        for index in range(70):
+            entry = common.BASE / "sessions" / f"{index:03d}.jsonl"
+            entry.write_text(json.dumps({"role": "user", "content": f"question {index}"}))
+            os.utime(entry, (1_700_000_000, 1_700_000_000))
+        offset, seen = 0, []
+        while offset >= 0:
+            page = launcher.list_sessions(offset)
+            self.assertEqual(offset, page["offset"])
+            self.assertLessEqual(len(page["sessions"]), launcher.MAX_RECENT_SESSIONS)
+            seen.extend(row["lastQuestion"] for row in page["sessions"])
+            self.assertLessEqual(len(seen), 70)
+            offset = page["nextOffset"]
+        self.assertEqual([f"question {i}" for i in range(70)], seen)
+        for invalid in (-1, True, "12"):
+            with self.assertRaises(common.PiDeckError):
+                launcher.list_sessions(invalid)
+
+    def test_session_preview_uses_latest_structured_check_only(self) -> None:
+        entry = common.BASE / "sessions" / "history.jsonl"
+        receipt = {"schemaVersion": 1, "status": "passed", "selected": 3, "passed": 3,
+                   "failed": 0, "terminationReason": "exited", "exitCode": 0}
+        result = {"role": "toolResult", "toolName": "run_tests", "details": {"receipt": receipt}}
+        def append(message):
+            with entry.open("a") as stream:
+                stream.write(json.dumps({"message": message}) + "\n")
+        def preview():
+            return launcher.list_sessions(0)["sessions"][0]
+        append({"role": "user", "content": "Title"})
+        append({"role": "user", "content": "Last question"})
+        append({"role": "assistant", "content": "Tests passed", "details": result["details"]})
+        self.assertNotIn("lastCheck", preview())
+        append(result)
+        self.assertEqual("passed", preview()["lastCheck"])
+        receipt["failed"] = 1
+        append(result)
+        self.assertFalse(preview()["lastCheck"])
+        receipt["status"] = "failed"
+        append(result)
+        for _ in range(5):
+            append({"role": "assistant", "content": "Tests passed"})
+        self.assertEqual("failed", preview()["lastCheck"])
+        self.assertEqual("Last question", preview()["lastQuestion"])
+        self.assertEqual("Title", preview()["title"])
 
     def test_large_transcript_reports_message_count_as_lower_bound(self) -> None:
         transcript = common.BASE / "sessions" / "large.jsonl"

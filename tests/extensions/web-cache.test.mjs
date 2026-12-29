@@ -191,3 +191,22 @@ test("aborted query commits neither successful sibling page nor summary", async 
 	assert.equal((await f.run("query")).details.cached, false);
 	assert.deepEqual(f.calls, [exa, a, b, exa, a, b]);
 });
+
+test("source cards distinguish page excerpts from unvisited results and failed reads", async () => {
+	const other = "https://site.example/c";
+	const f = await fixture([a, b, other]);
+	f.page = url => url === a ? good() : failed();
+	const result = await f.run("alpha");
+	assert.equal(result.details.expectedCount, 2);
+	assert.equal(result.details.attemptedCount, 2);
+	assert.deepEqual(result.details.readUrls, [a]);
+	assert.deepEqual(result.details.otherSources, [{ title: "Page 2", url: other }]);
+	assert.equal(f.count(other), 0);
+	assert.match(result.details.excerpts[0], /Alpha is/);
+	assert.doesNotMatch(result.details.excerpts[0], /Beta is/);
+	assert.equal(result.details.excerpts[1], "");
+	const page = await f.run(a);
+	assert.deepEqual(page.details.sources, [{ title: "", url: a }]);
+	assert.match(page.details.excerpts[0], /Alpha is.*Beta is/);
+	assert.equal(page.details.cached, true);
+});

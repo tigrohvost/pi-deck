@@ -612,6 +612,8 @@ async function researchUrl(target: string, signal: AbortSignal): Promise<Researc
 			provider: page.provider,
 			characters: page.text.length,
 			truncated: page.truncated,
+			sources: [{ title: compact(page.title, 160), url: target }],
+			excerpts: [compact(page.text, 320)],
 			cached,
 		},
 	};
@@ -669,17 +671,18 @@ async function researchQuery(
 	pages.forEach(({ item, page }, i) =>
 		lines.push(`[${i + 1}] ${page ? "URL" : "Не прочитано"}: ${item.url}`));
 	lines.push(`Запрос: ${query}`);
+	// Indexed by the attempted source. Never present a search snippet as page text.
+	const excerpts: string[] = [];
 	for (let index = 0; index < pages.length; index++) {
 		const entry = pages[index];
 		lines.push("", `Источник ${index + 1}: ${entry.item.title}`);
 		if (entry.page) {
 			if (!entry.cached) rememberPage(entry.item.url, entry.page);
-			lines.push(
-				`Способ чтения: ${entry.page.provider}.`,
-				"",
-				relevantPageText(entry.page.text, query),
-			);
+			const passage = relevantPageText(entry.page.text, query);
+			excerpts[index] = compact(passage, 320);
+			lines.push(`Способ чтения: ${entry.page.provider}.`, "", passage);
 		} else {
+			excerpts[index] = "";
 			lines.push(`Страница не прочитана: ${entry.error}`);
 			if (entry.item.snippet) lines.push(`Поисковый фрагмент: ${entry.item.snippet}`);
 		}
@@ -705,6 +708,9 @@ async function researchQuery(
 			readUrls,
 			sources: pages.map(({ item }) => ({ title: item.title, url: item.url })),
 			attemptedCount: selected.length,
+			expectedCount: expected,
+			excerpts,
+			otherSources: remaining.map(({ title, url }) => ({ title, url })),
 			cached: false,
 		},
 	};

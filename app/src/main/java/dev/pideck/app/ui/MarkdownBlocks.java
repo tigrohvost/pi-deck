@@ -150,7 +150,72 @@ public final class MarkdownBlocks {
         return new Inline(out.toString(), spans);
     }
 
+    private static final Pattern TIMES = Pattern.compile("\\\\times(?![a-zA-Z])");
+    private static final Pattern MATH_COMMAND = Pattern.compile(
+            "\\\\(frac|binom)\\s*\\{([^{}\\\\]+)\\}\\s*\\{([^{}\\\\]+)\\}");
+    private static final Pattern MATH_TEXT = Pattern.compile("[\\p{L}\\p{N}!?+.,:;=<>/×() −-]+");
+    private static final Pattern SIMPLE_TERM = Pattern.compile("(?:\\d+(?:[.,]\\d+)?|\\p{L})!?");
+
+    /** Display-only, single-line math. Keep unsupported expressions intact, including delimiters. */
+    private static String displayMath(String line) {
+        if (!line.contains("\\(")) return line;
+        StringBuilder result = new StringBuilder();
+        int cursor = 0;
+        boolean code = false;
+        for (int i = 0; i + 1 < line.length(); i++) {
+            if (line.charAt(i) == '`') { // a run of backticks
+                while (i + 1 < line.length() && line.charAt(i + 1) == '`') i++;
+                code = !code;
+                continue;
+            }
+            if (code || !line.startsWith("\\(", i) || (i > 0 && line.charAt(i - 1) == '\\')) continue;
+            int end = line.indexOf("\\)", i + 2);
+            if (end < 0) break;
+            if (end - i <= 512) {
+                String expression = line.substring(i + 2, end);
+                if (expression.indexOf('`') >= 0) continue;
+                String rendered = simpleMath(expression);
+                if (rendered != null) {
+                    result.append(line, cursor, i).append(rendered);
+                    cursor = end + 2;
+                }
+            }
+            i = end + 1;
+        }
+        return cursor == 0 ? line : result.append(line, cursor, line.length()).toString();
+    }
+
+    private static String simpleMath(String expression) {
+        expression = TIMES.matcher(expression).replaceAll(" × ");
+        Matcher token = MATH_COMMAND.matcher(expression);
+        StringBuilder out = new StringBuilder();
+        int cursor = 0;
+        while (token.find()) {
+            String a = token.group(2).trim(), b = token.group(3).trim();
+            // A mixed number or an implicit product must not become e.g. "21 / 3".
+            int left = token.start() - 1, right = token.end();
+            while (left >= 0 && expression.charAt(left) == ' ') left--;
+            while (right < expression.length() && expression.charAt(right) == ' ') right++;
+            if (a.isEmpty() || b.isEmpty()
+                    || (left >= 0 && "+-=×(<>".indexOf(expression.charAt(left)) < 0)
+                    || (right < expression.length() && "+-=×)<>".indexOf(expression.charAt(right)) < 0)) {
+                return null;
+            }
+            out.append(expression, cursor, token.start());
+            if ("binom".equals(token.group(1))) out.append("C(").append(a).append(", ").append(b).append(')');
+            else out.append(term(a)).append(" / ").append(term(b));
+            cursor = token.end();
+        }
+        String value = out.append(expression, cursor, expression.length()).toString().trim();
+        return MATH_TEXT.matcher(value).matches() ? value.replaceAll(" +", " ") : null;
+    }
+
+    private static String term(String value) {
+        return SIMPLE_TERM.matcher(value).matches() ? value : "(" + value + ")";
+    }
+
     private static void appendInline(StringBuilder out, List<Span> spans, String line) {
+        line = displayMath(line);
         Matcher matcher = INLINE.matcher(line);
         int cursor = 0;
         while (matcher.find()) {

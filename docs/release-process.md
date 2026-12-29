@@ -107,8 +107,8 @@ and CI. Use the dedicated signing key for the release tag.
 GNUPGHOME="${XDG_DATA_HOME:-$HOME/.local/share}/pi-deck/release-tag-gnupg" \
   git -c gpg.format=openpgp \
   -c user.signingkey=15D57AAB416AC7C871D3EFAA1D9744520A6282C5 \
-  tag -s v0.3.0-alpha39 -m 'PI//DECK 0.3.0-alpha39'
-git push origin v0.3.0-alpha39
+  tag -s v0.3.0-alpha40 -m 'PI//DECK 0.3.0-alpha40'
+git push origin v0.3.0-alpha40
 ```
 
 The active tag key is `15D57AAB416AC7C871D3EFAA1D9744520A6282C5`.

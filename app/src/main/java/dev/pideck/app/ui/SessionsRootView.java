@@ -37,6 +37,8 @@ public final class SessionsRootView extends ScrollView {
     public static final class SessionRow {
         final String id;
         public final String title;
+        public final String question;
+        public final String check;
         public final String meta;
         public final boolean current;
         /** Age marker used for older sessions. */
@@ -57,13 +59,15 @@ public final class SessionsRootView extends ScrollView {
                 String title, String meta, boolean current, boolean stale, Runnable open,
                 Runnable rename, Runnable archive
         ) {
-            this("", title, meta, current, stale, open, rename, archive);
+            this("", title, "", "", meta, current, stale, open, rename, archive);
         }
 
-        SessionRow(String id, String title, String meta, boolean current, boolean stale,
+        SessionRow(String id, String title, String question, String check, String meta, boolean current, boolean stale,
                    Runnable open, Runnable rename, Runnable archive) {
             this.id = id;
             this.title = title;
+            this.question = question;
+            this.check = check;
             this.meta = meta;
             this.current = current;
             this.stale = stale;
@@ -86,6 +90,8 @@ public final class SessionsRootView extends ScrollView {
     public static final class State {
         public final List<Group> groups = new ArrayList<>();
         public String emptyNote = "";
+        public String searchScope = "";
+        public Runnable onLoadMore;
         public String footer = "";
         public String archiveLabel = "";
         public Runnable onArchive;
@@ -94,9 +100,9 @@ public final class SessionsRootView extends ScrollView {
     }
 
     private final DeckStyle style;
-    private final LinearLayout header, searchBar, list, actions;
+    private final LinearLayout header, searchBar, list, actions, pagination;
     private final EditText search;
-    private final TextView clear, noMatches, note;
+    private final TextView clear, noMatches, note, scope;
     private final UiLanguage language;
     private String lastSignature = "";
 
@@ -142,12 +148,17 @@ public final class SessionsRootView extends ScrollView {
         style.clickable(clear, () -> search.setText(""));
         searchBar.addView(clear, new LinearLayout.LayoutParams(style.dp(48), style.dp(48)));
         column.addView(searchBar, full(16));
+        scope = style.caption("");
+        scope.setTextColor(p.textSecondary);
+        column.addView(scope, full(6));
         list = new LinearLayout(context);
         list.setOrientation(LinearLayout.VERTICAL);
         column.addView(list, full(0));
         noMatches = style.bodySecondary(t("Совпадений нет", "No matching sessions"));
         noMatches.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         column.addView(noMatches, full(24));
+        pagination = new LinearLayout(context);
+        column.addView(pagination, full(12));
         note = style.bodySecondary("");
         column.addView(note, full(16));
         actions = new LinearLayout(context);
@@ -220,6 +231,17 @@ public final class SessionsRootView extends ScrollView {
         }
         searchBar.setVisibility(state.groups.isEmpty() ? GONE : VISIBLE);
         if (state.groups.isEmpty() && search.length() > 0) search.setText("");
+        scope.setText(state.searchScope);
+        scope.setVisibility(state.groups.isEmpty() || state.searchScope.isBlank() ? GONE : VISIBLE);
+        pagination.removeAllViews();
+        if (state.onLoadMore != null) {
+            pagination.addView(style.inlineAction(t("Загрузить ещё сессии", "Load older sessions"),
+                    style.palette.accent, () -> {
+                        hideKeyboard();
+                        state.onLoadMore.run();
+                    }), full(0));
+        }
+        pagination.setVisibility(state.onLoadMore == null ? GONE : VISIBLE);
         note.setText(state.emptyNote);
         note.setVisibility(state.emptyNote.isEmpty() ? GONE : VISIBLE);
         actions.removeAllViews();
@@ -275,6 +297,7 @@ public final class SessionsRootView extends ScrollView {
 
     private String signature(State state) {
         StringBuilder value = new StringBuilder()
+                .append(state.searchScope).append('|').append(state.onLoadMore != null).append('|')
                 .append(state.emptyNote).append('|')
                 .append(state.footer).append('|')
                 .append(state.archiveLabel).append('|')
@@ -285,6 +308,7 @@ public final class SessionsRootView extends ScrollView {
             value.append('|').append(group.label);
             for (SessionRow row : group.rows) {
                 value.append('|').append(row.id).append('|').append(row.title).append('|').append(row.meta)
+                        .append('|').append(row.question).append('|').append(row.check)
                         .append('|').append(row.current).append('|').append(row.stale)
                         .append('|').append(row.open != null)
                         .append('|').append(row.rename != null)
@@ -325,6 +349,22 @@ public final class SessionsRootView extends ScrollView {
         title.setEllipsize(TextUtils.TruncateAt.END);
         if (row.stale && !row.current) title.setTextColor(p.textSecondary);
         text.addView(title, full(row.current ? 4 : 0));
+        if (!row.question.isBlank()) {
+            TextView preview = style.bodySecondary(row.question);
+            preview.setMaxLines(2);
+            preview.setEllipsize(TextUtils.TruncateAt.END);
+            text.addView(preview, full(4));
+        }
+        String status = SessionsScreen.checkLabel(row.check, language);
+        if (!status.isEmpty()) {
+            TextView check = style.caption(status);
+            check.setTextColor(switch (row.check) {
+                case "passed" -> p.ok;
+                case "failed", "infra_error" -> p.errorText;
+                default -> p.textSecondary;
+            });
+            text.addView(check, full(6));
+        }
         TextView meta = style.caption(row.meta);
         meta.setTextColor(p.textSecondary);
         text.addView(meta, full(4));

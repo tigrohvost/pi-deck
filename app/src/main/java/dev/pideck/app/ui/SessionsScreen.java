@@ -7,6 +7,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.function.Function;
 
@@ -44,6 +45,7 @@ public final class SessionsScreen {
         public long nowMs;
         public boolean canStartNew;
         public boolean canClear;
+        public Runnable onLoadMore;
         public String fault = "";
         public boolean requested;
         public int count;
@@ -56,9 +58,69 @@ public final class SessionsScreen {
     private SessionsScreen() {
     }
 
+    /** A refresh replaces the list. A later page can overlap if another session was added. */
+    public static JSONArray mergePage(JSONArray previous, JSONObject page) {
+        JSONArray result = new JSONArray();
+        HashSet<String> seen = new HashSet<>();
+        JSONArray rows = page.optJSONArray("sessions");
+        if (page.optInt("offset", 0) > 0) appendRows(result, seen, previous);
+        if (rows != null) appendRows(result, seen, rows);
+        return result;
+    }
+
+    private static void appendRows(JSONArray result, HashSet<String> seen, JSONArray rows) {
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String id = row.optString("id", "");
+            if (id.isEmpty() || seen.add(id)) result.put(row);
+        }
+    }
+
+    public static long totalBytes(JSONArray sessions) {
+        long total = 0;
+        for (int i = 0; i < sessions.length(); i++) {
+            JSONObject row = sessions.optJSONObject(i);
+            if (row != null) total += row.optLong("bytes", 0L);
+        }
+        return total;
+    }
+
+    private static String lastQuestion(JSONObject row) {
+        if (row.has("lastQuestion")) return row.optString("lastQuestion", "");
+        JSONArray recent = row.optJSONArray("recent");
+        if (recent != null) {
+            for (int i = recent.length() - 1; i >= 0; i--) {
+                JSONObject item = recent.optJSONObject(i);
+                if (item != null && "user".equals(item.optString("role"))) {
+                    return item.optString("text", "");
+                }
+            }
+        }
+        return row.optString("title", "");
+    }
+
+    static String checkLabel(String status, UiLanguage language) {
+        return switch (status) {
+            case "passed" -> language.pick("Тесты прошли", "Tests passed");
+            case "failed" -> language.pick("Тесты не прошли", "Tests failed");
+            case "no_tests" -> language.pick("Тесты не найдены", "No tests found");
+            case "unsupported" -> language.pick("Проверка не поддерживается", "Check unsupported");
+            case "timed_out" -> language.pick("Время проверки истекло", "Check timed out");
+            case "cancelled" -> language.pick("Проверка отменена", "Check cancelled");
+            case "output_limit" -> language.pick("Превышен лимит вывода", "Output limit reached");
+            case "infra_error" -> language.pick("Ошибка проверки", "Check error");
+            default -> "";
+        };
+    }
+
     public static SessionsRootView.State build(Input in, Actions actions) {
         UiLanguage language = in.language;
         SessionsRootView.State state = new SessionsRootView.State();
+        state.onLoadMore = in.onLoadMore;
+        int loaded = in.sessions.length();
+        state.searchScope = language.pick("Только названия · загружено " + loaded + " из " + in.count,
+                "Titles only · " + loaded + " of " + in.count + " loaded");
         state.onNewSession = in.canStartNew ? actions::newSession : null;
         state.onClear = in.canClear ? actions::clearAll : null;
 
@@ -78,15 +140,20 @@ public final class SessionsScreen {
             String title = alias != null && !alias.isBlank() ? alias : value.optString("title", "");
             if (title.isBlank()) title = language.pick("Сессия ", "Session ") + shortId(id, language);
             String rowTitle = title;
+            String question = lastQuestion(value).strip();
+            if (question.equals(title)) question = "";
+            String check = value.optString("lastCheck", "");
             String meta = (value.optBoolean("messagesTruncated", false) ? "≥" : "")
                     + messagesLabel(value.optInt("messages", 0), language)
                     + " · " + humanBytes(value.optLong("bytes", 0L))
-                    + " · " + (updated >= midnight
-                    ? clockTime(updated, language) : calendarDate(updated, language));
+                    + (updated <= 0 ? "" : " · " + (updated >= midnight ? ""
+                    : calendarDate(updated, language) + " ") + clockTime(updated, language));
             boolean resumable = !current && isResumable(id);
             SessionsRootView.SessionRow row = new SessionsRootView.SessionRow(
                     id,
                     title,
+                    question,
+                    check,
                     meta,
                     current,
                     age > STALE_MS,
@@ -122,11 +189,6 @@ public final class SessionsScreen {
                             "Загружаем сессии из Termux…",
                             "Sessions are being loaded from Termux…"
                     );
-        } else if (in.count > in.sessions.length()) {
-            state.emptyNote = language.pick(
-                    "Показаны последние " + in.sessions.length() + " сессий. Поиск работает в этом списке.",
-                    "Showing the latest " + in.sessions.length() + " sessions. Search covers this list."
-            );
         }
 
         state.footer = in.count + " " + sessionsLabel(in.count, language)

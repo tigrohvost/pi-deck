@@ -23,6 +23,18 @@ public final class ConsoleEntry {
         ERROR
     }
 
+    /** Explicit outcomes for new calls. Unknown legacy values never prove a file write. */
+    public enum Outcome {
+        UNKNOWN, DONE, FAILED, PARTIAL, UNVERIFIED, CANCELLED;
+        public static Outcome parse(String name) {
+            try { return valueOf(name); }
+            catch (IllegalArgumentException ignored) { return UNKNOWN; }
+        }
+    }
+
+    public final Outcome outcome;
+    public final WebSources webSources;
+    public final String turnStats;
     public final Channel channel;
     /** Message body; for a tool call, the argument column. */
     public final String text;
@@ -77,6 +89,13 @@ public final class ConsoleEntry {
             String toolCallId,
             String toolError
     ) {
+        this(channel, text, time, verb, detail, tokensPerSecond, outputTokens, traceOperationId,
+                toolCallId, toolError, Outcome.UNKNOWN, null, "");
+    }
+
+    public ConsoleEntry(Channel channel, String text, long time, String verb, String detail,
+            double tokensPerSecond, long outputTokens, String traceOperationId, String toolCallId,
+            String toolError, Outcome outcome, WebSources webSources, String turnStats) {
         this.channel = channel;
         this.text = text == null ? "" : text;
         this.time = time;
@@ -85,6 +104,10 @@ public final class ConsoleEntry {
         this.traceOperationId = isTrace() && traceOperationId != null ? traceOperationId : "";
         this.toolCallId = isTrace() && toolCallId != null && !toolCallId.isBlank() ? toolCallId : "";
         this.toolError = isTrace() && toolError != null ? toolError : "";
+        this.outcome = isTrace() && outcome != null ? outcome : Outcome.UNKNOWN;
+        this.webSources = isTrace() && this.verb.equals("web_research") ? webSources : null;
+        this.turnStats = channel == Channel.AGENT && turnStats != null && turnStats.length() <= 4096
+                ? turnStats : "";
         boolean validSpeed = channel == Channel.AGENT
                 && Double.isFinite(tokensPerSecond)
                 && tokensPerSecond >= 0.01d
@@ -120,16 +143,31 @@ public final class ConsoleEntry {
         boolean identified = toolCallId != null && !toolCallId.isBlank();
         for (int i = 0; i < entries.size(); i++) {
             ConsoleEntry entry = entries.get(i);
-            if (!entry.runningTrace(operationId)) continue;
+            if (!entry.runningTrace(operationId) || !entry.verb.equals(verb)) continue;
             if (identified ? toolCallId.equals(entry.toolCallId)
-                    : entry.toolCallId.isEmpty() && entry.verb.equals(verb)) return i;
+                    : entry.toolCallId.isEmpty()) return i;
         }
         return -1;
     }
 
     public ConsoleEntry withResult(String detail, String error) {
+        return withResult(detail, error, Outcome.UNKNOWN, null);
+    }
+
+    public ConsoleEntry withResult(String detail, String error, Outcome outcome, WebSources sources) {
         return new ConsoleEntry(channel, text, time, verb, detail, tokensPerSecond, outputTokens,
-                traceOperationId, toolCallId, error);
+                traceOperationId, toolCallId, error, outcome, sources, "");
+    }
+
+    /** Only positively identified successes are eligible to disappear behind a disclosure. */
+    public boolean canCollapse() {
+        if (!isTrace() || !toolError.isBlank() || detail.isBlank()
+                || (webSources != null && webSources.partial())) return false;
+        if (outcome != Outcome.UNKNOWN) return outcome == Outcome.DONE;
+        return switch (detail.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "done", "ok", "готово", "tests passed", "тесты прошли" -> true;
+            default -> false;
+        };
     }
 
     /** Extract a short explanation without showing a structured result or a truncated JSON blob. */

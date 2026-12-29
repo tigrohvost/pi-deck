@@ -32,7 +32,7 @@ public final class ConversationLayoutDeviceTest {
             DeckStyle.TEXT_SCALES[DeckStyle.TEXT_SCALES.length - 1];
 
     @Test
-    public void stopButtonRemainsInsideComposerAtEveryTextScale() {
+    public void singleStopRemainsPinnedWhenTypingAndQueuingAtEveryTextScale() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
         instrumentation.runOnMainSync(() -> {
@@ -50,7 +50,7 @@ public final class ConversationLayoutDeviceTest {
                     deck.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
                     deck.layout(0, 0, width, height);
-                    TextView stop = findText(deck, "■");
+                    TextView stop = findText(deck, "Стоп");
                     assertNotNull(stop);
                     View parent = (View) stop.getParent();
                     String size = "scale=" + scale + ", width=" + widthDp;
@@ -58,10 +58,70 @@ public final class ConversationLayoutDeviceTest {
                             stop.getTop() >= parent.getPaddingTop());
                     assertTrue("Stop is clipped at the bottom: " + size,
                             stop.getBottom() <= parent.getHeight() - parent.getPaddingBottom());
-                    assertEquals("Stop must remain circular: " + size,
-                            stop.getWidth(), stop.getHeight());
+                    assertTrue(stop.getHeight() >= Math.round(48 * density));
+                    assertEquals(null, findText(deck, "■"));
+                    deck.restorePrompt("Ещё один запрос");
+                    assertNotNull(findText(deck, "В очередь"));
+                    assertEquals(View.VISIBLE, stop.getVisibility());
+                    deck.setQueueCount(1);
+                    assertNotNull(findText(deck, "В очереди · ✕"));
+                    assertEquals(View.VISIBLE, stop.getVisibility());
+                    assertTrue(stop.isEnabled());
                     deck.setBusy(false, "");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void failureAndPendingCallRemainVisibleAfterRestoringEightRows() {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context context = instrumentation.getTargetContext();
+        instrumentation.runOnMainSync(() -> {
+            for (UiLanguage language : UiLanguage.values()) {
+                TraceFeedView feed = new TraceFeedView(context,
+                        new DeckStyle(context, Palette.deck(), MAX_TEXT_SCALE), language);
+                for (int i = 1; i <= 8; i++) {
+                    ConsoleEntry call = ConsoleEntry.startTrace("turn", "call" + i, "read", "file" + i);
+                    feed.add(i == 8 ? call : i == 4
+                            ? call.withResult("error", "No access", ConsoleEntry.Outcome.FAILED, null)
+                            : call.withResult("done", "", ConsoleEntry.Outcome.DONE, null));
+                }
+                measureAt360Dp(context, feed);
+                View expand = feed.getChildAt(0);
+                assertEquals(View.VISIBLE, expand.getVisibility());
+                for (int i = 1; i <= 8; i++) {
+                    assertEquals(i == 4 || i == 8 ? View.VISIBLE : View.GONE, feed.getChildAt(i).getVisibility());
+                }
+                assertTrue(expand.performClick());
+                for (int i = 1; i <= 8; i++) assertEquals(View.VISIBLE, feed.getChildAt(i).getVisibility());
+                assertTrue(expand.performClick());
+                feed.add(ConsoleEntry.startTrace("turn", "retry", "read", "file4")
+                        .withResult("done", "", ConsoleEntry.Outcome.DONE, null));
+                assertNotNull(findText(feed, language.pick("Повтор удался", "Retry passed")));
+                assertNotNull(findText(feed, "No access"));
+            }
+        });
+    }
+
+    @Test
+    public void toolAfterPreambleIsAttachedToFinalAnswerAndSurvivesRestore() {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        instrumentation.runOnMainSync(() -> {
+            DeckView deck = new DeckView(instrumentation.getTargetContext(), noOpListener(),
+                    Palette.deck(), MAX_TEXT_SCALE, UiLanguage.RUSSIAN);
+            deck.hideBootPanel();
+            deck.addEntry(new ConsoleEntry(ConsoleEntry.Channel.USER, "Создай файл"));
+            deck.appendStreaming("Сейчас создам.");
+            deck.startTrace("a", "b", "write", "result.txt");
+            assertTrue(deck.completeTrace("a", "b", "write", "готово", "", ConsoleEntry.Outcome.DONE, null));
+            deck.finishStreaming("Готово.");
+            assertEquals(ConsoleEntry.Channel.AGENT, deck.entries().get(2).channel);
+            for (int i = 0; i < 2; i++) {
+                assertTrue(findText(deck, "Изменения файлов · 1  ▾").performClick());
+                assertNotNull(findText(deck, "Записан · result.txt"));
+                assertNotNull(findText(deck, "Скопировать путь и открыть Termux"));
+                deck.setEntries(deck.entries());
             }
         });
     }

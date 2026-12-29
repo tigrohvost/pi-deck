@@ -14,6 +14,7 @@ import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
+import dev.pideck.app.core.ModelLifecycle;
 import dev.pideck.app.core.UiLanguage;
 
 import org.junit.Test;
@@ -45,6 +46,35 @@ public final class ModelCatalogLayoutDeviceTest {
             assertNotNull(findText(view, "Bonsai 2 9B"));
             assertNotNull(findText(view, "Balanced model"));
             assertNotNull(findText(view, "Installed model"));
+        });
+    }
+
+    @Test
+    public void installedRowsPrecedeDownloadsAndTappingOnlyOpensDetails() {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        instrumentation.runOnMainSync(() -> {
+            AtomicInteger actions = new AtomicInteger();
+            AtomicInteger details = new AtomicInteger();
+            CoreRootView view = createView(instrumentation.getTargetContext(), UiLanguage.ENGLISH);
+            CoreRootView.State state = state(UiLanguage.ENGLISH, null, null);
+            state.models.add(new CoreRootView.ModelRow("Local model", "1 GiB", "Ready", 0,
+                    false, false, true, -1, "Select and start", actions::incrementAndGet,
+                    "Delete source", actions::incrementAndGet, details::incrementAndGet,
+                    ModelLifecycle.Stage.INSTALLED, "Last answer · 388 tok · 21.6 tok/s", true));
+            view.render(state);
+            expand(view, "Other models (3)");
+            TextView local = findText(view, "On this phone");
+            TextView catalog = findText(view, "Catalog");
+            assertNotNull(local);
+            assertNotNull(catalog);
+            ViewGroup groups = (ViewGroup) local.getParent();
+            assertEquals(catalog.getParent(), groups);
+            assertTrue(groups.indexOfChild(local) < groups.indexOfChild(catalog));
+            assertNotNull(findText(view, "Last answer · 388 tok · 21.6 tok/s"));
+            assertNull(findText(view, "Delete source"));
+            expand(view, "Local model");
+            assertEquals(1, details.get());
+            assertEquals(0, actions.get());
         });
     }
 

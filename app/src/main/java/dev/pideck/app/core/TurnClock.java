@@ -13,13 +13,18 @@ public final class TurnClock {
 
     private long startedAtMs;
     private long firstDecodeAtMs;
+    // Observation times for the entire request. Unlike firstDecodeAtMs these survive tool calls.
+    private long firstFragmentMs;
+    private long firstVisibleMs;
     private long hiddenCharacters;
     private boolean visibleOutput;
+    private boolean preparingTool;
     private long streamedCharacters;
     private long lastRateUpdateMs;
 
     public void begin(long nowMs) {
         startedAtMs = nowMs;
+        firstFragmentMs = firstVisibleMs = -1L;
         restartOutput(nowMs);
     }
 
@@ -39,6 +44,8 @@ public final class TurnClock {
         if (characters <= hiddenCharacters || characters > 100_000_000L
                 || elapsed < 0 || elapsed > 3_600_000L) return false;
         hiddenCharacters = characters;
+        preparingTool = Boolean.TRUE.equals(payload.opt("toolArgs"));
+        observeFragment(nowMs, false);
         // The bridge times generation before Android polls. A replayed batch can arrive at once.
         firstDecodeAtMs = nowMs - elapsed;
         return true;
@@ -47,6 +54,7 @@ public final class TurnClock {
     /** Returns true only for the first visible fragment, even after a long reasoning block. */
     public boolean output(long nowMs, int characters) {
         if (characters <= 0) return false;
+        observeFragment(nowMs, true);
         boolean first = !visibleOutput;
         if (first && hiddenCharacters == 0L) firstDecodeAtMs = nowMs;
         visibleOutput = true;
@@ -54,17 +62,36 @@ public final class TurnClock {
         return first;
     }
 
+    private void observeFragment(long nowMs, boolean visible) {
+        if (!running() || nowMs < startedAtMs) return;
+        if (firstFragmentMs < 0L) firstFragmentMs = nowMs - startedAtMs;
+        if (visible && firstVisibleMs < 0L) firstVisibleMs = nowMs - startedAtMs;
+    }
+
+    long firstFragmentMs() { return running() ? firstFragmentMs : -1L; }
+    long firstVisibleMs() { return running() ? firstVisibleMs : -1L; }
+
     /** A tool call or a discarded answer starts a fresh decode segment. */
     public void restartOutput(long nowMs) {
         firstDecodeAtMs = 0L;
         visibleOutput = false;
         hiddenCharacters = 0L;
+        preparingTool = false;
         streamedCharacters = 0L;
         lastRateUpdateMs = nowMs;
     }
 
     public boolean running() {
         return startedAtMs > 0L;
+    }
+
+    public String hiddenPhase(UiLanguage language) {
+        return preparingTool ? language.pick("Готовлю вызов", "Preparing tool")
+                : language.pick("Модель рассуждает", "Reasoning");
+    }
+
+    public boolean hasHiddenOutput() {
+        return hiddenCharacters > 0;
     }
 
     /** The phase ticker stays visible during reasoning, independently of the graph. */

@@ -6,7 +6,7 @@
 
 English · [Русский](README.ru.md)
 
-**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha39](CHANGELOG.md)
+**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha40](CHANGELOG.md)
 
 Android 8+ · arm64 · Termux from F-Droid · English and Russian
 
@@ -20,9 +20,10 @@ Ask π//DECK to trace a function, fix a bug or run a project's tests. The langua
 |:--:|:--:|:--:|
 | <img src="docs/screenshots/alpha32-console.png" alt="A page lookup, the model’s answer and live phone metrics" width="250"> | <img src="docs/screenshots/alpha32-core.png" alt="Qwen4 in Agent mode with a 16K context window" width="250"> | <img src="docs/screenshots/alpha32-sessions.png" alt="Title search with the current conversation above earlier sessions" width="250"> |
 
-- **Console** shows the answer and tool calls. Tap a call to inspect its arguments. **Plan** asks for a plan on the next message. The graphs cover two minutes of generation speed, phone-wide RAM use and battery temperature. Speed includes streamed reasoning and the visible answer. The ≈ sign marks a live estimate until the engine reports its own rate.
-- **Core** lets you switch models, choose **Chat** for answers without tools or **Agent** for project work, and adjust access, language, theme and text size.
-- **Sessions** lets you filter recent conversations by title and resume one. **+ New** keeps the previous conversation in history. To clear the history, choose **Clear all** above the search field and confirm. This permanently deletes the active session and the archive too.
+- **Console** shows the current phase, elapsed time and a single Stop control. Queue your next prompt while a task runs. Successful calls fold into a group. Tap an action for details or expand the sources and file changes under the answer.
+- **Measurements** open when you tap a graph or the model name under an answer. Prompt processing and generation use separate scales. Speed includes reasoning and the visible answer. The ≈ sign marks a live estimate. The details show the time to first fragment, first visible text and tool duration. Graphs cover up to two minutes.
+- **Core** lets you switch models, choose **Chat** for answers without tools or **Agent** for project work, and adjust access, language, theme and text size. Tap the model name in Console to switch installed profiles. The catalog shows the latest measured rate on this phone for a given model and context window.
+- **Sessions** lets you search loaded titles and resume a conversation. Load older conversations in batches of 12. **+ New** keeps the previous conversation in history. To clear the history, choose **Clear all** above the search field and confirm. This permanently deletes the active session and the archive too.
 
 ## Get started
 
@@ -72,7 +73,7 @@ The default window is **16K**. In **Core**, choose 16K or the experimental 32K a
 
 ## Development
 
-The Android app (version code 47) runs the model and stores verified weights. Pi 1.12.0 manages tools and sessions in Termux. An authenticated bridge connects them over `127.0.0.1`.
+The Android app (version code 48) runs the model and stores verified weights. Pi 1.12.0 manages tools and sessions in Termux. An authenticated bridge connects them over `127.0.0.1`.
 
 The agent can open a single requested page without a separate model call to choose a tool. If a second source is slow, ordinary searches flag partial results. Explicit two-source requests keep the full time budget. [Implementation notes in Russian](docs/alpha32.md)
 

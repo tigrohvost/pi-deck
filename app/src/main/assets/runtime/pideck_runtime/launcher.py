@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import heapq
 import json
 import os
 import re
@@ -26,6 +25,7 @@ from .bridge import (
     RUN_TESTS_EXTENSION,
     SYNTAX_CHECK_EXTENSION,
     SYSTEM_PROMPT_EXTENSION,
+    TEST_VERDICTS,
     TOOL_ROUTER_EXTENSION,
     WEB_TOOLS_EXTENSION,
     agent_base_prompt,
@@ -486,7 +486,25 @@ def _message_role_and_text(value: dict[str, Any]) -> tuple[str | None, str]:
     return (role if isinstance(role, str) else None), text.strip()
 
 
-def _session_recent(entry: Path) -> list[dict[str, str]]:
+def _session_check(message: dict[str, Any]) -> str:
+    """Historical receipt, never an assertion about the current workspace."""
+    details = message.get("details")
+    r = details.get("receipt") if isinstance(details, dict) else None
+    if not isinstance(r, dict) or r.get("schemaVersion") != 1:
+        return ""
+    status = r.get("status")
+    if not isinstance(status, str) or status not in TEST_VERDICTS:
+        return ""
+    if status == "passed" and not (
+        not message.get("isError") and r.get("terminationReason") == "exited"
+        and all(type(r.get(k)) is int for k in ("passed", "selected", "failed", "exitCode"))
+        and 0 < r["passed"] <= r["selected"] and r["failed"] == r["exitCode"] == 0
+    ):
+        return ""
+    return status
+
+
+def _session_recent(entry: Path, preview: dict[str, str]) -> list[dict[str, str]]:
     """The last few user/assistant texts, read from the transcript tail only.
 
     A resumed session shows them in the console, so switching back to an old conversation does
@@ -517,6 +535,12 @@ def _session_recent(entry: Path) -> list[dict[str, str]]:
         if not isinstance(value, dict):
             continue
         role, text = _message_role_and_text(value)
+        if role == "user":
+            preview["lastQuestion"] = bounded_text(text, 160)
+        if role == "toolResult":
+            message = value.get("message") if isinstance(value.get("message"), dict) else value
+            if message.get("toolName") == "run_tests":
+                preview["lastCheck"] = _session_check(message)
         if role in {"user", "assistant"} and text:
             recent.append({"role": role, "text": bounded_text(text, MAX_RECENT_MESSAGE_CHARS)})
     return recent[-MAX_RECENT_MESSAGES:]
@@ -574,8 +598,13 @@ def _archived_session_count() -> int:
         return -1
 
 
-def list_sessions() -> dict[str, Any]:
-    """What is on disk under ~/.pideck/sessions, newest first."""
+def list_sessions(offset: int | None = None) -> dict[str, Any]:
+    """Newest first. Old clients without a cursor get the original bounded list."""
+    limit = MAX_LISTED_SESSIONS if offset is None else MAX_RECENT_SESSIONS
+    if offset is None:
+        offset = 0
+    if type(offset) is not int or offset < 0:
+        raise PiDeckError("MALFORMED_REQUEST", "Invalid session offset")
     source = BASE / "sessions"
     if not source.is_dir():
         return {
@@ -589,7 +618,8 @@ def list_sessions() -> dict[str, Any]:
             entries.append((entry, entry.stat().st_mtime))
         except OSError:
             continue
-    newest = heapq.nlargest(MAX_LISTED_SESSIONS, entries, key=lambda item: item[1])
+    entries.sort(key=lambda item: (-item[1], item[0].name))
+    newest = entries[offset:offset + limit]
     sessions = []
     total_bytes = 0
     total_bytes_partial = len(entries) > len(newest)
@@ -601,6 +631,8 @@ def list_sessions() -> dict[str, Any]:
             continue
         total_bytes += size
         title, messages, messages_truncated = _session_summary(entry)
+        preview: dict[str, str] = {}
+        recent = _session_recent(entry, preview) if len(sessions) < MAX_RECENT_SESSIONS else []
         sessions.append(
             {
                 "id": _session_id(entry),
@@ -609,12 +641,15 @@ def list_sessions() -> dict[str, Any]:
                 "messagesTruncated": messages_truncated,
                 "bytes": size,
                 "updatedAtEpochMs": int(modified * 1000),
-                "recent": _session_recent(entry) if len(sessions) < MAX_RECENT_SESSIONS else [],
+                "recent": recent,
+                **preview,
             }
         )
     return {
         "state": "READY",
         "sessions": sessions,
+        "offset": offset,
+        "nextOffset": offset + limit if offset + limit < len(entries) else -1,
         "count": len(entries),
         "archivedCount": _archived_session_count(),
         "totalBytes": total_bytes,
@@ -898,7 +933,15 @@ def dispatch(command: str) -> dict[str, Any]:
             raise PiDeckError("CONFIRMATION_REQUIRED", "Permanent history deletion requires confirmation")
         return result_ok(**clear_session_history())
     if command == "list-sessions":
-        return result_ok(**list_sessions())
+        # Keep the original CLI invocation with an empty stdin working.
+        raw = b"" if os.isatty(0) else sys.stdin.buffer.read(1025)
+        try:
+            request = json.loads(raw) if raw.strip() else {}
+        except (ValueError, UnicodeError):
+            request = None
+        if len(raw) > 1024 or not isinstance(request, dict):
+            raise PiDeckError("MALFORMED_REQUEST", "Invalid session page")
+        return result_ok(**list_sessions(request.get("offset")))
     if command == "archive-session":
         return result_ok(**archive_session(read_stdin_json()))
     if command == "reconcile":

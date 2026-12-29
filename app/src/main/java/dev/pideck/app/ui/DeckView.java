@@ -87,13 +87,13 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
         void onTextScaleChosen(float scale);
 
-        /** «СТОП» in the execution row, or the send button while work runs. */
+        /** The single pinned Stop control, independent of the queue. */
         void onStopTurn();
 
         /** The queued prompt is taken back into the composer instead of waiting. */
         void onQueuedPromptCancelled();
 
-        /** «ОТКРЫТЬ ФАЙЛ» under an answer that wrote one. */
+        /** Copy the path of a confirmed write and switch to Termux. */
         void onOpenFile(String path);
 
         /** The one-time shell-access consent, with the state of its checkbox. */
@@ -148,9 +148,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             "`[^`\\n]{1,120}`|[\\w./~-]*[\\w-]+\\.[A-Za-z][\\w]{0,7}\\b"
     );
 
-    private static final List<String> WRITING_VERBS =
-            List.of("write", "create", "edit", "delete");
-
     private final DeckStyle style;
     private final Listener listener;
     private final Palette p;
@@ -189,7 +186,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private LinearLayout.LayoutParams sendButtonLayout;
     private TextView contextLabel;
     private TextView compactContextAction;
-    private TextView newSessionAction;
+    private boolean canManageContext;
     private TextView planStatusLabel;
     private TextView planCurrentLabel;
     private boolean contextAvailable;
@@ -198,7 +195,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private boolean composerAvailable = true;
     private boolean planAvailable;
     private boolean planArmed;
-    private boolean stopAvailable;
     private TextView newOutputButton;
     private TextView statusNote;
     /** The prompt of the turn in flight, until an answer arrives; offered for retry on failure. */
@@ -210,7 +206,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private CoreStatus currentCoreStatus = CoreStatus.SLEEPING;
     private String currentCoreDetail = "";
     private String generationProgress = "";
-    private String contextLabelShort = "CTX —";
+    private String contextLabelShort = "";
 
     private final List<ConsoleEntry> entries = new ArrayList<>();
     /** The block each entry was drawn into; several trace entries share one feed. */
@@ -241,7 +237,11 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         View content = streamScroll.getChildAt(0);
         streamScroll.scrollTo(0, Math.max(0, content.getHeight() - streamScroll.getHeight()));
     };
-    private String lastWrittenPath = "";
+    private String selectedModelLabel = "";
+    private String selectedMode = "";
+    private String lastDecisionId = "";
+    private final java.util.IdentityHashMap<ConsoleEntry, DecisionCardView.Decision> filePreviews =
+            new java.util.IdentityHashMap<>();
 
     public DeckView(
             Context context,
@@ -378,7 +378,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private LinearLayout buildContextRow(Context context) {
         LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.VERTICAL);
-        container.setPadding(style.dp(16), style.dp(8), style.dp(16), 0);
+        container.setPadding(style.dp(16), 0, style.dp(16), 0);
 
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -388,7 +388,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         coreStatusPill = new LinearLayout(context);
         coreStatusPill.setOrientation(LinearLayout.HORIZONTAL);
         coreStatusPill.setGravity(Gravity.CENTER_VERTICAL);
-        coreStatusPill.setPadding(0, style.dp(2), 0, style.dp(2));
+        coreStatusPill.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+        coreStatusPill.setMinimumWidth(style.dp(DeckStyle.MIN_TOUCH_DP));
         coreStatusDot = new StatusDot(context, p.error);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(style.dp(5), style.dp(5));
         dotLp.rightMargin = style.dp(6);
@@ -396,36 +397,44 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         coreStatusLabel = style.monoLabel("", p.muted);
         coreStatusLabel.setLetterSpacing(0);
         coreStatusLabel.setSingleLine(true);
-        coreStatusLabel.setMaxWidth(style.dp(108));
+        coreStatusLabel.setMaxWidth(style.dp(112));
         coreStatusLabel.setEllipsize(TextUtils.TruncateAt.END);
         coreStatusPill.addView(coreStatusLabel, wrap());
         LinearLayout.LayoutParams pillLp = wrap();
         pillLp.rightMargin = style.dp(10);
         row.addView(coreStatusPill, pillLp);
 
-        contextLabel = style.monoTrace("CTX —", p.muted);
+        contextLabel = style.monoTrace(t("Окно —", "Window —"), p.muted);
         contextLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        contextLabel.setMinHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
         configureAdaptiveMetric(contextLabel);
         style.clickable(contextLabel, () -> {
             if (contextLabelFull.isBlank()) return;
             style.hapticTick(contextLabel);
-            Toast.makeText(getContext(), contextLabelFull, Toast.LENGTH_SHORT).show();
+            android.app.AlertDialog.Builder info = new android.app.AlertDialog.Builder(getContext())
+                    .setTitle(t("Окно контекста", "Context window"))
+                    .setMessage(contextLabelFull + "\n\n" + t(
+                            "Это доля окна, которую занимают инструкции, история, результаты инструментов и ответ.",
+                            "This is the share used by instructions, history, tool results and the response."))
+                    .setPositiveButton(android.R.string.ok, null);
+            if (canManageContext) {
+                info.setNeutralButton(t("Новая сессия", "New session"), (dialog, which) -> {
+                    if (canManageContext) listener.onNewSessionRequested();
+                });
+            }
+            DeckDialogs.show(info, style);
         });
+        contextLabel.setFocusable(false);
+        contextLabel.setClickable(false);
         row.addView(contextLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
         ));
         compactContextAction = style.inlineAction(
-                t("Ускорить", "Speed up"), p.accent, listener::onCompactSession
+                t("Сжать", "Compact"), p.accent, listener::onCompactSession
         );
+        compactContextAction.setContentDescription(t("Сжать историю", "Compact history"));
         compactContextAction.setVisibility(GONE);
         row.addView(compactContextAction);
-        newSessionAction = style.inlineAction(
-                t("Новая", "New"), p.muted, listener::onNewSessionRequested
-        );
-        newSessionAction.setVisibility(GONE);
-        LinearLayout.LayoutParams newLp = wrap();
-        newLp.leftMargin = style.dp(6);
-        row.addView(newSessionAction, newLp);
         container.addView(row, matchWidth());
 
         contextMeter = new ContextMeterView(context, p.strokeFaint, p.accent);
@@ -433,7 +442,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         LinearLayout.LayoutParams meterLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, style.dp(2.5f)
         );
-        meterLp.topMargin = style.dp(6);
+        meterLp.topMargin = 0;
         container.addView(contextMeter, meterLp);
 
         container.setVisibility(GONE);
@@ -456,7 +465,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     private void refreshContextLabel() {
         contextLabel.setText(compactContextAction.getVisibility() == VISIBLE
-                ? contextLabelShort : contextLabelBusy.isBlank() ? "CTX —" : contextLabelBusy);
+                ? contextLabelShort : contextLabelBusy.isBlank() ? t("Окно —", "Window —") : contextLabelBusy);
+        contextLabel.setClickable(!contextLabelFull.isBlank());
+        contextLabel.setFocusable(!contextLabelFull.isBlank());
         contextLabel.setContentDescription(contextLabelFull.isBlank()
                 ? t("Контекст пока неизвестен", "Context is not yet known") : contextLabelFull);
     }
@@ -792,19 +803,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     }
 
     /** Whether the send button currently means Stop: work runs and nothing is typed. */
-    private boolean sendButtonStops() {
-        return executionRow.isRunning()
-                && stopAvailable
-                && promptInput.getText().toString().trim().isEmpty()
-                && !composerDispatchPending
-                && queuedPromptCount == 0;
-    }
-
     private void onSendButton() {
-        if (sendButtonStops()) {
-            listener.onStopTurn();
-            return;
-        }
         if (queuedPromptCount > 0 && !composerDispatchPending) {
             listener.onQueuedPromptCancelled();
             return;
@@ -814,7 +813,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     /** Stop is offered only for an agent turn, a compaction or a model load. */
     public void setStopAvailable(boolean available) {
-        stopAvailable = available;
         executionRow.setStopAvailable(available);
         updateSendAffordance();
     }
@@ -823,15 +821,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         boolean hasText = !promptInput.getText().toString().trim().isEmpty();
         boolean running = executionRow.isRunning();
         boolean queueFull = queuedPromptCount > 0;
-        boolean stops = sendButtonStops();
-        boolean armed = stops || (composerAvailable
-                && hasText
-                && !composerDispatchPending
-                && !queueFull);
-        if (stops) {
-            sendButton.setText("■");
-            sendButton.setContentDescription(t("Остановить", "Stop"));
-        } else if (composerDispatchPending) {
+        boolean armed = composerAvailable && hasText && !composerDispatchPending && !queueFull;
+        if (composerDispatchPending) {
             sendButton.setText("…");
             sendButton.setContentDescription(t("Сообщение отправляется", "Sending message"));
         } else if (queueFull) {
@@ -863,10 +854,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         }
         // A queued prompt can always be taken back, so that state stays tappable.
         boolean tappable = armed || (queueFull && !composerDispatchPending);
-        if (stops) {
-            sendButton.setBackground(style.round(p.errorText, 22));
-            sendButton.setTextColor(p.background);
-        } else if (armed) {
+        if (armed) {
             sendButton.setBackground(style.round(p.accent, 22));
             sendButton.setTextColor(p.background);
         } else if (queueFull) {
@@ -1040,12 +1028,40 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         listener.onLanguageChosen(language);
     }
 
-    /** A compact state shares the context row; full progress remains accessible. */
+    public void setModelPicker(Runnable open) {
+        style.clickable(coreStatusPill, () -> {
+            style.hapticTick(coreStatusPill);
+            open.run();
+        });
+    }
+
+    public void setModelLabel(String title, String mode) {
+        String next = title == null ? "" : title.trim();
+        if (!selectedModelLabel.equals(next)) telemetry.setResult(null);
+        selectedModelLabel = next;
+        selectedMode = mode;
+    }
+
+    public void signalDecision(String id) {
+        if (id == null || id.isBlank() || id.equals(lastDecisionId)) return;
+        lastDecisionId = id;
+        if (hasWindowFocus()) style.hapticTick(this);
+    }
+
+    /** Model identity and window occupancy stay separate from the running task. */
     public void setCoreStatus(CoreStatus status, String detail) {
         currentCoreStatus = status;
         currentCoreDetail = detail == null ? "" : detail;
         if (status != CoreStatus.BUSY && status != CoreStatus.STARTING) generationProgress = "";
         refreshCoreStatus();
+    }
+
+    private static String shortModelLabel(String title) {
+        String[] words = title.split(" ", 3);
+        if (words.length > 1 && words[0].equals("Qwen3.5")) return "Qwen " + words[1];
+        if (words[0].equals("LFM2.5") && title.contains("Heretic")) return "LFM2.5 i1";
+        if (words[0].startsWith("Nanbeige")) return "Nanbeige";
+        return words[0];
     }
 
     private void refreshCoreStatus() {
@@ -1063,18 +1079,26 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             case FAILED -> t("Ошибка", "Error");
             case SLEEPING -> t("Ядро спит", "Core idle");
         };
-        if (!generationProgress.isBlank()) {
-            Matcher percent = Pattern.compile("(?:Читаю промпт|Reading prompt) (\\d+)%")
-                    .matcher(generationProgress);
-            if (percent.find()) label = t("Промпт ", "Prompt ") + percent.group(1) + "%";
-            else if (generationProgress.startsWith("Думаю") || generationProgress.startsWith("Thinking")) {
-                label = t("Думаю", "Thinking");
-            }
-        }
-        String description = !generationProgress.isBlank() ? generationProgress
+        boolean showModel = !selectedModelLabel.isBlank() &&
+                (currentCoreStatus == CoreStatus.READY || currentCoreStatus == CoreStatus.BUSY
+                        || currentCoreStatus == CoreStatus.AWAITING_USER);
+        boolean waiting = currentCoreStatus == CoreStatus.AWAITING_USER;
+        String description = !generationProgress.isBlank() && !waiting ? generationProgress
                 : currentCoreDetail.isBlank() ? label : currentCoreDetail;
+        if (showModel) {
+            label = shortModelLabel(selectedModelLabel);
+            description = selectedModelLabel + " · " + selectedMode + " · " + description;
+        }
+        executionRow.awaitDecision(waiting);
+        if (!generationProgress.isBlank() && executionRow.isRunning()) {
+            executionRow.setOperation(generationProgress);
+        }
+        if (coreStatusPill.isClickable()) {
+            label += " ▾";
+            coreStatusPill.setContentDescription(description + t(". Выбрать модель", ". Select model"));
+        }
         coreStatusDot.setColor(color);
-        coreStatusLabel.setTextColor(color);
+        coreStatusLabel.setTextColor(showModel ? p.accent : color);
         coreStatusLabel.setText(label);
         coreStatusLabel.setContentDescription(description);
         coreStatusLabel.setTooltipText(description);
@@ -1122,8 +1146,13 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
      * queues rather than being refused — but the send button dims to say so.
      */
     public void setBusy(boolean busy, String label) {
-        if (busy) executionRow.start(label);
-        else executionRow.stop();
+        if (busy) {
+            if (!executionRow.isRunning()) generationProgress = "";
+            executionRow.start(label);
+        } else {
+            generationProgress = "";
+            executionRow.stop();
+        }
         updateSendAffordance();
     }
 
@@ -1246,11 +1275,12 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             boolean compacting
     ) {
         contextAvailable = usage != null && usage.known();
+        canManageContext = contextAvailable && canManage && !compacting;
         if (!contextAvailable) {
             contextLabelFull = "";
-            contextLabelBusy = contextLabelShort = "CTX —";
+            contextLabelBusy = contextLabelShort = t("Окно —", "Window —");
             compactContextAction.setVisibility(GONE);
-            newSessionAction.setVisibility(GONE);
+            contextLabel.setTextColor(p.textSecondary);
             contextMeter.setVisibility(GONE);
             refreshContextLabel();
             contextRow.setVisibility(activeTab() == TabBarView.TAB_CONSOLE ? VISIBLE : GONE);
@@ -1263,22 +1293,21 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 + String.format(Locale.getDefault(), "%,d", usage.tokens)
                 + " / "
                 + String.format(Locale.getDefault(), "%,d", usage.contextWindow);
-        contextLabelShort = "CTX " + (usage.estimated ? "≈" : "") + usage.percent + "%";
+        contextLabelShort = t("Окно ", "Window ") + (usage.estimated ? "≈" : "") + usage.percent + "%";
         contextLabelBusy = contextLabelShort + " · " + usage.tokens + "/" + usage.contextWindow;
-        refreshContextLabel();
         int meterColor = usage.percent >= 85 ? p.errorText : usage.percent >= 70 ? p.warn : p.accent;
         contextLabel.setTextColor(
-                usage.percent >= 85 ? p.errorText : usage.percent >= 70 ? p.warn : p.muted
+                usage.percent >= 85 ? p.errorText : usage.percent >= 70 ? p.warn : p.textSecondary
         );
         contextMeter.setProgress(usage.percent, meterColor);
         contextMeter.setVisibility(VISIBLE);
         boolean suggest = usage.percent >= 60 && canManage;
         compactContextAction.setText(compacting
                 ? t("Сжимаю…", "Compacting…")
-                : t("Ускорить", "Speed up"));
+                : t("Сжать", "Compact"));
         compactContextAction.setVisibility(suggest ? VISIBLE : GONE);
         compactContextAction.setEnabled(!compacting);
-        newSessionAction.setVisibility(suggest ? VISIBLE : GONE);
+
         refreshContextLabel();
         contextRow.setVisibility(
                 activeTab() == TabBarView.TAB_CONSOLE ? VISIBLE : GONE
@@ -1304,7 +1333,8 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     }
 
     public void setGenerationSpeed(GenerationSpeed speed) {
-        // Live speed is already in the graph panel; exact totals remain on each answer.
+        // Per-character estimates may never replace the settled rate of an answer.
+        if (speed == null || !speed.estimated) telemetry.setResult(speed);
         generationProgress = "";
         refreshCoreStatus();
     }
@@ -1316,16 +1346,18 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     /** Every JSONL event moves the execution row, not just the first one. */
     public void setExecutionLabel(String label) {
-        if (executionRow.isRunning()) executionRow.setOperation(label);
+        if (executionRow.isRunning()) setGenerationProgress(label);
     }
 
     public void setEntries(List<ConsoleEntry> restored) {
         clearStreamingState();
+        telemetry.setResult(null);
+        decisionCard = null;
         entries.clear();
+        filePreviews.clear();
         blocks.clear();
         stream.removeAllViews();
         openTrace = null;
-        lastWrittenPath = "";
         for (ConsoleEntry entry : restored) renderEntry(entry, false);
         updateEmptyState();
         restoreEndOnLayout = !restored.isEmpty() && (!streamScroll.isLaidOut() || !streamScroll.isShown());
@@ -1385,9 +1417,14 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
      */
     public void addDecision(DecisionCardView.Decision decision, DecisionCardView.Listener owner) {
         dismissDecision();
+        signalDecision(decision.approvalId);
         openTrace = null;
         decisionCard = new DecisionCardView(
                 getContext(), style, decision, language, (approvalId, confirmed) -> {
+            if (confirmed) {
+                ConsoleEntry ownerEntry = FileResults.match(entries, decision.path);
+                if (ownerEntry != null) filePreviews.put(ownerEntry, decision);
+            }
             dismissDecision();
             owner.onDecision(approvalId, confirmed);
         });
@@ -1406,6 +1443,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             PlanDecisionCardView.Listener owner
     ) {
         dismissDecision();
+        signalDecision(decision.approvalId);
         openTrace = null;
         decisionCard = new PlanDecisionCardView(
                 getContext(), style, decision, language, (approvalId, confirmed) -> {
@@ -1426,7 +1464,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     public void dismissDecision() {
         if (decisionCard == null) return;
         stream.removeView(decisionCard);
-        blocks.remove(decisionCard);
+        // The non-interactive history entry survives; keep block and entry indices aligned.
+        int index = blocks.indexOf(decisionCard);
+        if (index >= 0) blocks.set(index, null);
         decisionCard = null;
     }
 
@@ -1469,24 +1509,35 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     /** Calls may finish out of order, including after a newer trace group has opened. */
     public boolean completeTrace(String operationId, String toolCallId, String verb,
                                  String detail, String error) {
+        return completeTrace(operationId, toolCallId, verb, detail, error, ConsoleEntry.Outcome.UNKNOWN, null);
+    }
+
+    public boolean completeTrace(String operationId, String toolCallId, String verb,
+            String detail, String error, ConsoleEntry.Outcome outcome, WebSources sources) {
         int index = ConsoleEntry.pendingTrace(entries, operationId, toolCallId, verb);
         if (index < 0 || detail == null || detail.isBlank()) return false;
-        updateTrace(index, detail, error);
+        updateTrace(index, detail, error, outcome, sources);
         return true;
     }
 
     public void finishPendingTraces(String operationId, String detail) {
         for (int i = 0; i < entries.size(); i++) {
-            if (entries.get(i).runningTrace(operationId)) updateTrace(i, detail, "");
+            if (entries.get(i).runningTrace(operationId)) updateTrace(i, detail, "", ConsoleEntry.Outcome.CANCELLED, null);
         }
     }
 
-    private void updateTrace(int index, String detail, String error) {
+    private void updateTrace(int index, String detail, String error, ConsoleEntry.Outcome outcome,
+                             WebSources sources) {
+        boolean follow = isNearStreamEnd();
         ConsoleEntry previous = entries.get(index);
-        ConsoleEntry updated = previous.withResult(detail, error);
+        ConsoleEntry updated = previous.withResult(detail, error, outcome, sources);
         entries.set(index, updated);
+        DecisionCardView.Decision preview = filePreviews.remove(previous);
+        if (preview != null && outcome == ConsoleEntry.Outcome.DONE) filePreviews.put(updated, preview);
         for (int i = stream.getChildCount() - 1; i >= 0; i--) {
             if (stream.getChildAt(i) instanceof TraceFeedView feed && feed.update(previous, updated)) {
+                if (follow) scrollToEnd();
+                else if (!updated.canCollapse()) showNewOutput();
                 break;
             }
         }
@@ -1500,15 +1551,11 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 attachBlock(openTrace, animate);
             }
             openTrace.add(entry);
-            if (WRITING_VERBS.contains(entry.verb.toLowerCase(Locale.ROOT))) {
-                lastWrittenPath = entry.text;
-            }
             block = openTrace;
         } else {
             openTrace = null;
             block = switch (entry.channel) {
                 case USER -> {
-                    lastWrittenPath = "";
                     // A new turn ends the dimming and retires stale recovery actions. Blocking
                     // setup failures stay actionable because they cannot coexist with a prompt.
                     for (int index = 0; index < stream.getChildCount(); index++) {
@@ -1560,7 +1607,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         if (!animate || !style.animationsEnabled()) return;
         block.setAlpha(0f);
         block.setTranslationY(style.dpf(10));
-        block.animate().alpha(1f).translationY(0f).setDuration(500).start();
+        block.animate().alpha(1f).translationY(0f).setDuration(200).start();
     }
 
     /**
@@ -1569,9 +1616,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
      */
     private void trimToCap() {
         while (entries.size() > 60) {
-            entries.remove(0);
+            filePreviews.remove(entries.remove(0));
             View dropped = blocks.remove(0);
-            if (!blocks.contains(dropped)) stream.removeView(dropped);
+            if (dropped != null && !blocks.contains(dropped)) stream.removeView(dropped);
             else if (dropped instanceof TraceFeedView feed) feed.removeFirstRow();
             if (streamingEntryIndex >= 0) streamingEntryIndex--;
         }
@@ -1805,6 +1852,18 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         scroller.setFadingEdgeLength(style.dp(24));
         scroller.addView(body);
         box.addView(scroller, matchWidth());
+        if (lineCount > 18) {
+            body.setMaxLines(12);
+            String show = t("Все строки · ", "All lines · ") + lineCount + "  ▾";
+            TextView toggle = style.inlineAction(show, p.accent, () -> {});
+            style.clickable(toggle, () -> {
+                boolean expand = body.getMaxLines() == 12;
+                body.setMaxLines(expand ? Integer.MAX_VALUE : 12);
+                toggle.setText(expand ? t("Свернуть код  ▴", "Collapse code  ▴") : show);
+                if (!expand) scroller.scrollTo(0, 0);
+            });
+            box.addView(toggle, matchWidth());
+        }
         return box;
     }
 
@@ -1816,6 +1875,24 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         LinearLayout rateWrap = new LinearLayout(getContext());
         rateWrap.setOrientation(LinearLayout.HORIZONTAL);
         rateWrap.setGravity(Gravity.CENTER_VERTICAL);
+        if (!entry.turnStats.isEmpty()) {
+            rateWrap.setOrientation(LinearLayout.VERTICAL);
+            rateWrap.setGravity(Gravity.CENTER_VERTICAL);
+            String model = dev.pideck.app.core.TurnStats.modelName(entry.turnStats);
+            TextView link = style.monoLabel((model.isBlank() ? t("Замеры", "Metrics") : shortModelLabel(model))
+                    + "  ›", p.accent);
+            link.setSingleLine(true);
+            link.setEllipsize(TextUtils.TruncateAt.END);
+            rateWrap.addView(link, matchWidth());
+            rateWrap.setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
+            style.clickable(rateWrap, () -> {
+                style.hapticTick(rateWrap);
+                telemetry.showTurn(entry.turnStats);
+            });
+            rateWrap.setContentDescription(t("Замеры запроса", "Turn metrics") + " · " + model
+                    + (entry.hasExactSpeed() ? " · " + GenerationSpeed.exact(entry.tokensPerSecond,
+                    entry.outputTokens).contentDescription(language.locale, language) : ""));
+        }
         if (entry.hasExactSpeed()) {
             GenerationSpeed speed = GenerationSpeed.exact(entry.tokensPerSecond, entry.outputTokens);
             TextView rate = style.caption(speed.label(language.locale, language));
@@ -1823,7 +1900,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             rate.setEllipsize(TextUtils.TruncateAt.END);
             rate.setContentDescription(speed.contentDescription(language.locale, language));
             rateWrap.addView(rate, wrap());
-        } else {
+        } else if (entry.turnStats.isEmpty()) {
             rateWrap.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
         actions.addView(rateWrap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1843,14 +1920,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 }));
         footer.addView(actions, matchWidth());
 
-        String written = lastWrittenPath;
-        if (!written.isEmpty()) {
-            LinearLayout fileRow = chipRow();
-            fileRow.addView(style.chip(
-                    t("Открыть файл", "Open file"),
-                    () -> listener.onOpenFile(written)
-            ), chipLp());
-            footer.addView(fileRow);
+        if (entry.channel == ConsoleEntry.Channel.AGENT) {
+            FileResults.attach(footer, style, language, entries, entry, listener::onOpenFile, filePreviews);
+            WebSourcesView.attach(footer, style, language, entries, entry);
         }
         return footer;
     }
@@ -2024,6 +2096,10 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     }
 
     public String finishStreaming(String terminalAnswer, GenerationSpeed exactSpeed) {
+        return finishStreaming(terminalAnswer, exactSpeed, "");
+    }
+
+    public String finishStreaming(String terminalAnswer, GenerationSpeed exactSpeed, String turnStats) {
         boolean follow = isNearStreamEnd();
         if (streamingRenderScheduled) {
             removeCallbacks(renderStreamingFrame);
@@ -2037,16 +2113,28 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                         "The task completed without a text response."
                 )
         );
-        if (streamingMessage == null) {
-            addEntry(completedAnswer(value, System.currentTimeMillis(), exactSpeed));
+        // Some models send a short introduction before calling tools. Put the final answer
+        // after those receipts so a restored transcript has the same associations as the live UI.
+        if (streamingMessage != null && streamingEntryIndex != entries.size() - 1) {
+            long time = streamingEntryTime;
+            discardStreaming();
+            addEntry(completedAnswer(value, time, exactSpeed, turnStats));
+        } else if (streamingMessage == null) {
+            addEntry(completedAnswer(value, System.currentTimeMillis(), exactSpeed, turnStats));
         } else {
             // Markdown is parsed once here, never per streamed token.
             streamingAnswer.removeView(streamingMessage);
             streamingAnswer.addView(renderedAnswer(value), 0, matchWidth());
-            ConsoleEntry completed = completedAnswer(value, streamingEntryTime, exactSpeed);
-            streamingAnswer.addView(answerFooter(completed), chipsLp());
+            ConsoleEntry completed = completedAnswer(value, streamingEntryTime, exactSpeed, turnStats);
             if (streamingEntryIndex >= 0 && streamingEntryIndex < entries.size()) {
                 entries.set(streamingEntryIndex, completed);
+            }
+            View footer = answerFooter(completed);
+            streamingAnswer.addView(footer, chipsLp());
+            if (style.animationsEnabled() && follow) {
+                footer.setAlpha(0.2f);
+                footer.setTranslationY(-style.dpf(6));
+                footer.animate().alpha(1f).translationY(0f).setDuration(200).start();
             }
         }
         pendingTurnPrompt = null;
@@ -2056,23 +2144,11 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         return value;
     }
 
-    private ConsoleEntry completedAnswer(
-            String value,
-            long time,
-            GenerationSpeed exactSpeed
-    ) {
-        if (exactSpeed == null || exactSpeed.estimated) {
-            return new ConsoleEntry(ConsoleEntry.Channel.AGENT, value, time);
-        }
-        return new ConsoleEntry(
-                ConsoleEntry.Channel.AGENT,
-                value,
-                time,
-                "",
-                "",
-                exactSpeed.tokensPerSecond,
-                exactSpeed.outputTokens
-        );
+    private ConsoleEntry completedAnswer(String value, long time, GenerationSpeed speed, String stats) {
+        boolean exact = speed != null && !speed.estimated;
+        return new ConsoleEntry(ConsoleEntry.Channel.AGENT, value, time, "", "",
+                exact ? speed.tokensPerSecond : Double.NaN, exact ? speed.outputTokens : -1L,
+                "", "", "", ConsoleEntry.Outcome.UNKNOWN, null, stats);
     }
 
     /** Keeps a truncated attempt visible without treating it as a completed answer. */
@@ -2117,11 +2193,13 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     }
 
     public void clearEntries() {
+        telemetry.setResult(null);
+        decisionCard = null;
         entries.clear();
+        filePreviews.clear();
         blocks.clear();
         stream.removeAllViews();
         openTrace = null;
-        lastWrittenPath = "";
         clearStreamingState();
         updateEmptyState();
     }
@@ -2199,6 +2277,27 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
 
     private String[][] scenarios() {
         return language == UiLanguage.ENGLISH ? SCENARIOS_EN : SCENARIOS_RU;
+    }
+
+    /** Resolve the target after layout, when a restored approval may already have expired. */
+    public void focusCurrentEvent() {
+        hideNewOutput();
+        streamScroll.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                streamScroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                if (activeTab() != TabBarView.TAB_CONSOLE || isConsentVisible()) return true;
+                restoreEndOnLayout = false;
+                streamScroll.removeCallbacks(scrollToEndFrame);
+                scrollScheduled = false;
+                if (decisionCard != null && decisionCard.getParent() == stream) {
+                    streamScroll.scrollTo(0, Math.max(0, stream.getTop() + decisionCard.getTop() - style.dp(8)));
+                } else {
+                    scrollToEndFrame.run();
+                }
+                return true;
+            }
+        });
+        streamScroll.invalidate();
     }
 
     private void scrollToEnd() {

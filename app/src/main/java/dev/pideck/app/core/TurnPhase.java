@@ -7,7 +7,7 @@ package dev.pideck.app.core;
  */
 public enum TurnPhase {
     PREPARING("Готовлю контекст", "Preparing context", false),
-    THINKING("Модель думает", "Model is thinking", true),
+    THINKING("Жду первый фрагмент", "Waiting for first output", true),
     WRITING("Печатает ответ", "Writing answer", true),
     /** A tool call; the call itself (verb and argument) is the label. */
     TOOL("", "", false),

@@ -35,6 +35,8 @@ public final class RuntimeTelemetry {
     private boolean coreRunning;
     private final SpeedTracker speed = new SpeedTracker();
     private boolean scheduled;
+    private TurnStats.Recorder turn;
+    private TurnStats lastTurn;
     private long batterySampleMs;
     private double batteryCelsius = Double.NaN;
     private final Runnable tick = new Runnable() {
@@ -44,7 +46,8 @@ public final class RuntimeTelemetry {
                 return;
             }
             Sample sample = readSample();
-            if (history.size() == 61) history.removeFirst();
+            if (turn != null) turn.sample(sample);
+            if (history.size() == TurnStats.MAX_POINTS) history.removeFirst();
             history.addLast(sample);
             for (Listener listener : List.copyOf(listeners)) listener.onSample(sample);
             if (coreRunning || !listeners.isEmpty()) handler.postDelayed(this, 2_000L);
@@ -67,6 +70,29 @@ public final class RuntimeTelemetry {
     }
 
     public List<Sample> history() { return List.copyOf(history); }
+
+    public void beginTurn(String operationId, String model, TurnClock clock) {
+        lastTurn = null;
+        turn = new TurnStats.Recorder(operationId, model, clock);
+    }
+
+    public void toolEvent(String operationId, String callId, boolean started) {
+        if (turn != null && turn.operation.equals(operationId)) {
+            turn.tool(callId, started, SystemClock.uptimeMillis());
+        }
+    }
+
+    /** The snapshot never crosses task boundaries, including delayed completions and replays. */
+    public String finishTurn(String operationId, GenerationSpeed result) {
+        if (turn == null || !turn.operation.equals(operationId)) return "";
+        lastTurn = turn.snapshot(SystemClock.uptimeMillis(), result);
+        turn = null;
+        return lastTurn == null ? "" : lastTurn.encode();
+    }
+
+    public TurnStats currentTurn() {
+        return turn == null ? lastTurn : turn.snapshot(SystemClock.uptimeMillis(), null);
+    }
 
     public void setCoreRunning(boolean running) {
         coreRunning = running;

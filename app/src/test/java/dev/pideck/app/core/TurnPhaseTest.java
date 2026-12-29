@@ -7,8 +7,8 @@ import org.junit.Test;
 public class TurnPhaseTest {
     @Test
     public void namedPhasesReadTheSameInTheRowAndTheTicker() {
-        assertEquals("Модель думает", TurnPhase.THINKING.label(UiLanguage.RUSSIAN, null));
-        assertEquals("Model is thinking…", TurnPhase.THINKING.progressLabel(UiLanguage.ENGLISH, null));
+        assertEquals("Жду первый фрагмент", TurnPhase.THINKING.label(UiLanguage.RUSSIAN, null));
+        assertEquals("Waiting for first output…", TurnPhase.THINKING.progressLabel(UiLanguage.ENGLISH, null));
         assertEquals("Preparing context", TurnPhase.PREPARING.progressLabel(UiLanguage.ENGLISH, null));
         assertEquals("Сжимаю историю…", TurnPhase.COMPACTING.progressLabel(UiLanguage.RUSSIAN, ""));
         assertEquals("Answer rejected", TurnPhase.REJECTED.progressLabel(UiLanguage.ENGLISH, null));

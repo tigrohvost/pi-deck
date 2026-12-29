@@ -16,6 +16,7 @@ public final class ConsoleEntryTest {
         ConsoleEntry previous = ConsoleEntry.startTrace("prior", "two", "read", "file.txt");
         List<ConsoleEntry> entries = List.of(previous, first, second);
         assertEquals(2, ConsoleEntry.pendingTrace(entries, "turn", "two", "read"));
+        assertEquals(-1, ConsoleEntry.pendingTrace(entries, "turn", "two", "write"));
         assertEquals(-1, ConsoleEntry.pendingTrace(entries, "turn", "", "read"));
         ConsoleEntry done = second.withResult("done", "");
         assertFalse(done.runningTrace("turn"));

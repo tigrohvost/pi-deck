@@ -162,7 +162,7 @@ public final class RuntimeAssetBundle {
         // Length-prefixed bytes preserve every shipped asset exactly (no text transcoding).
         String encoded = encodeBase85(gzipAssets(packAssets(contents)));
         script.append("python -c ").append(shellQuote("""
-                import base64,gzip,os,pathlib,struct,subprocess,sys
+                import base64,gzip,os,pathlib,re,struct,subprocess,sys
                 raw=gzip.decompress(base64.b85decode(b''.join(sys.stdin.buffer.read().split())))
                 count,raw=raw[0],raw[1:]
                 substitutions=[]
@@ -172,6 +172,7 @@ public final class RuntimeAssetBundle {
                     raw=raw[2+size:]
                 for marker,text in reversed(substitutions):
                     raw=raw.replace(marker,text)
+                raw=re.sub(rb'\\xff(.)',lambda m:bytes([m[1][0]|128]),raw,flags=re.S)
                 root=pathlib.Path(sys.argv[1]).resolve()
                 offset=0
                 assets=[]
@@ -296,23 +297,42 @@ public final class RuntimeAssetBundle {
         return out.toString();
     }
 
-    // Use bytes absent from the whole framed bundle to shorten frequent source tokens.
-    // The decoding table travels with the payload. Binary data may leave zero free bytes.
+    // Most bytes are ASCII source. Escape every high byte as FF + its low seven bits
+    // before substitution, reserving 80..FE for common tokens regardless of the Unicode
+    // or binary content of the assets. Restore escapes only after expanding the table.
     private static final String[] SOURCE_TOKENS = {
             "    ", " = ", "const ", "return ", "string", "self.", "undefined", "message",
             "if (", "function ", "operation_id", "payload", "context", "error", "PIDECK_",
-            " || ", " && ", "import ", "value", "process", "not ", "for ", "from ", "None",
+            " || ", " && ", "import ", "value", "process", ", ", ": ", "not ", "for ", "from ", "None",
             " => ", "await ", "async ", "command", "operationId", "\n\t",
             "\t\t", " === ", " !== ", " == ", " != ", " is ", " in ", " and ", " or ",
             "path", "request", "result", "session", "tool", "model", "text", "test", "data",
             "target", "config", "name", "output", "input", "file", "status", "response",
-            "operation", "length", "true", "false", "type"
+            "operation", "length", "true", "false", "type", "the", "str", "get", "PiDeckError",
+            "raise", "dict", "def ", "event", "content", "candidate", "True", "line", "try",
+            "new ", "item", "state", "let ", "else", "Any", "cwd", "read", "isinstance",
+            "number", "lines", "int", "False", "null", "except", "signal", "index", "runtime",
+            "child", "json", "port", "match", "replace", "export ", "only", "join", "source",
+            "edit", "entry", "raw", "continue", "slice", "server", "tools", "unknown", "len",
+            "trim", "mode", "session_id", "agent", "BASE", "key", "throw", "pending", "metadata",
+            "Error", "push", "bridge", "call", "with ", "includes", "snapshot", "items", "size",
+            "prompt", "profile", "pideck", "phase", "reason", "code", "append", "typeof ",
+            "start", "sha256", "root", "messages", "part", "map", "args", "params", "action",
+            "default", "detail", "directory", "stream", "warning", "cancel"
     };
 
-    private static byte[] gzipAssets(byte[] packed) {
+    private static byte[] gzipAssets(byte[] source) {
+        int escaped = 0;
+        for (byte value : source) if (value < 0) escaped++;
+        byte[] packed = new byte[source.length + escaped];
         boolean[] used = new boolean[256];
-        for (byte value : packed) used[value & 0xff] = true;
-        int marker = 255, count = 0, length = packed.length;
+        int length = 0;
+        for (byte value : source) {
+            if (value < 0) packed[length++] = (byte) 0xff;
+            packed[length++] = (byte) (value & 0x7f);
+            used[value & 0x7f] = true;
+        }
+        int marker = 254, count = 0;
         ByteArrayOutputStream table = new ByteArrayOutputStream();
         for (String text : SOURCE_TOKENS) {
             while (marker > 0 && used[marker]) marker--;

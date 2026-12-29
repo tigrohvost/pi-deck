@@ -1,6 +1,7 @@
 package dev.pideck.app.core;
 
 import dev.pideck.app.ui.ConsoleEntry;
+import dev.pideck.app.ui.WebSources;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -169,7 +170,10 @@ public final class TranscriptStore implements AutoCloseable {
                     item.optLong("outputTokens", -1L),
                     item.optString("traceOperationId", ""),
                     item.optString("toolCallId", ""),
-                    item.optString("toolError", "")
+                    item.optString("toolError", ""),
+                    ConsoleEntry.Outcome.parse(item.optString("outcome", "")),
+                    WebSources.parse(item.optJSONObject("webSources")),
+                    item.optString("turnStats", "")
             ));
         }
         return result;
@@ -199,6 +203,9 @@ public final class TranscriptStore implements AutoCloseable {
                 if (!entry.toolError.isEmpty()) {
                     item.put("toolError", DeckPreferences.truncateUtf8(entry.toolError, 1024));
                 }
+                if (entry.outcome != ConsoleEntry.Outcome.UNKNOWN) item.put("outcome", entry.outcome.name());
+                if (entry.webSources != null) item.put("webSources", entry.webSources.toJson());
+                if (!entry.turnStats.isBlank()) item.put("turnStats", entry.turnStats);
                 if (entry.hasExactSpeed()) {
                     item.put("tokensPerSecond", entry.tokensPerSecond);
                     item.put("outputTokens", entry.outputTokens);

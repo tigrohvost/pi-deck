@@ -92,7 +92,7 @@ public class RuntimeScriptsTest {
         String ready = """
                 PIDECK_LINK_OK
                 {"schemaVersion":1,"ok":true,"state":"READY","layoutReady":true,
-                 "runtimeContractVersion":65,
+                 "runtimeContractVersion":66,
                  "versionsCompatible":true,"piVersion":"1.12.0","nodeVersion":"v24.4.1",
                  "pythonVersion":"3.13","llamaVersion":"b13159"}
                 """.replace("\n ", "");
@@ -110,10 +110,10 @@ public class RuntimeScriptsTest {
                 ready.replace("\"state\":\"READY\"", "\"state\":\"NOT_READY\"")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":65", "\"runtimeContractVersion\":57")
+                ready.replace("\"runtimeContractVersion\":66", "\"runtimeContractVersion\":57")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":65,", "")
+                ready.replace("\"runtimeContractVersion\":66,", "")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
                 "noise {\"schemaVersion\":1,\"ok\":true,\"state\":\"READY\"}"
@@ -237,10 +237,9 @@ public class RuntimeScriptsTest {
 
         String script = RuntimeAssetBundle.buildFromContents(contents, true);
         assertTrue(script.contains("gzip.decompress"));
-        assertTrue(
-                script.getBytes(StandardCharsets.UTF_8).length
-                        < RuntimeAssetBundle.MAX_INSTALL_SCRIPT_BYTES
-        );
+        int size = script.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue("Installer has less than 1 KiB of headroom at " + size + " bytes",
+                size <= RuntimeAssetBundle.MAX_INSTALL_SCRIPT_BYTES - 1024);
         assertBashSyntax(script);
         assertAssetRoundTrip(contents, script);
     }
@@ -255,7 +254,7 @@ public class RuntimeScriptsTest {
     }
 
     @Test
-    public void installerFallsBackToLiteralBytesWhenEveryMarkerIsUsed() throws Exception {
+    public void installerEscapesEveryHighByteIncludingNewlineAndEscapeMarker() throws Exception {
         byte[] allBytes = new byte[256];
         for (int i = 0; i < allBytes.length; i++) allBytes[i] = (byte) i;
         Map<String, byte[]> contents = Map.of(

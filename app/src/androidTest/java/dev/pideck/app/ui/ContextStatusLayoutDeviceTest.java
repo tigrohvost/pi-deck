@@ -18,6 +18,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import dev.pideck.app.core.SessionContextUsage;
@@ -26,7 +27,7 @@ import dev.pideck.app.core.UiLanguage;
 /** Physical-device regression coverage for the narrow in-progress metrics row. */
 @RunWith(AndroidJUnit4.class)
 public final class ContextStatusLayoutDeviceTest {
-    private static final String COMPACT_CONTEXT = "CTX ≈10% · 986/10240";
+
 
     @Test
     public void inProgressContextStaysCompleteAndOnOneLineAtLargestTextScale()
@@ -43,6 +44,37 @@ public final class ContextStatusLayoutDeviceTest {
 
         assertLanguageFits(instrumentation, context, usage, UiLanguage.ENGLISH);
         assertLanguageFits(instrumentation, context, usage, UiLanguage.RUSSIAN);
+    }
+
+    @Test
+    public void highContextAndDistinctModelFitNarrowConsole() throws Exception {
+        SessionContextUsage high = SessionContextUsage.parse(
+                new JSONObject().put("tokens", 8500).put("contextWindow", 10000), 10000);
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context context = instrumentation.getTargetContext();
+        instrumentation.runOnMainSync(() -> {
+            for (UiLanguage lang : UiLanguage.values()) {
+                DeckView deck = new DeckView(context, noOpListener(), Palette.nord(),
+                        DeckStyle.TEXT_SCALES[DeckStyle.TEXT_SCALES.length - 1], lang);
+                deck.setModelPicker(() -> {});
+                deck.setModelLabel("Qwen3.5 0.8B", "Agent");
+                deck.setCoreStatus(DeckView.CoreStatus.READY, "");
+                deck.setContextUsage(high, true, false);
+                float density = context.getResources().getDisplayMetrics().density;
+                int width = Math.round(320 * density), height = Math.round(700 * density);
+                deck.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+                deck.layout(0, 0, width, height);
+                for (String label : List.of("Qwen 0.8B ▾", lang.pick("Окно 85%", "Window 85%"))) {
+                    TextView text = findText(deck, label);
+                    assertNotNull(label, text);
+                    assertTrue(label, text.getWidth() > 0);
+                    assertEquals(label, 0, text.getLayout().getEllipsisCount(0));
+                }
+                deck.setContextUsage(null, false, false);
+                assertTrue(!findText(deck, lang.pick("Окно —", "Window —")).isClickable());
+            }
+        });
     }
 
     private static void assertLanguageFits(
@@ -62,6 +94,9 @@ public final class ContextStatusLayoutDeviceTest {
                     language
             );
             deck.setContextUsage(usage, false, false);
+            deck.setModelLabel("Qwen4 35B-A3B","Agent");
+            deck.setModelPicker(() -> {});
+            deck.setBusy(true, "Prepare");
             deck.setCoreStatus(DeckView.CoreStatus.BUSY, "");
             String progress = language == UiLanguage.ENGLISH
                     ? "Task in progress… · 00:59"
@@ -77,8 +112,8 @@ public final class ContextStatusLayoutDeviceTest {
             );
             deck.layout(0, 0, width, height);
 
-            contextMetric.set(findText(deck, COMPACT_CONTEXT));
-            progressMetric.set(findText(deck, language.pick("Работаю", "Working")));
+            contextMetric.set(findText(deck, language.pick("Окно ", "Window ") + "≈10% · 986/10240"));
+            progressMetric.set(findText(deck, "Qwen4 ▾"));
         });
 
         TextView contextView = contextMetric.get();

@@ -951,6 +951,75 @@ def _is_short_required_answer_fragment(message: Any, value: str) -> bool:
     return unsegmented_letters < 4
 
 
+def _web_sources(details: Any) -> dict[str, Any] | None:
+    """Small receipt from the managed tool's metadata, independent of the truncated preview."""
+    if not isinstance(details, dict) or details.get("mode") not in ("query", "url"):
+        return None
+    selected = details.get("sources")
+    more = details.get("otherSources", [])
+    excerpts = details.get("excerpts", [])
+    if not (isinstance(selected, list) and 1 <= len(selected) <= 2
+            and isinstance(more, list) and len(selected) + len(more) <= 5
+            and isinstance(excerpts, list)):
+        return None
+    direct = details["mode"] == "url"
+    if direct:
+        if (len(selected) != 1 or more or type(details.get("characters")) is not int
+                or details["characters"] <= 0):
+            return None
+        read_urls = []
+        found = expected = 1
+    else:
+        found = details.get("resultCount")
+        expected = details.get("expectedCount", len(selected))
+        read_urls = details.get("readUrls")
+        if not (type(found) is int and len(selected) + len(more) <= found <= 5
+                and type(expected) is int and len(selected) <= expected <= 2
+                and isinstance(read_urls, list) and len(read_urls) <= len(selected)
+                and all(isinstance(url, str) for url in read_urls)
+                and details.get("attemptedCount") == len(selected)
+                and details.get("readCount") == len(read_urls)):
+            return None
+
+    def label(raw: Any, limit: int) -> str:
+        if not isinstance(raw, str):
+            return ""
+        clean = "".join(" " if unicodedata.category(c).startswith("C") else c
+                        for c in raw[:limit])
+        return " ".join(clean.split())
+
+    pages = []
+    seen = set()
+    for index, item in enumerate(selected + more):
+        url = item.get("url") if isinstance(item, dict) else None
+        if not isinstance(url, str) or not url or len(url) > 2000:
+            return None
+        # Never persist credentials, fragment tokens or signed links in the Android transcript.
+        target = url.split("#", 1)[0]
+        try:
+            uri = urlparse(target)
+            invalid = (uri.scheme not in ("http", "https") or not uri.hostname
+                       or uri.username is not None or uri.port == 0 or "\\" in target
+                       or any(c.isspace() or unicodedata.category(c).startswith("C") for c in target)
+                       or any(re.search(r"(?:token|signature|secret|password|api[_-]?key|^sig$)", k, re.I)
+                              for k in parse_qs(uri.query, keep_blank_values=True)))
+        except ValueError:
+            return None
+        if invalid or target in seen:
+            return None
+        seen.add(target)
+        read = direct or (index < len(selected) and url in read_urls)
+        excerpt = label(excerpts[index], 320) if read and index < len(excerpts) else ""
+        pages.append({"url": target, "title": label(item.get("title"), 160),
+                      "read": read, "excerpt": excerpt})
+    count = sum(page["read"] for page in pages)
+    if not direct and count != len(read_urls):
+        return None
+    return {"sources": pages, "readCount": count, "attemptedCount": len(selected),
+            "resultCount": found, "expectedCount": expected, "cached": details.get("cached") is True,
+            "partial": count < expected or details.get("partial") is True}
+
+
 def required_live_tools(value: str) -> frozenset[str]:
     """Recognizes explicit current-data requests without treating all questions as web work."""
     candidate = " ".join(value.casefold().split())
@@ -2314,6 +2383,8 @@ class PiDeckBridge:
                     status = re.search(r"HTTP [1-5][0-9]{2}\b", bounded_text(result, 512))
                     if status:
                         self.web_status = " (" + status[0] + ")"
+                sources = (_web_sources(details) if tool_name == "web_research"
+                           and value.get("isError") is not True else None)
                 self.journal.append(
                     "TOOL_CALL_COMPLETED",
                     operation_id,
@@ -2321,8 +2392,9 @@ class PiDeckBridge:
                     {
                         "toolName": value.get("toolName"),
                         "toolCallId": value.get("toolCallId"),
-                        "isError": value.get("isError") is True,
+                        **({"isError": value["isError"]} if isinstance(value.get("isError"), bool) else {}),
                         "resultPreview": bounded_text(value.get("result", ""), 16 * 1024),
+                        **({"webSources": sources} if sources else {}),
                         **({"verificationStatus": verification_status} if verification_status else {}),
                         **({"testReceipt": receipt} if tool_name == "run_tests" else {}),
                     },
@@ -2980,12 +3052,14 @@ class PiDeckBridge:
         visible = kind == "text_delta"
         if not visible:
             self._hidden_chars += len(delta)
+            self._tool_args = kind == "toolcall_delta"
         # Only cumulative counts cross the bridge. Flush the tail before visible text.
         if self._hidden_chars > self._reported_chars and (visible or now >= self._next_report):
             self._reported_chars = self._hidden_chars
             self._next_report = now + 0.5
             self.journal.append("DIAGNOSTIC", self.active_operation_id, self.session_id, {
                 "hiddenChars": self._hidden_chars,
+                **({"toolArgs": True} if self._tool_args else {}),
                 "decodeDurationMs": round(1000 * (now - self._message_output_started_monotonic)),
             })
 

@@ -185,4 +185,21 @@ public class TranscriptStoreTest {
         assertTrue(new TranscriptStore(file, () -> "unused").load().isEmpty());
         assertFalse(file.exists());
     }
+
+    @Test public void historyKeepsModelAndConfirmedToolOutcomeWithoutUpgradingLegacyEntries() throws Exception {
+        ConsoleEntry done = ConsoleEntry.startTrace("op", "call", "edit", "a.txt")
+                .withResult("done", "", ConsoleEntry.Outcome.DONE, null);
+        String stats = "{\"v\":1,\"model\":\"LFM3\"}";
+        ConsoleEntry answer = new ConsoleEntry(ConsoleEntry.Channel.AGENT, "Result", 42, "", "",
+                20.0, 321, "", "", "", ConsoleEntry.Outcome.UNKNOWN, null, stats);
+        List<ConsoleEntry> entries = TranscriptStore.decode(TranscriptStore.encode(List.of(done, answer)));
+        assertEquals(ConsoleEntry.Outcome.DONE, entries.get(0).outcome);
+        assertEquals(stats, entries.get(1).turnStats);
+        assertEquals("LFM3", TurnStats.modelName(entries.get(1).turnStats));
+        assertEquals(321, entries.get(1).outputTokens);
+        List<ConsoleEntry> legacy = TranscriptStore.decode(
+                "[{\"channel\":\"TOOL\",\"verb\":\"write\",\"text\":\"a\",\"detail\":\"done\"}]");
+        assertEquals(ConsoleEntry.Outcome.UNKNOWN, legacy.get(0).outcome);
+        assertEquals("", legacy.get(0).turnStats);
+    }
 }

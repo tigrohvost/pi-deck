@@ -23,7 +23,7 @@ import dev.pideck.app.core.UiLanguage;
 /** Tool summaries and expandable original arguments, in execution order. */
 @SuppressLint("ViewConstructor")
 public final class TraceFeedView extends LinearLayout {
-    private static final int ALWAYS_LEADING = 3;
+    private static final int COLLAPSE_FROM = 3;
     private final DeckStyle style;
     private final UiLanguage language;
     private final List<ToolRow> rows = new ArrayList<>();
@@ -42,6 +42,9 @@ public final class TraceFeedView extends LinearLayout {
             expanded = !expanded;
             applyCollapse();
         });
+        expander.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        addView(expander, fullWidth());
+        expander.setVisibility(GONE);
     }
 
     private static String target(String argument) {
@@ -114,12 +117,20 @@ public final class TraceFeedView extends LinearLayout {
         if (rows.isEmpty() || detail == null || detail.isBlank()) return;
         ToolRow row = rows.get(rows.size() - 1);
         row.setResult(row.entry.withResult(detail, ""));
+        applyCollapse();
     }
 
     boolean update(ConsoleEntry before, ConsoleEntry after) {
         for (ToolRow row : rows) {
             if (row.entry == before) {
                 row.setResult(after);
+                applyCollapse();
+                if (style.animationsEnabled() && row.isShown()) {
+                    row.animate().cancel();
+                    row.setTranslationY(style.dpf(4));
+                    row.setAlpha(0.5f);
+                    row.animate().alpha(1f).translationY(0f).setDuration(180).start();
+                }
                 return true;
             }
         }
@@ -148,6 +159,15 @@ public final class TraceFeedView extends LinearLayout {
         private final String description;
 
         private ConsoleEntry entry;
+        private boolean retried;
+
+        void markRetried(boolean value) {
+            if (retried == value) return;
+            retried = value;
+            state.setText(value ? language.pick("Повтор удался", "Retry passed") : entry.detail);
+            state.setTextColor(value ? style.palette.ok : style.palette.errorText);
+            updateDescription();
+        }
 
         ToolRow(Context context, ConsoleEntry entry) {
             super(context);
@@ -243,6 +263,9 @@ public final class TraceFeedView extends LinearLayout {
             } else if (lower.matches(".*(error|fail|denied|blocked|ошиб|сбой|отказ|упали|timed out|истекло).*")) {
                 color = style.palette.errorText;
             }
+            if (entry.outcome == ConsoleEntry.Outcome.FAILED) color = style.palette.errorText;
+            else if (entry.outcome == ConsoleEntry.Outcome.DONE) color = style.palette.ok;
+            else if (entry.outcome != ConsoleEntry.Outcome.UNKNOWN) color = style.palette.warn;
             if (!entry.toolError.isBlank()) {
                 TextView error = style.bodySecondary(entry.toolError);
                 error.setTextColor(style.palette.errorText);
@@ -262,15 +285,40 @@ public final class TraceFeedView extends LinearLayout {
         }
     }
 
+    /** Keep actionable and uncertain rows in sight even when callbacks finish out of order. */
     private void applyCollapse() {
-        removeView(expander);
-        int hidden = rows.size() - ALWAYS_LEADING - 1;
-        for (int i = 0; i < rows.size(); i++) {
-            rows.get(i).setVisibility(expanded || i < ALWAYS_LEADING || i == rows.size() - 1 ? VISIBLE : GONE);
+        int done = 0, failed = 0, pending = 0;
+        // A later success must involve the same operation, verb and full target. The
+        // original error stays visible and its details remain accessible after a retry.
+        java.util.Set<List<String>> succeeded = new java.util.HashSet<>();
+        for (int i = rows.size() - 1; i >= 0; i--) {
+            ToolRow row = rows.get(i);
+            ConsoleEntry item = row.entry;
+            if (!item.traceOperationId.isBlank() && !item.text.isBlank() && !item.text.endsWith("…")
+                    && (FileResults.isFileAction(item.verb) || item.verb.equals("read")
+                    || item.verb.equals("run_tests"))) {
+                List<String> target = List.of(item.traceOperationId, item.verb, item.text);
+                if (item.outcome == ConsoleEntry.Outcome.FAILED) row.markRetried(succeeded.contains(target));
+                if (item.outcome == ConsoleEntry.Outcome.DONE && item.canCollapse()) succeeded.add(target);
+            }
+            boolean success = item.canCollapse();
+            if (success) done++;
+            else if (item.detail.isEmpty()) pending++;
+            else if (!row.retried && (item.outcome == ConsoleEntry.Outcome.FAILED
+                    || !item.toolError.isEmpty())) failed++;
+            row.setVisibility(expanded || !success || rows.size() < COLLAPSE_FROM ? VISIBLE : GONE);
         }
-        if (hidden <= 0) return;
-        expander.setText(expanded ? language.pick("Свернуть список", "Collapse list")
-                : language.pick("Показать ещё ", "Show more · ") + hidden);
-        addView(expander, expanded ? getChildCount() : ALWAYS_LEADING, fullWidth());
+        if (rows.size() < COLLAPSE_FROM || done == 0) {
+            expander.setVisibility(GONE);
+            return;
+        }
+        String label = language.pick("Готово ", "Done ") + done + "/" + rows.size();
+        if (failed > 0) label += language.pick(" · ошибок ", " · errors ") + failed;
+        if (pending > 0) label += language.pick(" · в работе ", " · running ") + pending;
+        expander.setText(label + (expanded ? "  ▴" : "  ▾"));
+        expander.setContentDescription(label + (expanded
+                ? language.pick(". Свернуть действия", ". Collapse actions")
+                : language.pick(". Все действия", ". All actions")));
+        expander.setVisibility(VISIBLE);
     }
 }

@@ -27,6 +27,7 @@ import java.util.Locale;
 import dev.pideck.app.R;
 import dev.pideck.app.core.AgentMode;
 import dev.pideck.app.core.IdleShutdown;
+import dev.pideck.app.core.ModelLifecycle;
 import dev.pideck.app.core.TarkhFiles;
 import dev.pideck.app.core.UiLanguage;
 
@@ -56,6 +57,9 @@ public final class CoreRootView extends ScrollView {
         public final String secondaryLabel;
         public final Runnable secondary;
         public final Runnable details;
+        public final ModelLifecycle.Stage stage;
+        public final String measurement;
+        public final boolean deleteSource;
 
         public ModelRow(
                 String title,
@@ -73,7 +77,8 @@ public final class CoreRootView extends ScrollView {
         ) {
             this(
                     title, meta, state, stateColor, selected, false, available,
-                    progressPercent, actionLabel, action, secondaryLabel, secondary, details
+                    progressPercent, actionLabel, action, secondaryLabel, secondary, details,
+                    ModelLifecycle.Stage.MISSING, "", false
             );
         }
 
@@ -90,8 +95,14 @@ public final class CoreRootView extends ScrollView {
                 Runnable action,
                 String secondaryLabel,
                 Runnable secondary,
-                Runnable details
+                Runnable details,
+                ModelLifecycle.Stage stage,
+                String measurement,
+                boolean deleteSource
         ) {
+            this.deleteSource = deleteSource;
+            this.stage = stage;
+            this.measurement = measurement;
             this.title = title;
             this.meta = meta;
             this.state = state;
@@ -139,6 +150,7 @@ public final class CoreRootView extends ScrollView {
     /** Everything the core screen needs for one render pass. */
     public static final class State {
         public final List<ModelRow> models = new ArrayList<>();
+        public boolean revealCatalog;
         public final List<InfoRow> info = new ArrayList<>();
         public final List<ActionRow> maintenance = new ArrayList<>();
         public String schemeId = Palette.SCHEME_NORD;
@@ -245,7 +257,7 @@ public final class CoreRootView extends ScrollView {
     public void render(State state) {
         current = state;
         String signature = signature(state);
-        if (signature.equals(lastSignature)) return;
+        if (!state.revealCatalog && signature.equals(lastSignature)) return;
         lastSignature = signature;
 
         ModelRow selected = null;
@@ -259,6 +271,10 @@ public final class CoreRootView extends ScrollView {
         selectedTitle = nextTitle;
         if (switched) open.remove("models");
         if ((!initialized || switched) && (selected == null || !selected.available)) open.add("models");
+        if (state.revealCatalog) {
+            open.add("models");
+            scrollTo(0, 0);
+        }
         initialized = true;
 
         column.removeAllViews();
@@ -281,9 +297,21 @@ public final class CoreRootView extends ScrollView {
             String label = selected == null ? t("Выберите модель", "Choose a model")
                     : t("Другие модели", "Other models") + " (" + others.size() + ")";
             disclosure(modelCard, "models", label, alerts.toString(), list -> {
-                for (ModelRow row : others) {
-                    if (list.getChildCount() > 0) list.addView(hairline(), hairlineLp());
-                    list.addView(modelRow(row, null), matchWidth());
+                for (ModelGroup group : ModelGroup.values()) {
+                    boolean first = true;
+                    for (ModelRow row : others) {
+                        if (group != ModelGroup.of(row.stage)) continue;
+                        if (first) {
+                            TextView section = style.monoLabel(group.label(language), style.palette.accent);
+                            heading(section);
+                            section.setPadding(0, style.dp(12), 0, style.dp(2));
+                            list.addView(section, matchWidth());
+                            first = false;
+                        } else {
+                            list.addView(hairline(), hairlineLp());
+                        }
+                        list.addView(compactModel(row), matchWidth());
+                    }
                 }
             });
         }
@@ -535,7 +563,8 @@ public final class CoreRootView extends ScrollView {
         for (ModelRow row : state.models) {
             value.append('|').append(row.title).append('|').append(row.meta)
                     .append('|').append(row.state).append('|').append(row.selected)
-                    .append('|').append(row.recommended)
+                    .append('|').append(row.recommended).append('|').append(row.stage)
+                    .append('|').append(row.measurement).append('|').append(row.deleteSource)
                     .append('|').append(row.available).append('|').append(row.progressPercent)
                     .append('|').append(row.stateColor)
                     .append('|').append(row.actionLabel).append('|').append(row.action != null)
@@ -679,6 +708,69 @@ public final class CoreRootView extends ScrollView {
         card.addView(block, matchWidth());
     }
 
+    private enum ModelGroup {
+        READY, PREPARING, CATALOG;
+
+        static ModelGroup of(ModelLifecycle.Stage stage) {
+            return switch (stage) {
+                case INSTALLED, ACTIVE -> READY;
+                case DOWNLOADING, VERIFYING, INSTALLING, INCOMING, VERIFIED -> PREPARING;
+                default -> CATALOG;
+            };
+        }
+
+        String label(UiLanguage language) {
+            return switch (this) {
+                case READY -> language.pick("На телефоне", "On this phone");
+                case PREPARING -> language.pick("Подготовка", "Setup");
+                case CATALOG -> language.pick("Каталог", "Catalog");
+            };
+        }
+    }
+
+    /** A row never starts a download, cancels it, or deletes its source on the first tap. */
+    private View compactModel(ModelRow model) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(style.dp(56));
+        row.setPadding(0, style.dp(10), 0, style.dp(10));
+        LinearLayout copy = vertical();
+        copy.addView(style.rowTitle(model.title), matchWidth());
+        String meta = (model.recommended ? t("Рекомендуем · ", "Recommended · ") : "") + model.meta;
+        TextView info = style.monoMeta(meta, style.palette.textSecondary);
+        info.setPadding(0, style.dp(3), 0, 0);
+        copy.addView(info, matchWidth());
+        boolean status = model.stage != ModelLifecycle.Stage.INSTALLED
+                && model.stage != ModelLifecycle.Stage.MISSING;
+        if (status || !model.measurement.isEmpty()) {
+            String value = status ? model.state : model.measurement;
+            TextView note = style.monoMeta(value, !status ? style.palette.ok :
+                    model.stateColor == style.palette.muted ? style.palette.textSecondary : model.stateColor);
+            note.setPadding(0, style.dp(3), 0, 0);
+            copy.addView(note, matchWidth());
+        }
+        if (model.progressPercent >= 0) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, style.dp(4));
+            lp.topMargin = style.dp(6);
+            copy.addView(new ProgressBarView(getContext(), style, model.progressPercent), lp);
+        }
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        if (model.details != null) {
+            row.addView(new Chevron(getContext(), style), new LinearLayout.LayoutParams(style.dp(24), style.dp(24)));
+            row.setBackground(new RippleDrawable(ColorStateList.valueOf(style.palette.stroke),
+                    null, style.round(0xffffffff, 10)));
+            row.setContentDescription(t("Подробнее о модели ", "Details for ") + model.title
+                    + ", " + meta + ", " + model.state
+                    + (model.measurement.isEmpty() ? "" : ", " + model.measurement));
+            row.setAccessibilityDelegate(BUTTON);
+            style.clickable(row, () -> {
+                style.hapticTick(row);
+                model.details.run();
+            });
+        }
+        return row;
+    }
+
     private View modelRow(ModelRow model, Runnable stop) {
         LinearLayout row = vertical();
         row.setPadding(0, style.dp(4), 0, style.dp(12));
@@ -719,6 +811,11 @@ public final class CoreRootView extends ScrollView {
         meta.setTextColor(style.palette.textSecondary);
         meta.setPadding(0, style.dp(4), 0, 0);
         row.addView(meta, matchWidth());
+        if (!model.measurement.isEmpty()) {
+            TextView sample = style.monoMeta(model.measurement, style.palette.accent);
+            sample.setPadding(0, style.dp(5), 0, 0);
+            row.addView(sample, matchWidth());
+        }
         if (!model.state.isEmpty()) {
             TextView status = style.bodySecondary(model.state.substring(0, 1).toUpperCase(Locale.ROOT)
                     + model.state.substring(1));
@@ -740,11 +837,9 @@ public final class CoreRootView extends ScrollView {
         if (stop != null) {
             addModelAction(row, model, t("Остановить ядро", "Stop core"), stop, false, true, style.palette.accent);
         }
-        if (model.secondaryLabel != null) {
-            String label = model.secondaryLabel.toLowerCase(Locale.ROOT);
-            int color = label.contains("удал") || label.contains("delete")
-                    ? style.palette.errorText : style.palette.textSecondary;
-            addModelAction(row, model, model.secondaryLabel, model.secondary, false, true, color);
+        if (model.secondaryLabel != null && !model.deleteSource) {
+            addModelAction(row, model, model.secondaryLabel, model.secondary,
+                    false, true, style.palette.textSecondary);
         }
         return row;
     }

@@ -32,6 +32,8 @@ public final class ExecutionRowView extends LinearLayout {
     private final View stopAction;
     private long startedAtUptimeMs;
     private boolean running;
+    private boolean awaiting;
+    private String phaseLabel = "";
     private final UiLanguage language;
 
     private final Runnable tick = new Runnable() {
@@ -58,7 +60,7 @@ public final class ExecutionRowView extends LinearLayout {
                 style.palette.stroke,
                 16
         ));
-        setPadding(style.dp(16), style.dp(8), style.dp(12), style.dp(12));
+        setPadding(style.dp(13), style.dp(3), style.dp(8), style.dp(3));
 
         LinearLayout head = new LinearLayout(context);
         head.setOrientation(HORIZONTAL);
@@ -101,17 +103,6 @@ public final class ExecutionRowView extends LinearLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        TextView note = style.caption(
-                this.language.pick(
-                        "Работа продолжится в фоне. С открытым приложением ответ будет быстрее.",
-                        "Work continues in the background. Keep the app open for a faster response."
-                )
-        );
-        LayoutParams noteLp = new LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        noteLp.topMargin = style.dp(4);
-        addView(note, noteLp);
         setVisibility(GONE);
     }
 
@@ -132,7 +123,25 @@ public final class ExecutionRowView extends LinearLayout {
     /** Every JSONL event moves this line — that is what makes it worth trusting. */
     public void setOperation(String label) {
         String phase = label == null || label.isBlank() ? language.pick("В работе", "Working") : label;
-        if (!phase.contentEquals(operation.getText())) operation.setText(phase);
+        phaseLabel = phase;
+        renderPhase();
+    }
+
+    public void awaitDecision(boolean value) {
+        if (awaiting == value) return;
+        awaiting = value;
+        operation.setTextColor(value ? style.palette.warn : style.palette.text);
+        renderPhase();
+    }
+
+    private void renderPhase() {
+        String phase = awaiting ? language.pick("Нужно решение", "Needs your input") : phaseLabel;
+        if (phase.contentEquals(operation.getText())) return;
+        operation.setText(phase);
+        if (!isShown() || !style.animationsEnabled()) return;
+        operation.animate().cancel();
+        operation.setAlpha(0.65f);
+        operation.animate().alpha(1f).setDuration(150).start();
     }
 
     public void stop() {

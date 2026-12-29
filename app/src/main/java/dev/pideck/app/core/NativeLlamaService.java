@@ -45,6 +45,7 @@ public final class NativeLlamaService extends Service {
     public static final String EXTRA_BACKGROUND = "background";
     public static final String EXTRA_OPERATION_ID = "operation_id";
     public static final String EXTRA_GENERATION = "server_generation";
+    public static final String ACTION_OPEN_TASK = "dev.pideck.app.OPEN_TASK";
     public static final String EXTRA_TASK_ID = "task_operation_id";
     public static final String EXTRA_MODEL_ID = "model_id";
     public static final String EXTRA_MODEL_PATH = "model_path";
@@ -760,6 +761,8 @@ public final class NativeLlamaService extends Service {
         lastPromotedText = text;
         String shown = notificationText(text, backgroundHint, new DeckPreferences(this).uiLanguage());
         Intent open = new Intent(this, MainActivity.class)
+                .setAction(ACTION_OPEN_TASK)
+                .putExtra(EXTRA_TASK_ID, inferenceTask)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(
                 this,

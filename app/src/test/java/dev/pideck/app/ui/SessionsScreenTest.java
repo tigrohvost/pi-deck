@@ -95,6 +95,38 @@ public class SessionsScreenTest {
     }
 
     @Test
+    public void pagesAppendWithoutDuplicatesAndRefreshReplacesTheList() throws Exception {
+        JSONArray first = new JSONArray().put(session(CURRENT, "A", NOW));
+        JSONArray next = new JSONArray().put(session(CURRENT, "A", NOW)).put(session(OLD, "B", NOW));
+        JSONArray merged = SessionsScreen.mergePage(first,
+                new JSONObject().put("offset", 1).put("sessions", next));
+        assertEquals(2, merged.length());
+        assertEquals(4_194_304L, SessionsScreen.totalBytes(merged));
+        assertEquals(1, SessionsScreen.mergePage(merged,
+                new JSONObject().put("sessions", first)).length());
+    }
+
+    @Test
+    public void questionsAndChecksStayDistinctFromTitlesAndSearchScope() throws Exception {
+        SessionsScreen.Input in = input(UiLanguage.ENGLISH);
+        in.sessions.getJSONObject(0).put("lastQuestion", "текущая");
+        in.sessions.getJSONObject(1).put("lastQuestion", "Does it work?").put("lastCheck", "passed");
+        in.onLoadMore = () -> calls.add("more");
+        in.count = 70;
+        SessionsRootView.State state = SessionsScreen.build(in, actions);
+        assertEquals("Titles only · 3 of 70 loaded", state.searchScope);
+        state.onLoadMore.run();
+        assertEquals(List.of("more"), calls);
+        assertEquals("", state.groups.get(0).rows.get(0).question);
+        SessionsRootView.SessionRow row = state.groups.get(1).rows.get(0);
+        assertEquals("Мой проект", row.title);
+        assertEquals("Does it work?", row.question);
+        assertEquals("Tests passed", SessionsScreen.checkLabel(row.check, in.language));
+        assertEquals("", SessionsScreen.checkLabel("unknown", in.language));
+        assertTrue(row.meta.endsWith(SessionsScreen.clockTime(NOW, in.language)));
+    }
+
+    @Test
     public void englishUsesEnglishPluralsAndLabels() throws Exception {
         SessionsRootView.State state = SessionsScreen.build(input(UiLanguage.ENGLISH), actions);
         assertEquals("Today", state.groups.get(0).label);

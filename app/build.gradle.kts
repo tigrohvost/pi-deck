@@ -25,8 +25,8 @@ android {
         applicationId = "dev.pideck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 47
-        versionName = "0.3.0-alpha39"
+        versionCode = 48
+        versionName = "0.3.0-alpha40"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"
