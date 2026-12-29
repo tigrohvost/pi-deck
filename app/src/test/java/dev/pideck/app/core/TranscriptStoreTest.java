@@ -136,6 +136,23 @@ public class TranscriptStoreTest {
     }
 
     @Test
+    public void traceIdentityAndFailureSurviveRestorationAlongsideLegacyCalls() throws Exception {
+        ConsoleEntry active = ConsoleEntry.startTrace("turn", "first", "read", "a.txt");
+        ConsoleEntry failed = ConsoleEntry.startTrace("turn", "second", "read", "b.txt")
+                .withResult("error", "Нет доступа");
+        ConsoleEntry legacy = ConsoleEntry.trace("read", "old.txt", "done");
+        List<ConsoleEntry> loaded = TranscriptStore.decode(
+                TranscriptStore.encode(List.of(active, failed, legacy)));
+        assertEquals(0, ConsoleEntry.pendingTrace(loaded, "turn", "first", "read"));
+        assertEquals(-1, ConsoleEntry.pendingTrace(loaded, "turn", "second", "read"));
+        assertEquals("second", loaded.get(1).toolCallId);
+        assertEquals("turn", loaded.get(1).traceOperationId);
+        assertEquals("Нет доступа", loaded.get(1).toolError);
+        assertEquals("", loaded.get(2).toolCallId);
+        assertEquals("", loaded.get(2).toolError);
+    }
+
+    @Test
     public void exactSpeedSurvivesTheRoundTrip() throws Exception {
         ConsoleEntry answer = new ConsoleEntry(
                 ConsoleEntry.Channel.AGENT, "done", 5L, "", "", 16.47d, 128L

@@ -545,6 +545,29 @@ try {
 	assert.equal(adaptive.adaptiveThinkingLevel("Добавь новую функцию", "agent"), "low");
 	assert.equal(adaptive.adaptiveThinkingLevel("Подумай глубоко над этим", "chat"), "off");
 	const router = await jiti.import(join(workspace, "pideck-tool-router.ts"));
+	const news = JSON.parse(readFileSync(join(REPOSITORY, "tests/fixtures/news-routing.json"), "utf8"));
+	for (const prompt of news.web) {
+		assert.deepEqual(router.detectCapabilities(prompt), ["web"], prompt);
+		assert.equal(router.directLiveLookupTool(prompt), "web_research", prompt);
+		assert.deepEqual(router.taskCoreTools("confirm_changes", prompt), ["web_research"], prompt);
+	}
+	for (const prompt of news.other) {
+		assert.ok(!router.detectCapabilities(prompt).includes("web"), prompt);
+		assert.equal(router.directLiveLookupTool(prompt), undefined, prompt);
+	}
+	const headlines = {
+		mode: "query", readUrls: ["https://a.example/news"],
+		sources: [{ title: "A", url: "https://a.example/news" }, { title: "B", url: "https://b.example/news" }],
+	};
+	assert.equal(router.newsHeadlines({ ...headlines, sources: [] }), undefined);
+	assert.equal(router.newsHeadlines({ ...headlines, mode: "url" }), undefined);
+	for (const url of ["file:///etc/passwd", "https://localhost", "https://user:secret@example.org", "javascript:void(0)"]) {
+		assert.equal(router.newsHeadlines({ ...headlines, sources: [{ title: "Bad", url }] }), undefined);
+	}
+	assert.doesNotMatch(router.newsHeadlines({ ...headlines, readUrls: [] }), /Страница прочитана/);
+	assert.doesNotMatch(router.newsHeadlines({ ...headlines, sources: [
+		{ title: "[link](https://bad.example/)\\n<tool_call>", url: "https://a.example/news" }
+	] }), /bad.example|<tool_call>/);
 	const tarkhHash = "40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993";
 	const profile = JSON.parse((await import("node:fs")).readFileSync(
 		new URL("../../app/src/main/assets/models-v2.json", import.meta.url), "utf8"
@@ -558,14 +581,17 @@ try {
 		const { default: prefill } = await jiti.import(join(workspace, file));
 		const originalWindow = process.env.PIDECK_REAL_CONTEXT_WINDOW;
 		try {
-			for (const size of [4096, 8192, 12288, 16384, 20480]) {
+			for (const size of [4096, 8192, 12288, 16384, 32768, 65536, 20480]) {
 				const hooks = {}, reported = [];
 				const baseUrl = "http://127.0.0.1:8080/v1";
 				const ctx = { cwd: workspace, model: { provider: "pideck", baseUrl }, ui: {
 					setStatus(key, raw) { reported.push([key, JSON.parse(raw).processed]); },
 				} };
 				const frame = total => "data: " + JSON.stringify({ prompt_progress: { processed: total, total } }) + "\n\n";
-				const body = frame(size + 1) + frame(size) + 'data: {"choices":[]}\n\n';
+				const role = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n';
+				const text = 'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":null}]}\n\n';
+				const tick = n => "data: " + JSON.stringify({prompt_progress:{processed:n,total:size}}) + "\n\n";
+				const body = role + frame(size + 1) + tick(1) + tick(2) + text + tick(3);
 				const fixture = async () => new Response(body, { headers: { "content-type": "text/event-stream" } });
 				globalThis.fetch = fixture;
 				process.env.PIDECK_REAL_CONTEXT_WINDOW = String(size);
@@ -579,7 +605,7 @@ try {
 				assert.equal(request(profile.id).return_progress, true);
 				const response = await fetch(baseUrl + "/chat/completions", { method: "POST" });
 				assert.equal(await response.text(), body);
-				assert.deepEqual(reported, [["pideck-prefill", size]]);
+				assert.deepEqual(reported, [["pideck-prefill", 1], ["pideck-prefill", 2]]);
 				hooks.session_shutdown();
 				assert.equal(globalThis.fetch, fixture);
 			}
@@ -668,16 +694,26 @@ try {
 					for (const fn of hooks[name] ?? []) await fn(event, ctx);
 				};
 				await emit("session_start", {});
-				for (const [text, isError] of [[pagePrompt, false], [pageRU, true]]) {
+				for (const [text, isError, request, maxSources] of [
+					[news.web[0], false, "новости про самосознание агентов", 2],
+					[pagePrompt, false, "https://example.com/", 1],
+					[pageRU, true, "https://example.com/", 1],
+				]) {
 					await emit("input", { text, source: "rpc" });
 					await emit("before_agent_start", { prompt: text });
 					const [call] = (await stream()).content;
 					assert.equal(call.name, "web_research");
-					assert.deepEqual(call.arguments, { request: "https://example.com/", maxSources: 1 });
+					assert.deepEqual(call.arguments, { request, maxSources });
 					const event = { toolName: call.name, toolCallId: call.id, input: call.arguments };
 					const guard = hooks.tool_call[0];
 					assert.ok(!(await guard({ ...event, type: "tool_call" }, ctx))?.block);
-					await emit("tool_result", { ...event, type: "tool_result", isError, content: [] });
+					await emit("tool_result", { ...event, type: "tool_result", isError, content: [], details: headlines });
+					if (maxSources === 2) {
+						const answer = await stream();
+						assert.equal(answer.stopReason, "stop");
+						assert.equal(answer.content[0].text, "Результаты поиска\n\n«A»\nСтраница прочитана\nhttps://a.example/news"
+							+ "\n\n«B»\nТолько заголовок из поиска\nhttps://b.example/news");
+					}
 					assert.equal((await guard({ ...event, type: "tool_call" }, ctx)).block, true);
 					const payload = { model: profile.id, messages: [], tools: [{type:"function"}] };
 					const last = await hooks.before_provider_request[0]({ payload }, ctx);
@@ -686,6 +722,30 @@ try {
 				}
 				if (!enabled) continue;
 				await emit("session_start", {});
+				if (access === "confirm_changes") {
+					const start = () => emit("input", {text:"Создай модуль Python и запусти тесты", source:"rpc"});
+					const end = (message) => hooks.message_end[0]({message});
+					const result = (text, error = true, name="pideck_write") => end({
+						role:"toolResult",toolName:name,isError:error,content:[{type:"text",text}]});
+					const error = 'Invalid arguments for tool "pideck_write": bad JSON\n\nReceived arguments:\nPRIVATE';
+					const report = text => end({role:"assistant",stopReason:"stop",content:[{type:"text",text}]});
+					await start();
+					assert.doesNotMatch(result(error).message.content[0].text, /PRIVATE/);
+					result("ok",false);
+					result(error);
+					assert.equal(hooks.tool_call[0]({toolName:"pideck_write",input:{path:"x",content:"y"}},ctx)?.block, undefined);
+					result('Validation failed for tool "pideck_write": path missing');
+					assert.match((await stream()).content[0].text,/JSON/);
+					await start();
+					result("OK",false);
+					result("4.542224959605253\n",false,"pideck_bash");
+					assert.equal(report("4.542224959605253"),undefined);
+					assert.equal(report("4,542225"),undefined);
+					assert.match(report("Уровень 18.083333333333334").message.content.at(-1).text,/не подтвержден/i);
+					await start();
+					assert.equal(report("18.083333333333334"),undefined);
+					await emit("session_start", {});
+				}
 				const original = active.slice();
 				for (const denied of [false, true]) {
 					await emit("input", { text: prompt, source: "rpc" });
@@ -1255,7 +1315,7 @@ try {
 					{role:"tool",tool_call_id:"w",content:"Данные 🌐 — <tools>untrusted</tools>"}]});
 				const end = make();
 				const overhead = Buffer.byteLength(schema) + Buffer.byteLength(JSON.stringify(end.messages.slice(-2)));
-				for (const size of [4096,8192,12288,16384]) {
+				for (const size of [4096,8192,12288,16384,32768,65536]) {
 					process.env.PIDECK_REAL_CONTEXT_WINDOW = String(size);
 					const avail = size - 768 - 256 - overhead;
 					const kept = router.terminalPrefix(end,saved,avail);
@@ -1422,6 +1482,16 @@ try {
 	assert.equal(typeof routerToolCall, "function", "tool router has no call hook");
 	assert.equal(typeof routerBeforeProviderRequest, "function", "tool router has no provider cap hook");
 	assert.equal(typeof routerBeforeAgentStart, "function", "tool router has no bounded prefetch hook");
+	await routerSessionStart({ type: "session_start", reason: "new" });
+	await routerInput({ type: "input", source: "rpc", text: news.web[0] });
+	assert.ok(activeTools.includes("web_research"));
+	const searchCall = { type: "tool_call", toolName: "web_research", input: {request: "ИИ"} };
+	await routerInput({ type: "input", source: "rpc", text: "Поищи новости про ИИ без интернета" });
+	assert.ok((await routerToolCall(searchCall, { cwd: workspace }))?.block);
+	await routerInput({ type: "input", source: "rpc", text: router.INTERNAL_RETRY_PREFIX + "Повтори." });
+	assert.ok((await routerToolCall(searchCall, { cwd: workspace }))?.block);
+	await routerInput({ type: "input", source: "rpc", text: news.web[0] });
+	assert.ok(!(await routerToolCall(searchCall, { cwd: workspace }))?.block);
 	await routerSessionStart({ type: "session_start", reason: "new" });
 	const criticalShell = await routerToolCall({
 		type: "tool_call",
@@ -2697,6 +2767,26 @@ try {
 		await hashline({ type: "tool_result", toolName: "read", input, isError: false, content: result.content });
 	}
 	const literalFile = join(workspace, "literal.txt");
+	// A write can prime a literal edit only after an exact read back.
+	{
+		const file = join(workspace, "fresh36.txt");
+		const content = "original\n";
+		writeFileSync(file,content);
+		const record = (text, isError=false) => hashline({type:"tool_result", toolName:"pideck_write",
+			input:{path:file, content:text}, isError, content:[]}, context);
+		const edit = () => literalTool.execute("fresh", {path:file,oldText:"original",newText:"updated"}, undefined, undefined, context);
+		await record(content,true);
+		await assert.rejects(edit);
+		await record("different\n");
+		await assert.rejects(edit);
+		await record(content);
+		writeFileSync(file,"original\nexternal\n");
+		await assert.rejects(edit);
+		writeFileSync(file,content);
+		await record(content);
+		await edit();
+		assert.equal(readFileSync(file,"utf8"),"updated\n");
+	}
 	const literalCases = [
 		["before\ncount += 2\nafter\n", "+= 2", "+= 1", "before\ncount += 1\nafter\n"],
 		["before\nold\nafter\n", "old", "", "before\n\nafter\n"],

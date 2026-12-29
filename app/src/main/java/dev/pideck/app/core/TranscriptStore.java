@@ -166,7 +166,10 @@ public final class TranscriptStore implements AutoCloseable {
                     item.optString("verb", ""),
                     item.optString("detail", ""),
                     item.optDouble("tokensPerSecond", Double.NaN),
-                    item.optLong("outputTokens", -1L)
+                    item.optLong("outputTokens", -1L),
+                    item.optString("traceOperationId", ""),
+                    item.optString("toolCallId", ""),
+                    item.optString("toolError", "")
             ));
         }
         return result;
@@ -188,6 +191,13 @@ public final class TranscriptStore implements AutoCloseable {
                 if (!entry.verb.isEmpty()) item.put("verb", DeckPreferences.truncateUtf8(entry.verb, 64));
                 if (!entry.detail.isEmpty()) {
                     item.put("detail", DeckPreferences.truncateUtf8(entry.detail, 256));
+                }
+                if (!entry.traceOperationId.isEmpty()) item.put("traceOperationId", entry.traceOperationId);
+                if (!entry.toolCallId.isEmpty() && entry.toolCallId.length() <= 1024) {
+                    item.put("toolCallId", entry.toolCallId);
+                }
+                if (!entry.toolError.isEmpty()) {
+                    item.put("toolError", DeckPreferences.truncateUtf8(entry.toolError, 1024));
                 }
                 if (entry.hasExactSpeed()) {
                     item.put("tokensPerSecond", entry.tokensPerSecond);

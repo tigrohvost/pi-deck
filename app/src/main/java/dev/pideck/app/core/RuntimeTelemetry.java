@@ -17,7 +17,7 @@ import java.util.Set;
 /** Application-owned bounded history; the native foreground service keeps it alive in background. */
 public final class RuntimeTelemetry {
     public record Sample(long timeMs, double speed, boolean estimated,
-                         long usedRam, long totalRam, double batteryCelsius) { }
+                         long usedRam, long totalRam, double batteryCelsius, boolean prompt) { }
     public interface Listener { void onSample(Sample sample); }
     // Only the Application context is retained; Activity observers detach in onStop.
     @android.annotation.SuppressLint("StaticFieldLeak")
@@ -33,11 +33,8 @@ public final class RuntimeTelemetry {
     private final Set<Listener> listeners = new LinkedHashSet<>();
     private final ArrayDeque<Sample> history = new ArrayDeque<>();
     private boolean coreRunning;
-    private boolean inferenceActive;
+    private final SpeedTracker speed = new SpeedTracker();
     private boolean scheduled;
-    private long inferenceStartedMs;
-    private long speedObservedMs;
-    private GenerationSpeed streamedSpeed;
     private long batterySampleMs;
     private double batteryCelsius = Double.NaN;
     private final Runnable tick = new Runnable() {
@@ -78,17 +75,15 @@ public final class RuntimeTelemetry {
     }
 
     public void setInferenceActive(boolean active) {
-        if (active && !inferenceActive) {
-            inferenceStartedMs = SystemClock.uptimeMillis();
-            streamedSpeed = null;
-        }
-        inferenceActive = active;
-        if (!active) streamedSpeed = null;
+        speed.setActive(active, SystemClock.uptimeMillis());
     }
 
-    public void recordStreamingSpeed(GenerationSpeed speed) {
-        streamedSpeed = speed;
-        speedObservedMs = SystemClock.uptimeMillis();
+    public void setModelComputing(boolean computing) {
+        speed.setComputing(computing, SystemClock.uptimeMillis());
+    }
+
+    public void recordStreamingSpeed(GenerationSpeed reading) {
+        speed.record(reading, SystemClock.uptimeMillis());
     }
 
     private void updateSchedule() {
@@ -117,18 +112,66 @@ public final class RuntimeTelemetry {
                 batteryCelsius = Double.NaN;
             }
         }
-        double speed = inferenceActive ? Double.NaN : 0;
-        boolean estimated = false;
-        if (inferenceActive) {
-            ServerProgress progress = ServerProgress.latestSince(Math.max(inferenceStartedMs, now - 8_000L));
-            if (progress != null && progress.kind == ServerProgress.Kind.DECODE) {
-                speed = progress.tokensPerSecond;
-            } else if (streamedSpeed != null && now - speedObservedMs <= 6_000L) {
-                speed = streamedSpeed.tokensPerSecond;
-                estimated = streamedSpeed.estimated;
-            }
+        return speed.sample(now, Math.max(0L, memory.totalMem - memory.availMem),
+                memory.totalMem, batteryCelsius);
+    }
+
+    /** A tool pauses decoding without ending the turn. A new phase needs fresh observations. */
+    static final class SpeedTracker {
+        private boolean active;
+        private boolean computing = true;
+        private long phaseStart;
+        private long streamedAt;
+        private GenerationSpeed streamed;
+
+        void setActive(boolean active, long now) {
+            if (this.active == active) return;
+            this.active = active;
+            reset(now);
         }
-        return new Sample(now, speed, estimated,
-                Math.max(0L, memory.totalMem - memory.availMem), memory.totalMem, batteryCelsius);
+
+        void setComputing(boolean computing, long now) {
+            if (this.computing == computing) return;
+            this.computing = computing;
+            reset(now);
+        }
+
+        private void reset(long now) {
+            phaseStart = now;
+            streamed = null;
+            ServerProgress.reset();
+        }
+
+        void record(GenerationSpeed reading, long now) {
+            if (!active || !computing) return;
+            streamed = reading;
+            streamedAt = now;
+        }
+
+        Sample sample(long now, long usedRam, long totalRam, double batteryCelsius) {
+            double rate = 0;
+            boolean estimated = false;
+            boolean prompt = false;
+            if (active && computing) {
+                // Engine decode covers both private and visible output. A newer stream estimate
+                // supersedes a prompt reading, but a later prompt invalidates that estimate.
+                ServerProgress progress = ServerProgress.latestSince(Math.max(phaseStart, now - 12_000L));
+                if (progress != null && progress.kind == ServerProgress.Kind.DECODE
+                        && now - progress.observedAtMs <= 8_000L) {
+                    rate = progress.tokensPerSecond;
+                } else if (streamed != null && now - streamedAt <= 6_000L
+                        && (progress == null || streamedAt >= progress.observedAtMs)) {
+                    rate = streamed.tokensPerSecond;
+                    estimated = streamed.estimated;
+                } else if (progress != null && progress.kind == ServerProgress.Kind.PROMPT
+                        && !progress.promptComplete()) {
+                    rate = progress.tokensPerSecond;
+                    prompt = true;
+                } else {
+                    rate = Double.NaN;
+                }
+            }
+            return new Sample(now, rate, estimated, usedRam, totalRam, batteryCelsius, prompt);
+        }
     }
 }

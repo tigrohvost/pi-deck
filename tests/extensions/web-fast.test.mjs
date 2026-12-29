@@ -68,6 +68,8 @@ for (const slow of [a, b]) {
 		assert.equal(f.deadline.signal.aborted, false);
 		assert.equal(result.details.readCount, 1);
 		assert.equal(result.details.partial, true);
+		assert.deepEqual(result.details.sources, [{ title: "Page 0", url: a }, { title: "Page 1", url: b }]);
+		assert.deepEqual(result.details.readUrls, [slow === a ? b : a]);
 		assert.match(result.content[0].text, /Неполный результат/);
 		assert.ok(result.content[0].text.includes("Не прочитано: " + slow));
 		assert.deepEqual(f.calls, [exa, a, b]);

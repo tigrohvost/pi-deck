@@ -82,6 +82,10 @@ public final class DiagnosticReport {
 
     private static String errorCategory(OperationRecord record) {
         if (record.result != null) {
+            // RPC terminal events carry an explicit state. Older builds also set a
+            // synthetic positive errorCode on failure, even when delivery succeeded.
+            if (record.result.terminalState == OperationState.ABORTED) return null;
+            if (record.result.terminalState == OperationState.FAILED) return "RPC_FAILED";
             if (record.result.errorCode > 0) return "TERMUX_IPC_ERROR";
             if (record.result.exitCode != 0) return "NONZERO_EXIT";
         }

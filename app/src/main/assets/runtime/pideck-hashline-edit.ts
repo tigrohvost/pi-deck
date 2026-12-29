@@ -1217,6 +1217,15 @@ export default function pideckHashlineEdit(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", (event, context) => {
+		// The model supplied every byte. Read back the committed file and require equality
+		// before arming a snapshot. The edit still checks freshness and requests approval.
+		if (!event.isError && (event.toolName === "pideck_write" || event.toolName === "write")) {
+			const {path: file, content} = event.input as {path?: string; content?: string};
+			if (typeof file === "string" && typeof content === "string" && Buffer.byteLength(content) <= 65536)
+				captureRead(path.resolve(context?.cwd ?? process.cwd(), file), content, 1,
+					{source: Buffer.from(content), explicitRange: true});
+			return;
+		}
 		if (event.toolName !== "read") return undefined;
 		const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
 		const requested = String(input.path ?? "");

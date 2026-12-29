@@ -51,9 +51,14 @@ public class TarkhRuntimeTest {
     @Test
     public void s23CpuProfileLeavesOtherProfilesUnchanged() {
         File model = new File(directory.getRoot(), TarkhFiles.MODEL);
-        for (int window : new int[]{4096, 8192, 12288, 16384}) {
+        for (int window : TarkhFiles.CONTEXTS) {
             for (int threads = 1; threads <= 8; threads++) {
-                if (window == 16384 && threads == 5) continue;
+                if (window >= 16384 && threads == 5) {
+                    List<String> args = TarkhRuntime.argumentsForDevice(model, window, threads, 8080, "samsung", "SM-S918B");
+                    assertEquals("cpu", args.get(args.indexOf("--compute-mode") + 1));
+                    assertEquals(Integer.toString(window), args.get(args.indexOf("--ctx-size") + 1));
+                    continue;
+                }
                 assertEquals(TarkhRuntime.arguments(model, window, threads, 8080),
                         TarkhRuntime.argumentsForDevice(model, window, threads, 8080, "samsung", "SM-S918B"));
             }
@@ -76,13 +81,13 @@ public class TarkhRuntimeTest {
         assertThrows(IllegalArgumentException.class,
                 () -> TarkhRuntime.argumentsForDevice(model, 16384, 5, 0, "samsung", "SM-S918B"));
         assertThrows(IllegalArgumentException.class,
-                () -> TarkhRuntime.argumentsForDevice(model, 32768, 5, 8080, "samsung", "SM-S918B"));
+                () -> TarkhRuntime.argumentsForDevice(model, 65537, 5, 8080, "samsung", "SM-S918B"));
         assertThrows(IllegalArgumentException.class,
                 () -> TarkhRuntime.argumentsForDevice(model, 16384, 0, 8080, "samsung", "SM-S918B"));
     }
 
     @Test
-    public void denseAttentionOnlyForAuthorizedSixteenK() throws IOException {
+    public void denseAttentionForAuthorizedSixteenAndThirtyTwoK() throws IOException {
         for (int window : TarkhFiles.CONTEXTS) {
             var auth = Map.of("operation_id", "op", "server_generation", "gen", "api_key", KEY,
                     "model_id", "qwen4-tarkh", "model_sha256", TarkhRuntime.MODEL_SHA256,
@@ -92,7 +97,7 @@ public class TarkhRuntimeTest {
             assertTrue(environment.isEmpty());
             TarkhRuntime.authorize(environment, auth, "op", "gen");
             assertEquals(KEY, environment.get("LLAMA_API_KEY"));
-            assertEquals(window == 16384 ? "0" : null, environment.get("QUANTA_AUTO_BINKV"));
+            assertEquals(window == 16384 || window == 32768 ? "0" : null, environment.get("QUANTA_AUTO_BINKV"));
         }
     }
 

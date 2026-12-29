@@ -18,7 +18,7 @@ const messages = ["a", "b", "c"].flatMap(id => [
 	{ role: "toolResult", ...output(2560), toolCallId: id },
 ]);
 
-for (const [real, kib] of [[4096, 4], [8192, 8], [10240, 12], [16384, 12]]) {
+for (const [real, kib] of [[4096, 4], [8192, 8], [10240, 12], [16384, 12], [32768, 12], [65536, 12]]) {
 	test(`physical window ${real} limits tool output and controls pruning`, () => {
 		const h = hooks(real);
 		const at = tokens => ({ getContextUsage: () => Object.freeze({ tokens, contextWindow: real + 4096 }) });
@@ -74,7 +74,7 @@ function tarkh(t) {
 
 test("Qwen4 bounds the entire result, including its notice, by real input space", t => {
 	tarkh(t);
-	for (const [real, cap] of [[4096, 1536], [8192, 3072], [12288, 3072], [16384, 3072]]) {
+	for (const [real, cap] of [[4096, 1536], [8192, 3072], [12288, 3072], [16384, 3072], [32768, 3072], [65536, 3072]]) {
 		assert.equal(hooks(real).tool_result(output(cap), at(0)), undefined);
 		const clipped = shown(hooks(real), output(cap + 1), at(0));
 		assert.match(clipped, /PI\/\/DECK/u);

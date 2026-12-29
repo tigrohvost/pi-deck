@@ -141,6 +141,8 @@ def fake_bridge() -> bridge.PiDeckBridge:
     value.multiword_answer_required = False
     value.required_live_tools = frozenset()
     value.successful_live_tools = set()
+    value.web_failures = 0
+    value.web_status = ""
     value.turn_output_tokens = 0
     value.turn_decode_seconds = 0.0
     value._message_output_started_monotonic = None
@@ -749,6 +751,13 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertIn("code_nav", read_only_tools)
         self.assertIn("weather", read_only_tools)
 
+    def test_news_routing_matches_the_tool_router(self) -> None:
+        cases = json.loads((REPOSITORY / "tests/fixtures/news-routing.json").read_text())
+        for group, prompts in cases.items():
+            expected = frozenset({"web_research"}) if group == "web" else frozenset()
+            for prompt in prompts:
+                self.assertEqual(expected, bridge.required_live_tools(prompt), prompt)
+
     def test_explicit_live_data_request_detection_is_narrow(self) -> None:
         self.assertEqual(
             frozenset({"weather", "web_research"}),
@@ -918,7 +927,7 @@ class RuntimeTestCase(unittest.TestCase):
         model = tiny_model(b"native")
         model.update(id="qwen4-tarkh", status="CANDIDATE")
         model["runtime"].update(serverFlavor="tarkh", minimumLlamaCppVersion="tarkh-2.4.2",
-                                recommendedContext=16384, maximumTestedContext=16384, requiresJinja=False)
+                                recommendedContext=16384, maximumTestedContext=65536, requiresJinja=False)
         model["agent"]["maxTokens"] = 768
         model["artifact"] = dict(file="Qwen4-35B-A3B-Tarkh-v2-M.tarkh", bytes=8544550912,
                                  sha256="40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993")
@@ -934,7 +943,7 @@ class RuntimeTestCase(unittest.TestCase):
         for section, field, value in [
             ("runtime", "serverFlavor", "stock"), ("runtime", "requiresJinja", True),
             ("runtime", "recommendedContext", 6144), ("runtime", "maximumTestedContext", 12288),
-            ("runtime", "maximumTestedContext", 16384.0), ("runtime", "maximumTestedContext", 32768),
+            ("runtime", "maximumTestedContext", 65536.0), ("runtime", "maximumTestedContext", 32768),
             ("runtime", "minimumLlamaCppVersion", "tarkh-2.3.0"),
             ("runtime", "minimumLlamaCppVersion", "b13159"), ("runtime", "serverArgs", ["--jinja"]),
             ("artifact", "file", "other.tarkh"), ("artifact", "sha256", "a" * 64),
@@ -973,8 +982,8 @@ class RuntimeTestCase(unittest.TestCase):
                     continue
                 self.assertEqual(model_store.tarkh_context(request), 16384)
                 self.assertEqual(entry["runtime"]["recommendedContext"], 16384)
-                self.assertEqual(entry["runtime"]["maximumTestedContext"], 16384)
-                for size in (4096, 8192, 12288, 16384):
+                self.assertEqual(entry["runtime"]["maximumTestedContext"], 65536)
+                for size in (4096, 8192, 12288, 16384, 32768, 65536):
                     selected = model_store.model_by_id(model_id, dict(request, tarkhContext=size))
                     self.assertEqual(selected["runtime"]["recommendedContext"], size)
                     self.assertEqual(model_store.pi_advertised_context_window(selected), size + 4096)
@@ -992,7 +1001,7 @@ class RuntimeTestCase(unittest.TestCase):
         value = fake_bridge()
         value.config["modelId"] = "qwen4-tarkh"
         op = value.active_operation_id = operation_id()
-        for size in (4096, 8192, 12288, 16384):
+        for size in (4096, 8192, 12288, 16384, 32768, 65536):
             value.context_window = size
             value._mark_operation(op)
             cursor = value.journal.sequence
@@ -1025,10 +1034,18 @@ class RuntimeTestCase(unittest.TestCase):
         for ctx in (None, False, "16384", 16384.0, 4096, 8192, 12288, 32768):
             with self.subTest(max_ctx=ctx), mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn:
                 conn.return_value.getresponse.side_effect = [
-                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": ctx})
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": ctx, "kv_max": ctx})
                 ]
                 with self.assertRaises(common.PiDeckError):
                     server_supervisor.adopt_external_server(req)
+                self.assertFalse(server_supervisor.PI_MODELS.exists())
+        for kv in (None, "65536", 65536.0, 16384, 32768, 65535):
+            with self.subTest(kv_max=kv), mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn:
+                conn.return_value.getresponse.return_value = reply(200, {
+                    "status": "ok", "engine_version": "2.4.2", "max_ctx": 65536, "kv_max": kv})
+                with self.assertRaises(common.PiDeckError) as error:
+                    server_supervisor.adopt_external_server(dict(req, tarkhContext=65536))
+                self.assertEqual(error.exception.code, "HEALTH_NOT_READY")
                 self.assertFalse(server_supervisor.PI_MODELS.exists())
         for health, version, challenge, answer, alias in [
             ("loading", "2.4.2", 401, 200, m["id"]), ("ok", "2.3.0", 401, 200, m["id"]),
@@ -1039,7 +1056,7 @@ class RuntimeTestCase(unittest.TestCase):
                 server_supervisor.http.client, "HTTPConnection"
             ) as conn:
                 conn.return_value.getresponse.side_effect = [
-                    reply(200, {"status": health, "engine_version": version, "max_ctx": 16384}),
+                    reply(200, {"status": health, "engine_version": version, "max_ctx": 16384, "kv_max": 16384}),
                     reply(challenge, {}), reply(answer, {"data": [{"id": alias}]})
                 ]
                 with self.assertRaises(common.PiDeckError):
@@ -1050,7 +1067,7 @@ class RuntimeTestCase(unittest.TestCase):
         with mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn, \
              mock.patch.object(server_supervisor, "_wake_lock"):
             conn.return_value.getresponse.side_effect = [
-                reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 16384}),
+                reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 16384, "kv_max": 16384}),
                 reply(401, {}), reply(200, {"data": [{"id": m["id"]}]})
             ]
             result = server_supervisor.adopt_external_server(req)
@@ -1077,13 +1094,13 @@ class RuntimeTestCase(unittest.TestCase):
                    owner="android-native", runtimeBuild="tarkh-2.4.2", port=8080, apiKey="A"*43, pid=4242,
                    decodeThreads=5, batchThreads=8, decodeCpuSet="3-7", batchCpuSet="0-7")
         with mock.patch.object(server_supervisor, "strict_health") as health:
-            for bad in [None, True, 4095, 4097, "4096", 8192.0, "16384", 16384.0, 16385, 32768, [8192]]:
+            for bad in [None, True, 4095, 4097, "4096", 8192.0, "16384", 16384.0, 16385, 32767, 32769, 65535, 65537, 131072, "65536", 65536.0, [8192]]:
                 with self.subTest(value=bad), self.assertRaises(common.PiDeckError):
                     server_supervisor.adopt_external_server(dict(req, tarkhContext=bad))
             with self.assertRaises(common.PiDeckError):
                 server_supervisor.adopt_external_server(req, dict(req, tarkhContext=4096))
             health.assert_not_called()
-        for size in (4096, 8192, 12288, 16384):
+        for size in (4096, 8192, 12288, 16384, 32768, 65536):
             profile = dict(req, tarkhContext=size)
             model = model_store.model_by_id(m["id"], profile)
             settings = model_store.ensure_pi_compaction_settings(model)
@@ -1092,9 +1109,9 @@ class RuntimeTestCase(unittest.TestCase):
             reply = lambda code, data: mock.Mock(status=code, read=mock.Mock(return_value=json.dumps(data).encode()))
             with mock.patch.object(server_supervisor.http.client, "HTTPConnection") as conn, mock.patch.object(server_supervisor, "_wake_lock"):
                 conn.return_value.getresponse.side_effect = [
-                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": size}),
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": size, "kv_max": size}),
                     reply(401, {}), reply(200, {"data": [{"id": m["id"]}]}),
-                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 4096 if size!=4096 else 8192}),
+                    reply(200, {"status": "ok", "engine_version": "2.4.2", "max_ctx": 4096 if size!=4096 else 8192, "kv_max": 4096 if size!=4096 else 8192}),
                 ]
                 server_supervisor.adopt_external_server(profile, profile)
                 self.assertEqual(server_supervisor.read_server_status()["state"], "CRASHED")
@@ -1160,7 +1177,7 @@ class RuntimeTestCase(unittest.TestCase):
                 shutil.copyfile(path, common.BASE / "runtime" / path.name)
         request = dict(modelId=m["id"], agentMode="agent", accessProfile="read_only", operationId=operation_id(),
                        bootstrapOperationId=operation_id(), prompt="read fixture")
-        for size in (16384, 4096, 8192, 12288):
+        for size in (16384, 4096, 8192, 12288, 32768, 65536):
             if size != 16384:
                 request["tarkhContext"] = size
             for launch in (bridge.PiRpcChild(mock.Mock(config=request)).start, lambda: launcher.agent_once(request)):
@@ -1967,6 +1984,70 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertEqual(20.0, terminal[-1]["payload"]["tokensPerSecond"])
         self.assertFalse(terminal[-1]["payload"]["speedEstimated"])
         self.assertIsNone(value.active_operation_id)
+
+    def test_reasoning_reports_only_counts_before_text_and_uses_provider_total(self):
+        value = fake_bridge()
+        op = operation_id()
+        value.command({"schemaVersion": 1, "operationId": op, "type": "PROMPT",
+                       "payload": {"message": "Return a short status"}})
+
+        def send(at, kind, delta):
+            with mock.patch.object(bridge.time, "monotonic", return_value=at):
+                value.handle_pi_message({"type": "message_update", "assistantMessageEvent": {
+                    "type": kind, "delta": delta, "partial": {"thinking": "PRIVATE"}}})
+
+        send(1, "thinking_start", None)
+        send(2, "thinking_delta", "")
+        send(3, "thinking_delta", 99)
+        for i in range(121):
+            send(10 + i / 40, "thinking_delta", "PRIVATE")
+        _, events = value.journal.after(0, 0)
+        metrics = [e for e in events if e["type"] == "DIAGNOSTIC"]
+        self.assertTrue(2 <= len(metrics) <= 7)
+        self.assertTrue(all(e["operationId"] == op for e in metrics))
+        self.assertEqual({"hiddenChars": 847, "decodeDurationMs": 3000}, metrics[-1]["payload"])
+        self.assertFalse(any(e["type"] == "MODEL_OUTPUT_DELTA" for e in events))
+        self.assertEqual("", value.last_answer)
+
+        send(13.1, "thinking_delta", "tail")
+        send(13.2, "text_delta", "Готово")
+        with mock.patch.object(bridge.time, "monotonic", return_value=14):
+            value.handle_pi_message({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "thinking", "thinking": "PRIVATE"},
+                {"type": "text", "text": "Готово"}], "usage": {"output": 124, "reasoning": 122}}})
+        value.handle_pi_message({"type": "agent_settled"})
+        _, events = value.journal.after(0, 0)
+        visible = [e for e in events if e["type"] == "MODEL_OUTPUT_DELTA"]
+        self.assertEqual(["Готово"], [e["payload"]["delta"] for e in visible])
+        final_count = [e for e in events if "hiddenChars" in e["payload"]][-1]
+        self.assertEqual(851, final_count["payload"]["hiddenChars"])
+        self.assertLess(final_count["sequence"], visible[0]["sequence"])
+        self.assertNotIn("PRIVATE", bridge.EVENT_JOURNAL.read_text())
+        result = next(e["payload"] for e in events if e["type"] == "TURN_COMPLETED")
+        self.assertEqual("Готово", result["answer"])
+        self.assertEqual((124, 4000, 31.0, False), tuple(result[k] for k in
+                         ("outputTokens", "decodeDurationMs", "tokensPerSecond", "speedEstimated")))
+
+    def test_hidden_counts_reset_between_messages_and_stop_on_abort(self):
+        value = fake_bridge()
+        def think(at):
+            with mock.patch.object(bridge.time, "monotonic", return_value=at):
+                value.handle_pi_message({"type": "message_update",
+                                         "assistantMessageEvent": {"type": "thinking_delta", "delta": "abc"}})
+        think(1)
+        value.command({"schemaVersion": 1, "operationId": operation_id(), "type": "PROMPT",
+                       "payload": {"message": "Read a file"}})
+        think(2)
+        with mock.patch.object(bridge.time, "monotonic", return_value=3):
+            value.handle_pi_message({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "toolCall", "name": "read"}],
+                "stopReason": "toolUse", "usage": {"output": 4}}})
+        think(20)
+        value.abort_requested = True
+        think(22)
+        _, events = value.journal.after(0, 0)
+        self.assertEqual([{"hiddenChars": 3, "decodeDurationMs": 0}] * 2,
+                         [e["payload"] for e in events if "hiddenChars" in e["payload"]])
 
     def test_stream_deltas_are_coalesced_without_losing_text(self) -> None:
         value = fake_bridge()
@@ -3768,6 +3849,24 @@ class RuntimeTestCase(unittest.TestCase):
         terminal = [event for event in events if event["type"] == "TURN_FAILED"]
         self.assertEqual("", terminal[-1]["payload"]["answer"])
         self.assertIn("сетевого инструмента", terminal[-1]["payload"]["error"])
+
+    def test_failed_web_lookup_keeps_provider_status_and_rejects_unverified_answer(self):
+        value = fake_bridge()
+        value.command({"schemaVersion": 1, "operationId": operation_id(), "type": "PROMPT",
+                       "payload": {"message": "Поищи новости про ИИ", "sessionId": value.session_id}})
+        self.assertIn("web_research", value.required_live_tools)
+        for text in ("DuckDuckGo temporarily unavailable (HTTP 202) private query", "blocked repeat"):
+            value.handle_pi_message({"type": "tool_execution_end", "toolName": "web_research",
+                                     "isError": True, "result": {"content": [{"type":"text","text":text}]}})
+        value.handle_pi_message({"type": "message_end", "message": {"role":"assistant",
+            "content":[{"type":"text","text":"Unverified answer"}]}})
+        value.handle_pi_message({"type":"agent_settled"})
+        _, events = value.journal.after(0, 0)
+        payload = [e["payload"] for e in events if e["type"] == "TURN_FAILED"][-1]
+        self.assertEqual("", payload["answer"])
+        self.assertIn("HTTP 202", payload["error"])
+        self.assertNotIn("private", payload["error"])
+        self.assertEqual(1, sum(m["type"] == "prompt" for m in value.child.sent))
 
     def test_failed_live_tool_does_not_satisfy_current_data_request(self) -> None:
         value = fake_bridge()

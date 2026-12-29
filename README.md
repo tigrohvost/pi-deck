@@ -6,7 +6,7 @@
 
 English · [Русский](README.ru.md)
 
-**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha33](CHANGELOG.md)
+**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha39](CHANGELOG.md)
 
 Android 8+ · arm64 · Termux from F-Droid · English and Russian
 
@@ -20,7 +20,7 @@ Ask π//DECK to trace a function, fix a bug or run a project's tests. The langua
 |:--:|:--:|:--:|
 | <img src="docs/screenshots/alpha32-console.png" alt="A page lookup, the model’s answer and live phone metrics" width="250"> | <img src="docs/screenshots/alpha32-core.png" alt="Qwen4 in Agent mode with a 16K context window" width="250"> | <img src="docs/screenshots/alpha32-sessions.png" alt="Title search with the current conversation above earlier sessions" width="250"> |
 
-- **Console** shows the answer and tool calls. Tap a call to inspect its arguments. **Plan** asks for a plan on the next message. The graphs cover two minutes of generation speed, phone-wide RAM use and battery temperature.
+- **Console** shows the answer and tool calls. Tap a call to inspect its arguments. **Plan** asks for a plan on the next message. The graphs cover two minutes of generation speed, phone-wide RAM use and battery temperature. Speed includes streamed reasoning and the visible answer. The ≈ sign marks a live estimate until the engine reports its own rate.
 - **Core** lets you switch models, choose **Chat** for answers without tools or **Agent** for project work, and adjust access, language, theme and text size.
 - **Sessions** lets you filter recent conversations by title and resume one. **+ New** keeps the previous conversation in history. To clear the history, choose **Clear all** above the search field and confirm. This permanently deletes the active session and the archive too.
 
@@ -58,7 +58,7 @@ Qwen4 runs on Tarkh 2.4.2. It requires an arm64 CPU with i8mm support and substa
 1. Download `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` and `qwen4_ple.tarkh` from the [pinned third-party conversion](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2/tree/864e589c3ff1877f57b3a18b12765739a320ed2a) into `Download/PiDeck/Tarkh/`.
 2. In **Core**, open the Qwen4 model card, tap **Install and select** and select **both files at once**.
 
-The default window is **16K**. You can switch to 4K, 8K or 12K in **Core**. Changing the size restarts the active engine. Updates preserve your selection. The window includes instructions, history, tool results and the reply. [Context and memory notes in Russian](docs/alpha31.md)
+The default window is **16K**. In **Core**, choose 16K or the experimental 32K and 64K windows. Older 4K, 8K and 12K selections remain in effect until changed. The 32K window uses dense attention. At 64K the engine can spill part of the cache to storage and miss details in the history. Changing the size restarts the active engine. Updates preserve your selection. The window includes instructions, history, tool results and the reply. [Context and memory notes in Russian](docs/alpha31.md)
 
 ## Access and privacy
 
@@ -72,7 +72,7 @@ The default window is **16K**. You can switch to 4K, 8K or 12K in **Core**. Chan
 
 ## Development
 
-The Android app (version code 41) runs the model and stores verified weights. Pi 1.12.0 manages tools and sessions in Termux. An authenticated bridge connects them over `127.0.0.1`.
+The Android app (version code 47) runs the model and stores verified weights. Pi 1.12.0 manages tools and sessions in Termux. An authenticated bridge connects them over `127.0.0.1`.
 
 The agent can open a single requested page without a separate model call to choose a tool. If a second source is slow, ordinary searches flag partial results. Explicit two-source requests keep the full time budget. [Implementation notes in Russian](docs/alpha32.md)
 

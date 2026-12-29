@@ -958,6 +958,13 @@ def required_live_tools(value: str) -> frozenset[str]:
         cue in candidate
         for cue in (
             "без поиска",
+            "без интернета",
+            "без сети",
+            "не выходи в интернет",
+            "не используй веб",
+            "не используй инструмент",
+            "не вызывай инструмент",
+            "без инструментов",
             "не ищи",
             "не проверяй в сети",
             "не проверяй в интернете",
@@ -989,6 +996,17 @@ def required_live_tools(value: str) -> frozenset[str]:
             "do not call weather",
         )
     )
+    # Only an explicit news command requires a lookup. See newsQuery in the router.
+    news = len(value) <= 180 and "\n" not in value and "\r" not in value and re.fullmatch(
+        r"(?:пожалуйста,? )?(?:поищи|найди) (?:(?:свежие|последние|актуальные) )?"
+        r"новости (?:про|об?|по теме) ([а-яёa-z0-9-]+(?: [а-яёa-z0-9-]+){0,9})[.!?]?",
+        candidate,
+    )
+    if news and not re.search(
+        r"(?:^| )(?:не|без|офлайн|в|из|на|по|затем|потом|и|или|если|только|offline|without|then|and)(?: |$)",
+        news.group(1),
+    ):
+        return frozenset({"web_research"})
     web_requested = any(
         cue in candidate
         for cue in (
@@ -1289,7 +1307,9 @@ class EventJournal:
                 # Live deltas are served from memory and the constructor deliberately starts
                 # a fresh journal, so syncing fragments cannot recover a turn after restart.
                 # A terminal/control sync still commits every preceding delta in one flush.
-                if event_type != "MODEL_OUTPUT_DELTA":
+                if event_type != "MODEL_OUTPUT_DELTA" and not (
+                    event_type == "DIAGNOSTIC" and "hiddenChars" in event["payload"]
+                ):
                     self._append_count += 1
                 if terminal or self._append_count >= 10:
                     os.fsync(output.fileno())
@@ -1693,6 +1713,8 @@ class PiDeckBridge:
         self.multiword_answer_required = False
         self.required_live_tools: frozenset[str] = frozenset()
         self.successful_live_tools: set[str] = set()
+        self.web_failures = 0
+        self.web_status = ""
         self.turn_output_tokens = 0
         self.turn_decode_seconds = 0.0
         self._message_output_started_monotonic: float | None = None
@@ -1938,6 +1960,8 @@ class PiDeckBridge:
             else frozenset()
         )
         self.successful_live_tools = set()
+        self.web_failures = 0
+        self.web_status = ""
         self._reset_generation_metrics()
         child_message = PLAN_REQUEST_PREFIX + message if plan_requested else message
         try:
@@ -2214,13 +2238,8 @@ class PiDeckBridge:
                     self.session_id,
                 )
             elif message_type == "message_update":
-                if (
-                    isinstance(update, dict)
-                    and isinstance(update.get("type"), str)
-                    and update["type"].endswith("_delta")
-                    and self._message_output_started_monotonic is None
-                ):
-                    self._message_output_started_monotonic = time.monotonic()
+                if isinstance(update, dict):
+                    self._observe_decode_delta(update)
                 if isinstance(update, dict) and update.get("type") == "text_delta":
                     delta = update.get("delta")
                     if isinstance(delta, str):
@@ -2290,6 +2309,11 @@ class PiDeckBridge:
                     and tool_name in LIVE_DATA_TOOL_NAMES
                 ):
                     self.successful_live_tools.add(tool_name)
+                if tool_name == "web_research" and value.get("isError") is True:
+                    self.web_failures += 1
+                    status = re.search(r"HTTP [1-5][0-9]{2}\b", bounded_text(result, 512))
+                    if status:
+                        self.web_status = " (" + status[0] + ")"
                 self.journal.append(
                     "TOOL_CALL_COMPLETED",
                     operation_id,
@@ -2929,6 +2953,8 @@ class PiDeckBridge:
         self.multiword_answer_required = False
         self.required_live_tools = frozenset()
         self.successful_live_tools = set()
+        self.web_failures = 0
+        self.web_status = ""
         self.compacting = False
         self.compaction_reason = None
         self._last_assistant_message_end_fingerprint = None
@@ -2939,6 +2965,29 @@ class PiDeckBridge:
         self.turn_output_tokens = 0
         self.turn_decode_seconds = 0.0
         self._message_output_started_monotonic = None
+
+    def _observe_decode_delta(self, update: dict[str, Any]) -> None:
+        kind, delta = update.get("type"), update.get("delta")
+        if (kind not in ("thinking_delta", "reasoning_delta", "toolcall_delta", "text_delta")
+                or not isinstance(delta, str) or not delta
+                or not self.active_operation_id or self.abort_requested):
+            return
+        now = time.monotonic()
+        if self._message_output_started_monotonic is None:
+            self._message_output_started_monotonic = now
+            self._hidden_chars = self._reported_chars = 0
+            self._next_report = now
+        visible = kind == "text_delta"
+        if not visible:
+            self._hidden_chars += len(delta)
+        # Only cumulative counts cross the bridge. Flush the tail before visible text.
+        if self._hidden_chars > self._reported_chars and (visible or now >= self._next_report):
+            self._reported_chars = self._hidden_chars
+            self._next_report = now + 0.5
+            self.journal.append("DIAGNOSTIC", self.active_operation_id, self.session_id, {
+                "hiddenChars": self._hidden_chars,
+                "decodeDurationMs": round(1000 * (now - self._message_output_started_monotonic)),
+            })
 
     def _queue_output_delta(self, delta: str, operation_id: str | None) -> None:
         """Holds a lone first grapheme, then streams and coalesces the token hot path."""
@@ -3108,6 +3157,17 @@ class PiDeckBridge:
         )
 
     def _reject_missing_live_tool(self) -> None:
+        # The router already spent the two research attempts. Don't replay a terminal
+        # refusal as a missing-tool prompt or accept a model-only answer.
+        if "web_research" in self.required_live_tools and self.web_failures >= 2:
+            self.last_answer = ""
+            self._reset_output_delta()
+            self.answer_retry_message = None
+            self.active_failed_reason = (
+                "Поиск не дал проверенных данных" + self.web_status
+                + ". Уточните запрос или укажите прямую ссылку."
+            )
+            return
         self._reject_answer(
             "live_tool_required",
             LIVE_DATA_RETRY_MESSAGE,

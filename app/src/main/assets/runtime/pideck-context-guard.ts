@@ -209,7 +209,7 @@ export function pruneSupersededContext(messages: readonly unknown[]): unknown[] 
 	return applyPruning(messages, pruningMarkers(messages));
 }
 
-function pruningMarkers(messages: readonly unknown[]): Map<number, string> | undefined {
+function pruningMarkers(messages: readonly unknown[], prior?: Map<number, string>, urgent = false): Map<number, string> | undefined {
 	const calls = new Map<string, { name: string; input: UnknownRecord; key?: string; path?: string }>();
 	for (const message of messages) {
 		const candidate = record(message);
@@ -316,11 +316,13 @@ function pruningMarkers(messages: readonly unknown[]): Map<number, string> | und
 		const saved = Buffer.byteLength(text, "utf8") - Buffer.byteLength(marker, "utf8");
 		if (saved > 0) candidates.push({ index, marker, saved });
 	}
-	const selected = candidates.slice(0, PRUNE_MAX_RESULTS);
-	if (selected.reduce((total, item) => total + item.saved, 0) < PRUNE_MIN_SAVED_BYTES) {
-		return undefined;
-	}
-	return new Map(selected.map((item) => [item.index, item.marker]));
+	// Count only new savings. Charging the same 4 KiB on every request invalidates
+	// a reusable prefix even when only a few extra bytes would be reclaimed.
+	const selected = candidates.filter(c => !prior?.has(c.index)).slice(0, PRUNE_MAX_RESULTS - (prior?.size ?? 0));
+	if (!selected.length || (!urgent && selected.reduce((n, c) => n + c.saved, 0) < PRUNE_MIN_SAVED_BYTES)) return prior;
+	const markers = new Map(prior);
+	for (const c of selected) markers.set(c.index, c.marker);
+	return markers;
 }
 
 function applyPruning(messages: readonly unknown[], replacements?: Map<number, string>): unknown[] {
@@ -388,18 +390,17 @@ export default function (pi: ExtensionAPI) {
 	pi.on("context", (event, context) => {
 		remaining = Infinity;
 		const usage = guardUsage(context);
-		let markers: Map<number, string> | undefined;
+		if (pruned && (event.messages.length < pruned.count
+			|| prefixDigest(event.messages.slice(0, pruned.count)) !== pruned.digest)) pruned = undefined;
+		let markers = pruned?.markers;
 		if (underContextPressure(usage, event.messages)) {
-			markers = pruningMarkers(event.messages);
-			const digest = markers && prefixDigest(event.messages);
-			pruned = markers && digest ? { count: event.messages.length, digest, markers } : undefined;
-		} else if (pruned) {
-			if (event.messages.length < pruned.count
-				|| prefixDigest(event.messages.slice(0, pruned.count)) !== pruned.digest) {
-				pruned = undefined;
-				return undefined;
+			const urgent = !!markers && !!usage?.tokens && usage.tokens >= usage.contextWindow * 0.9;
+			const next = pruningMarkers(event.messages, markers, urgent);
+			if (next && next !== markers) {
+				markers = next;
+				const digest = prefixDigest(event.messages);
+				pruned = digest ? { count: event.messages.length, digest, markers } : undefined;
 			}
-			markers = pruned.markers;
 		}
 		if (!markers) return undefined;
 		return { messages: applyPruning(event.messages, markers) as typeof event.messages };

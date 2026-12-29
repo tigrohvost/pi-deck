@@ -92,8 +92,14 @@ public final class ContextStatusLayoutDeviceTest {
         TextView progressView = progressMetric.get();
         assertNotNull(progressView);
         assertEquals(1, progressView.getLineCount());
-        assertEquals(contextView.getParent(), progressView.getParent());
-        assertTrue(progressView.getRight() <= contextView.getLeft());
+        // The status label and dot share a pill. Compare the pill and CTX in row coordinates.
+        ViewGroup pill = (ViewGroup) progressView.getParent();
+        assertEquals(contextView.getParent(), pill.getParent());
+        assertEquals(0, progressView.getLayout().getEllipsisCount(0));
+        assertTrue(progressView.getRight() <= pill.getWidth());
+        assertTrue(pill.getRight() <= contextView.getLeft());
+        assertTrue(pill.getTop() < contextView.getBottom());
+        assertTrue(contextView.getTop() < pill.getBottom());
         assertTrue(progressView.getContentDescription().toString().contains("00:59"));
     }
 

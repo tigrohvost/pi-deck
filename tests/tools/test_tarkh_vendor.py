@@ -43,9 +43,9 @@ class TarkhVendorTest(unittest.TestCase):
         schema = json.loads((ROOT / "schemas/models-v2.schema.json").read_text())
         constraint = schema["$defs"]["model"]["allOf"][0]["then"]["properties"]["runtime"]["properties"]
         self.assertEqual(runtime["minimumLlamaCppVersion"], release["build"])
-        for name in ("recommendedContext", "maximumTestedContext"):
-            self.assertEqual(compatibility["tarkh"][name], 16384)
-            self.assertEqual(runtime[name], 16384)
+        for name, size in (("recommendedContext", 16384), ("maximumTestedContext", 65536)):
+            self.assertEqual(compatibility["tarkh"][name], size)
+            self.assertEqual(runtime[name], size)
         for name in ("minimumLlamaCppVersion", "recommendedContext", "maximumTestedContext"):
             self.assertEqual(constraint[name]["const"], runtime[name])
 

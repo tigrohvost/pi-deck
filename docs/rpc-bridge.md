@@ -170,15 +170,27 @@ For an explicit live-data request, the bridge also requires a successful
 once with a targeted instruction if the model searches local files or answers
 from memory, and fails clearly after a second miss.
 
-For assistant messages, the bridge accumulates provider-reported output-token
-usage and decode time between the first output delta and `message_end`.
-The generated Pi provider config explicitly enables streaming usage, causing
-Pi's OpenAI adapter to request `stream_options.include_usage` from the pinned
-llama.cpp b10092 server.
-Terminal turn events may therefore include bounded `outputTokens`,
-`decodeDurationMs`, `tokensPerSecond` and `speedEstimated=false`. Android uses
-an explicitly approximate character-based rate while streaming, then replaces
-it with these exact provider-usage metrics when the turn settles.
+### Generation speed
+
+Pi 1.12.0 normalizes streamed reasoning into `thinking_delta`. The bridge
+counts nonempty reasoning and tool argument fragments for the active operation.
+It publishes a `DIAGNOSTIC` with cumulative `hiddenChars` for the assistant
+message and `decodeDurationMs` since the first generated fragment. The first
+update is immediate, followed by at most two per second and a flush before
+visible text. The event carries no private text, partial message or tool arguments.
+
+Android adds this count to visible `MODEL_OUTPUT_DELTA` characters once. Only
+the first visible fragment starts the answer in the transcript. The graph
+prefers a recent engine decode rate, with a character-based estimate marked
+≈ as fallback. Prefill has its own label. Tool execution and rejected answers
+reset the stream clock. Without a stream or engine measurement the app waits
+for data.
+
+The bridge sums provider-reported `usage.output` and per-message decode time
+through `message_end`, excluding prompt ingestion and tool execution. Pi's
+`usage.reasoning` is already included in `usage.output`. Terminal events with
+valid measurements report `outputTokens`, `decodeDurationMs`, `tokensPerSecond`
+and `speedEstimated=false`.
 
 Pi 0.82.1 also subtracts a fixed 4096-token hosted-provider safety margin when
 it derives `max_tokens`. PI//DECK advertises Pi a virtual context window equal

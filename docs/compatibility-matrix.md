@@ -1,14 +1,14 @@
 # Compatibility matrix
 
-## 0.3.0-alpha33
+## 0.3.0-alpha39
 
 | Component | Version | Verification |
 |---|---|---|
-| π//DECK | 0.3.0-alpha33, version code 41, runtime contract 65 | Android API 26+, arm64. In-place upgrade on an SM-S918B running Android 17 |
+| π//DECK | 0.3.0-alpha39, version code 47, runtime contract 65 | Android API 26+, arm64. In-place upgrade on an SM-S918B running Android 17 |
 | Termux and Termux:API | F-Droid 0.118.3 and 0.54.1 | Both APKs match the trusted signer. The API add-on is optional for wake locks |
 | Pi | @earendil-works/pi-coding-agent 1.12.0 | npm tarball integrity, CLI version and real JSONL RPC tests. The CLI requires Node.js 22.19.0 or newer |
 | Termux packages | Node.js 26.15.1, npm 12.2.3, Python 3.14.11, Git 2.98.0 | Versions observed on the phone. The installer resolves packages through Termux, so these are examples rather than exact pins |
-| Qwen4 | Tarkh 2.4.2, 16,384 tokens by default | Local health and telemetry, agent turns, one file lookup and an HTTPS page read |
+| Qwen4 | Tarkh 2.4.2, 16,384 tokens by default, optional 32K and 64K | Startup and window selection tested on SM-S918B. Recall at 32K and 64K remains unverified |
 | Other native runtimes | llama.cpp b13159 with project patches, model-specific sidecars | See [the native manifest](../app/src/main/assets/native-runtime.json) for the build, patch and file hashes |
 | Model catalog | Schema 2, nine entries | [The catalog](../app/src/main/assets/models-v2.json) records model-specific constraints. A listed model may still be experimental |
 

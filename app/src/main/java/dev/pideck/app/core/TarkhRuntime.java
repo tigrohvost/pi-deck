@@ -69,7 +69,7 @@ final class TarkhRuntime {
     static List<String> argumentsForDevice(File model, int contextTokens, int threads, int port,
                                            String manufacturer, String deviceModel) {
         List<String> base = arguments(model, contextTokens, threads, port);
-        if (!TarkhFiles.MODEL.equals(model.getName()) || contextTokens != 16384 || threads != 5
+        if (!TarkhFiles.MODEL.equals(model.getName()) || contextTokens < TarkhFiles.DEFAULT_CONTEXT || threads != 5
                 || !"samsung".equalsIgnoreCase(manufacturer) || !"SM-S918B".equals(deviceModel)) {
             return base;
         }
@@ -91,9 +91,10 @@ final class TarkhRuntime {
             throw new IOException("Tarkh launch credentials unavailable or stale");
         }
         environment.put("LLAMA_API_KEY", token);
-        // Tarkh 2.4.2 automatically selects sparse attention at 16K.
-        // Keep dense attention for retrieving distant entries in this window.
-        if (Integer.valueOf(16384).equals(launch.get("context_tokens"))) {
+        // Keep full attention through 32K. At 64K allow Tarkh 2.4.2 to select
+        // BinKV-Q4 and, where appropriate, temporary MFlashKV in the app cache.
+        Object window = launch.get("context_tokens");
+        if (Integer.valueOf(TarkhFiles.DEFAULT_CONTEXT).equals(window) || Integer.valueOf(32768).equals(window)) {
             environment.put("QUANTA_AUTO_BINKV", "0");
         }
     }

@@ -1,5 +1,6 @@
 package dev.pideck.app.ui;
 
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
@@ -8,6 +9,7 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -26,6 +28,8 @@ public final class TelemetryView extends LinearLayout {
     private final Metric speed;
     private final Metric memory;
     private final Metric temperature;
+    private boolean active;
+    private boolean computing;
 
     public TelemetryView(Context context, DeckStyle style, Palette palette, UiLanguage language) {
         super(context);
@@ -33,7 +37,9 @@ public final class TelemetryView extends LinearLayout {
         this.palette = palette;
         setOrientation(HORIZONTAL);
         setBaselineAligned(false);
-        setPadding(style.dp(8), style.dp(4), style.dp(8), style.dp(4));
+        // Keep the panel below 72dp at larger text scales without shrinking the readings.
+        int inset = style.dp(style.textScale() > 1f ? 2 : 4);
+        setPadding(style.dp(8), inset, style.dp(8), inset);
         setBackgroundColor(palette.background);
         speed = new Metric(context, style, palette, language.pick("Скорость", "Speed"), palette.accent);
         memory = new Metric(context, style, palette, language.pick("Память", "Memory"), palette.muted);
@@ -51,17 +57,57 @@ public final class TelemetryView extends LinearLayout {
         temperature.graph.clear();
     }
 
+    public void setActivity(boolean active, boolean computing) {
+        if (this.active == active && this.computing == computing) return;
+        this.active = active;
+        this.computing = computing;
+        speed.label.setText(language.pick("Скорость", "Speed"));
+        if (active) {
+            showPending();
+            return;
+        }
+        speed.graph.waiting(false);
+        speed.reading(number(0) + language.pick(" ток/с", " tok/s"), palette.accent,
+                language.pick("Генерация завершена", "Generation stopped"));
+    }
+
+    private void showPending() {
+        String text = computing ? language.pick("Замер…", "Measuring…")
+                : language.pick("Инструмент", "Tool in use");
+        speed.graph.waiting(computing);
+        speed.reading(text, palette.accent, computing
+                ? language.pick("Жду первую метрику движка", "Waiting for an engine sample")
+                : language.pick("Работает инструмент, генерация на паузе",
+                        "A tool is running. Generation is paused."));
+    }
+
     public void addSample(long timeMs, double tokensPerSecond, boolean estimated,
                           long usedBytes, long totalBytes, double batteryCelsius) {
+        addSample(timeMs, tokensPerSecond, estimated, usedBytes, totalBytes, batteryCelsius, false);
+    }
+
+    public void addSample(long timeMs, double tokensPerSecond, boolean estimated,
+                          long usedBytes, long totalBytes, double batteryCelsius, boolean prompt) {
         boolean knownSpeed = Double.isFinite(tokensPerSecond) && tokensPerSecond >= 0;
-        String speedText = knownSpeed
-                ? (estimated && tokensPerSecond > 0 ? "≈" : "") + number(tokensPerSecond)
-                    + language.pick(" ток/с", " tok/s") : "—";
-        speed.update(timeMs, knownSpeed ? tokensPerSecond : Double.NaN, 0, 10,
-                speedText, palette.accent,
-                language.pick("Скорость генерации", "Generation speed") + ": " + speedText
-                        + (estimated ? language.pick(". Оценка по тексту.", ". Estimated from text.")
-                        : language.pick(". По данным движка.", ". Reported by the engine.")));
+        boolean pending = active && (!computing || !knownSpeed || tokensPerSecond == 0);
+        speed.label.setText(prompt && !pending ? language.pick("Контекст", "Prefill")
+                : language.pick("Скорость", "Speed"));
+        if (pending) {
+            showPending();
+            speed.graph.add(timeMs, Double.NaN, 0, 10);
+        } else {
+            speed.graph.waiting(false);
+            String speedText = knownSpeed
+                    ? (estimated && tokensPerSecond > 0 ? "≈" : "") + number(tokensPerSecond)
+                        + language.pick(" ток/с", " tok/s") : "—";
+            String title = prompt ? language.pick("Обработка контекста", "Prompt processing")
+                    : language.pick("Скорость генерации", "Generation speed");
+            speed.update(timeMs, knownSpeed ? tokensPerSecond : Double.NaN, 0, 10,
+                    speedText, prompt ? palette.ok : palette.accent,
+                    title + " · " + speedText + (estimated
+                            ? language.pick(". Оценка.", ". Estimated.")
+                            : language.pick(". По данным движка.", ". Reported by the engine.")));
+        }
 
         boolean knownMemory = totalBytes > 0 && usedBytes >= 0 && usedBytes <= totalBytes;
         String memoryText = knownMemory ? number(usedBytes / GIB) + language.pick(" ГБ", " GiB") : "—";
@@ -88,6 +134,7 @@ public final class TelemetryView extends LinearLayout {
     }
 
     private static final class Metric extends LinearLayout {
+        private final TextView label;
         private final TextView value;
         private final Sparkline graph;
         private String lastDescription = "";
@@ -98,7 +145,7 @@ public final class TelemetryView extends LinearLayout {
             setPadding(style.dp(8), style.dp(4), style.dp(8), style.dp(4));
             setMinimumHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-            TextView label = style.monoLabel(title, palette.muted);
+            label = style.monoLabel(title, palette.muted);
             label.setSingleLine(true);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -129,12 +176,16 @@ public final class TelemetryView extends LinearLayout {
 
         void update(long timeMs, double sample, double minimum, double maximum,
                     String text, int valueColor, String description) {
+            reading(text, valueColor, description);
+            graph.add(timeMs, sample, minimum, maximum);
+        }
+
+        void reading(String text, int valueColor, String description) {
             value.setText(text);
             value.setTextColor(valueColor);
             lastDescription = description;
             setContentDescription(description);
             setTooltipText(description);
-            graph.add(timeMs, sample, minimum, maximum);
         }
     }
 
@@ -156,6 +207,7 @@ public final class TelemetryView extends LinearLayout {
         private long now;
         private double minimum;
         private double maximum = 1;
+        private boolean waiting;
 
         Sparkline(Context context, DeckStyle style, Palette palette, int color) {
             super(context);
@@ -181,6 +233,13 @@ public final class TelemetryView extends LinearLayout {
 
         void clear() {
             next = count = 0;
+            waiting = false;
+            invalidate();
+        }
+
+        void waiting(boolean waiting) {
+            if (this.waiting == waiting) return;
+            this.waiting = waiting;
             invalidate();
         }
 
@@ -263,6 +322,13 @@ public final class TelemetryView extends LinearLayout {
             paint.setStrokeWidth(stroke * 1.6f);
             paint.setColor(color);
             canvas.drawPath(path, paint);
+            if (waiting) {
+                boolean animate = ValueAnimator.areAnimatorsEnabled() && isShown();
+                float phase = animate ? (SystemClock.uptimeMillis() % 1_600L) / 1_600f : 0.5f;
+                float start = stroke + width * 0.8f * (1f - Math.abs(phase * 2f - 1f));
+                canvas.drawLine(start, bottom, start + width * 0.2f, bottom, paint);
+                if (animate) postInvalidateDelayed(80L);
+            }
             if (hasPoint && now - previous <= 6_000L) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(haloColor);

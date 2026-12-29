@@ -1,12 +1,10 @@
 package dev.pideck.app.core;
 
+import org.json.JSONObject;
+
 import java.util.Locale;
 
-/**
- * The timing of one running turn: when it began, when the first visible output arrived, and how
- * much has streamed since, so the deck can show elapsed time before output and a live rate after
- * it. A tool call or a rejected answer restarts the output clock without restarting the turn.
- */
+/** Tracks decode time separately from the first visible text and the overall turn. */
 public final class TurnClock {
     /** Too early a rate is noise from the first token's latency. */
     static final long FIRST_RATE_AFTER_MS = 250L;
@@ -14,34 +12,53 @@ public final class TurnClock {
     static final long RATE_INTERVAL_MS = 750L;
 
     private long startedAtMs;
-    private long firstOutputAtMs;
+    private long firstDecodeAtMs;
+    private long hiddenCharacters;
+    private boolean visibleOutput;
     private long streamedCharacters;
     private long lastRateUpdateMs;
 
     public void begin(long nowMs) {
         startedAtMs = nowMs;
-        firstOutputAtMs = 0L;
-        streamedCharacters = 0L;
-        lastRateUpdateMs = nowMs;
+        restartOutput(nowMs);
     }
 
     public void end() {
         startedAtMs = 0L;
-        firstOutputAtMs = 0L;
-        streamedCharacters = 0L;
+        restartOutput(0L);
     }
 
-    /** Records streamed output; true exactly when this is the first output of the segment. */
+    /** Cumulative per-message counts survive batching. They never start the visible answer. */
+    public boolean hiddenOutput(long nowMs, JSONObject payload) {
+        Object count = payload.opt("hiddenChars");
+        Object duration = payload.opt("decodeDurationMs");
+        if (!(count instanceof Integer || count instanceof Long)
+                || !(duration instanceof Integer || duration instanceof Long)) return false;
+        long characters = ((Number) count).longValue();
+        long elapsed = ((Number) duration).longValue();
+        if (characters <= hiddenCharacters || characters > 100_000_000L
+                || elapsed < 0 || elapsed > 3_600_000L) return false;
+        hiddenCharacters = characters;
+        // The bridge times generation before Android polls. A replayed batch can arrive at once.
+        firstDecodeAtMs = nowMs - elapsed;
+        return true;
+    }
+
+    /** Returns true only for the first visible fragment, even after a long reasoning block. */
     public boolean output(long nowMs, int characters) {
-        boolean first = firstOutputAtMs == 0L;
-        if (first) firstOutputAtMs = nowMs;
-        streamedCharacters += Math.max(0, characters);
+        if (characters <= 0) return false;
+        boolean first = !visibleOutput;
+        if (first && hiddenCharacters == 0L) firstDecodeAtMs = nowMs;
+        visibleOutput = true;
+        streamedCharacters += characters;
         return first;
     }
 
-    /** A tool call or a discarded answer: the next output starts a fresh rate. */
+    /** A tool call or a discarded answer starts a fresh decode segment. */
     public void restartOutput(long nowMs) {
-        firstOutputAtMs = 0L;
+        firstDecodeAtMs = 0L;
+        visibleOutput = false;
+        hiddenCharacters = 0L;
         streamedCharacters = 0L;
         lastRateUpdateMs = nowMs;
     }
@@ -50,9 +67,9 @@ public final class TurnClock {
         return startedAtMs > 0L;
     }
 
-    /** Before the first output the deck shows the phase and elapsed time instead of a rate. */
+    /** The phase ticker stays visible during reasoning, independently of the graph. */
     public boolean awaitingFirstOutput() {
-        return startedAtMs > 0L && firstOutputAtMs == 0L;
+        return startedAtMs > 0L && !visibleOutput;
     }
 
     public long startedAtMs() {
@@ -65,8 +82,8 @@ public final class TurnClock {
 
     /** Whether a new live rate is due; consumes the slot when it is. */
     public boolean rateDue(long nowMs) {
-        if (firstOutputAtMs <= 0L
-                || nowMs - firstOutputAtMs < FIRST_RATE_AFTER_MS
+        if ((!visibleOutput && hiddenCharacters == 0L)
+                || nowMs - firstDecodeAtMs < FIRST_RATE_AFTER_MS
                 || nowMs - lastRateUpdateMs < RATE_INTERVAL_MS) {
             return false;
         }
@@ -75,7 +92,7 @@ public final class TurnClock {
     }
 
     public GenerationSpeed speed(long nowMs) {
-        return GenerationSpeed.fromStreaming(streamedCharacters, nowMs - firstOutputAtMs);
+        return GenerationSpeed.fromStreaming(streamedCharacters + hiddenCharacters, nowMs - firstDecodeAtMs);
     }
 
     public static String formatElapsed(long seconds) {

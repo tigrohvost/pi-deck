@@ -233,6 +233,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     /** Start, first output and streamed size of the running turn. */
     private final TurnClock turnClock = new TurnClock();
     private String inferencePhase = "";
+    private long modelPhaseStartedAt;
     private String pendingPromptAfterCompaction;
     private boolean pendingPlanAfterCompaction;
     private String pendingPromptAfterNewSession;
@@ -255,7 +256,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private final RuntimeTelemetry.Listener telemetryObserver = sample ->
             deck.addTelemetrySample(sample.timeMs(), sample.speed(), sample.estimated(),
-                    sample.usedRam(), sample.totalRam(), sample.batteryCelsius());
+                    sample.usedRam(), sample.totalRam(), sample.batteryCelsius(), sample.prompt());
 
     private final Runnable inferenceProgressTicker = new Runnable() {
         @Override
@@ -267,7 +268,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             long elapsedSeconds = turnClock.elapsedSeconds(now);
             // The server's own log reports prefill and thinking progress; until it does (the
             // first report needs ~3 s of work) the phase and elapsed time are all there is.
-            ServerProgress progress = selectedModel.isTarkh() ? null : ServerProgress.latestSince(turnClock.startedAtMs());
+            ServerProgress progress = turnPhase == TurnPhase.TOOL ? null
+                    : ServerProgress.latestSince(Math.max(modelPhaseStartedAt, now - 12_000L));
             // A fully read prompt is no longer news: the phase (thinking, tool) says what follows.
             if (progress != null && progress.promptComplete()) progress = null;
             deck.setGenerationProgress(progress != null
@@ -1742,7 +1744,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 deck.addTrace(
                         traceVerb(trace.verb),
                         traceArgument(trace.argument),
-                        trace.error ? t("ошибка", "error") : ""
+                        trace.error ? t("ошибка", "error") : t("готово", "done")
                 );
             }
             transcript.save(deck.entries());
@@ -2993,6 +2995,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         GenerationSpeed speed = turnClock.speed(now);
         if (speed == null) return;
         RuntimeTelemetry.get(this).recordStreamingSpeed(speed);
+        if (turnPhase != TurnPhase.WRITING) return;
         deck.setGenerationSpeed(speed);
         setBusy(true, t("Печатает ответ", "Writing answer"));
     }
@@ -3020,6 +3023,12 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private String inferenceOperationId = "";
 
     private void setInferenceActive(boolean active, String phase) {
+        boolean computing = active && turnPhase != TurnPhase.TOOL && turnPhase != TurnPhase.REJECTED;
+        if (!inferenceActive || !computing || modelPhaseStartedAt == 0L) {
+            modelPhaseStartedAt = computing ? SystemClock.uptimeMillis() : 0L;
+        }
+        RuntimeTelemetry.get(this).setModelComputing(computing);
+        deck.setTelemetryActivity(active, computing);
         inferenceActive = active;
         if (!active) turnPhase = null;
         inferencePhase = active ? (phase == null ? "" : phase) : "";
@@ -4881,11 +4890,20 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         }
     }
 
-    private void showPrefill(BridgeEvent event) {
-        if (!selectedModel.isTarkh() || event.operationId == null
-                || !event.operationId.equals(operations.activeOperationId()) || !busy) return;
-        String label = PrefillStatus.label(event.payload, selectedModel.recommendedContext, uiLanguage);
-        if (label == null) return;
+    private void showModelProgress(BridgeEvent event) {
+        if (event.operationId == null || !event.operationId.equals(operations.activeOperationId())
+                || !busy || turnPhase == TurnPhase.TOOL || turnPhase == TurnPhase.REJECTED) return;
+        String label;
+        if (turnClock.hiddenOutput(SystemClock.uptimeMillis(), event.payload)) {
+            updateStreamingRate();
+            // A completed prefill can still be displayed when hidden generation starts.
+            if (turnPhase != TurnPhase.THINKING) return;
+            label = turnPhase.progressLabel(uiLanguage, null);
+        } else {
+            if (!selectedModel.isTarkh()) return;
+            label = PrefillStatus.label(event.payload, selectedModel.recommendedContext, uiLanguage);
+        }
+        if (label == null || label.equals(inferencePhase)) return;
         inferencePhase = label;
         deck.setExecutionLabel(label);
         deck.setGenerationProgress(label);
@@ -4912,7 +4930,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             default -> true;
         };
         switch (event.type) {
-            case DIAGNOSTIC -> showPrefill(event);
+            case DIAGNOSTIC -> showModelProgress(event);
             case BRIDGE_READY -> {
                 // Journal replay may include another window or the previous model.
                 if (!selectedModel.matchesRuntime(event.payload)) break;
@@ -5003,7 +5021,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     deck.flushStreaming();
                     String verb = traceVerb(event.payload.optString("toolName", "tool"));
                     String argument = traceArgument(event.payload.optString("args", ""));
-                    deck.addTrace(verb, argument, "");
+                    deck.startTrace(event.operationId.toString(), traceCallId(event), verb, argument);
                     transcript.save(deck.entries());
                     // The row is what makes a long turn legible, so it moves on every event.
                     turnPhase = TurnPhase.TOOL;
@@ -5013,6 +5031,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 }
             }
             case TOOL_CALL_COMPLETED -> {
+                if (event.operationId == null
+                        || !event.operationId.equals(operations.activeOperationId())) break;
                 boolean failed = event.payload.optBoolean("isError", false);
                 String verification = event.payload.optString("verificationStatus", "");
                 String verdict = switch (verification) {
@@ -5026,15 +5046,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     case "infra_error" -> t("ошибка окружения", "runner error");
                     default -> "";
                 };
-                deck.completeTrace(!verdict.isBlank() ? verdict : failed
-                        ? t("ошибка", "error")
-                        : t("готово", "done"));
-                if (failed) {
-                    append(ConsoleEntry.Channel.ERROR,
-                            t("Инструмент ", "Tool ")
-                                    + event.payload.optString("toolName", "tool")
-                                    + t(" вернул ошибку.\n", " returned an error.\n")
-                                    + event.payload.optString("resultPreview"));
+                String detail = !verdict.isBlank() ? verdict : failed
+                        ? t("ошибка", "error") : t("готово", "done");
+                String error = failed ? ConsoleEntry.toolFailure(
+                        event.payload.optString("resultPreview", ""),
+                        t("Инструмент не выполнил действие.", "The tool could not complete this action.")
+                ) : "";
+                if (deck.completeTrace(event.operationId.toString(), traceCallId(event),
+                        traceVerb(event.payload.optString("toolName", "tool")), detail, error)) {
+                    transcript.save(deck.entries());
                 }
             }
             case SESSION_STATS_CHANGED -> {
@@ -5145,6 +5165,9 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         cancelWatchdog(event.operationId);
         if (record.kind == OperationKind.AGENT_TURN) {
             acknowledgeRpcPrompt(event.operationId);
+            deck.finishPendingTraces(event.operationId.toString(),
+                    event.type == BridgeEvent.Type.TURN_ABORTED
+                            ? t("Отменено", "Cancelled") : t("Нет результата", "No result"));
         }
         setBusy(false, null);
         thermalWarned = false;
@@ -5849,6 +5872,10 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     /** The gate renames the mutating built-ins; the trace shows the verb the user recognises. */
+    private static String traceCallId(BridgeEvent event) {
+        return event.payload.isNull("toolCallId") ? "" : event.payload.optString("toolCallId", "");
+    }
+
     private String traceVerb(String toolName) {
         String verb = toolName == null ? "tool" : toolName.trim();
         if (verb.startsWith("pideck_")) verb = verb.substring("pideck_".length());

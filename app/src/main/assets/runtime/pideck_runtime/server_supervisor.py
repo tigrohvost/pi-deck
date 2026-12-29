@@ -229,6 +229,7 @@ def strict_health(port: int, model_id: str, api_key: str, context: int | None = 
                 if path == "/health" and (
                     body.get("status") != "ok"
                     or type(body.get("max_ctx")) is not int or body["max_ctx"] not in TARKH_WINDOWS
+                    or type(body.get("kv_max")) is not int or body["kv_max"] != body["max_ctx"]
                     or (context is not None and body["max_ctx"] != context)
                     or body.get("engine_version") != EXTERNAL_RUNTIME_BUILDS["tarkh"].removeprefix("tarkh-")
                 ):

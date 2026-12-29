@@ -143,6 +143,17 @@ test("failed direct and fallback reads leave no URL cache entry", async () => {
 	assert.deepEqual(f.calls, [a, jina(a), a]);
 });
 
+test("fallback HTTP errors are not evidence or cache entries", async () => {
+	const f = await fixture([a]);
+	const warning = "Warning: Target URL returned error 404: Not Found";
+	f.page = url => url === a ? failed() : new Response("Title: Demo\n" + warning + "\nMarkdown Content:\nError");
+	await assert.rejects(f.run(a), /HTTP 404/);
+	assert.equal((await f.run("query")).details.readCount, 0);
+	f.page = url => url === a ? failed() : new Response("Markdown Content:\n" + warning);
+	assert.equal((await f.run(a)).details.cached, false);
+	assert.equal(f.count(jina(a)), 3);
+});
+
 test("pre-cancelled calls reject even on URL and query cache hits", async () => {
 	const f = await fixture([a]);
 	await f.run("query");

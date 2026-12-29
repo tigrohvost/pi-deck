@@ -18,8 +18,8 @@ public class QwenWindowTest {
         ModelCatalog catalog = ModelCatalog.parse(new String(Files.readAllBytes(Path.of("src/main/assets/models-v2.json")), java.nio.charset.StandardCharsets.UTF_8));
         ModelSpec stock = catalog.byId(TarkhFiles.ID).orElseThrow();
         assertEquals(16384, stock.recommendedContext);
-        assertEquals(16384, stock.maximumTestedContext);
-        assertEquals(List.of(4096, 8192, 12288, 16384), TarkhFiles.CONTEXTS);
+        assertEquals(65536, stock.maximumTestedContext);
+        assertEquals(List.of(4096, 8192, 12288, 16384, 32768, 65536), TarkhFiles.CONTEXTS);
         for (int tokens : TarkhFiles.CONTEXTS) {
             ModelCatalog active = catalog.withTarkhContext(tokens);
             ModelSpec model = active.byId(TarkhFiles.ID).orElseThrow();
@@ -39,7 +39,7 @@ public class QwenWindowTest {
             assertEquals(tokens, active.withTarkhContext(8192).withTarkhContext(tokens)
                     .byId(TarkhFiles.ID).orElseThrow().recommendedContext);
         }
-        for (int bad : new int[]{-1,0,2048,8191,8193,16383,16385,32768,Integer.MAX_VALUE}) {
+        for (int bad : new int[]{-1,0,2048,8191,8193,16383,16385,24576,32767,32769,65535,65537,131072,Integer.MAX_VALUE}) {
             assertThrows(IllegalArgumentException.class, () -> catalog.withTarkhContext(bad));
             assertThrows(IllegalArgumentException.class, () -> TarkhRuntime.arguments(new File("/tmp/m"), bad, 5, 8080));
         }
@@ -67,13 +67,13 @@ public class QwenWindowTest {
         values.put("selected_model", TarkhFiles.ID);
         values.put("access_profile_v1", "read_only");
         values.put("qwen4_context_v1", 12288);
-        for (int choice : new int[]{16384, 8192, 4096, 12288, 16384, 8192}) {
+        for (int choice : new int[]{16384, 8192, 4096, 12288, 16384, 32768, 65536, 8192}) {
             preferences(values).setTarkhContext(choice);
             assertEquals(choice, preferences(values).tarkhContext());
             assertEquals(Map.of("qwen4_context_v1", choice,
                     "selected_model", TarkhFiles.ID, "access_profile_v1", "read_only"), values);
         }
-        assertThrows(IllegalArgumentException.class, () -> preferences(values).setTarkhContext(32768));
+        assertThrows(IllegalArgumentException.class, () -> preferences(values).setTarkhContext(65537));
         assertEquals(8192, preferences(values).tarkhContext());
         for (Object bad : List.of(0, 8193, "4096", 12288L, true)) {
             values.put("qwen4_context_v1", bad);
@@ -97,6 +97,15 @@ public class QwenWindowTest {
                     default -> throw new AssertionError(method.getName());
                 });
         return new DeckPreferences(prefs, prefs);
+    }
+
+    @Test public void extendedWindowProgressIsBoundedByTheActualWindow() throws Exception {
+        JSONObject data = new JSONObject().put("processed", 49152).put("total", 65536);
+        JSONObject frame = new JSONObject().put("prefill", data);
+        assertEquals("Читаю 49152/65536 · 75%", PrefillStatus.label(frame, 65536, UiLanguage.RUSSIAN));
+        assertNull(PrefillStatus.label(frame, 32768, UiLanguage.ENGLISH));
+        data.put("total", 65537);
+        assertNull(PrefillStatus.label(frame, 65536, UiLanguage.ENGLISH));
     }
 
     @Test public void progressAcceptsSixteenKOnlyAtTheMatchingWindow() throws Exception {

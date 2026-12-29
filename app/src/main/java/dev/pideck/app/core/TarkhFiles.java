@@ -12,6 +12,8 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.IntConsumer;
 
@@ -26,8 +28,9 @@ public final class TarkhFiles {
     public static final long TOTAL = WEIGHTS + PLE;
 
     public static final int DEFAULT_CONTEXT = 16384;
-    public static final int MAX_CONTEXT = 16384;
-    public static final List<Integer> CONTEXTS = List.of(4096, 8192, 12288, 16384);
+    public static final int MAX_CONTEXT = 65536;
+    public static final List<Integer> CONTEXTS = Collections.unmodifiableList(
+            Arrays.asList(4096, 8192, 12288, DEFAULT_CONTEXT, 32768, MAX_CONTEXT));
 
     public static boolean supportsContext(int context) {
         return CONTEXTS.contains(context);

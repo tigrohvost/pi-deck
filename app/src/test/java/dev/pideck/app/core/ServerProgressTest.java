@@ -55,6 +55,38 @@ public class ServerProgressTest {
     }
 
     @Test
+    public void tarkhUsesCountsAndCurrentDecodeSpeed() {
+        ServerProgress prompt = ServerProgress.parse(
+                "[chat:prefill] 13817/13823 (100.0%) | 26.7 tok/s | 517.6s elapsed | eta 0s", 100L);
+        assertNotNull(prompt);
+        assertFalse(prompt.promptComplete());
+        assertEquals(13817d / 13823, prompt.fraction, 1e-9);
+        assertEquals(26.7d, prompt.tokensPerSecond, 1e-9);
+        assertEquals(517.6d, prompt.serverSeconds, 1e-9);
+        ServerProgress decode = ServerProgress.parse(
+                "[chat:live] gen=31 tok | avg=7.8 tok/s | cur=8.5 tok/s", 200L);
+        assertNotNull(decode);
+        assertEquals(ServerProgress.Kind.DECODE, decode.kind);
+        assertEquals(31, decode.tokens);
+        assertEquals(8.5d, decode.tokensPerSecond, 1e-9);
+        assertNull(ServerProgress.parse("[chat:live] gen=31 tok | avg=7.8 tok/s | cur=0 tok/s", 300L));
+        assertNull(ServerProgress.parse("[chat:prefill] 3/2 (150%) | 28 tok/s | 1.0s elapsed", 400L));
+    }
+
+    @Test
+    public void tarkhPhaseBoundariesDiscardOldRates() throws IOException {
+        for (String boundary : new String[]{"[chat:live] prompt=13823 (cache=0) pp=26.7 tok/s",
+                "[chat] prompt=13823 (cache=0) pp=518327ms | gen=7 (7.78 tok/s)"}) {
+            ServerProgress.publish(ServerProgress.parse(DECODE_LINE, 10L));
+            byte[] bytes = (boundary + "\n").getBytes(StandardCharsets.UTF_8);
+            try (InputStream tap = new ServerProgress.Tap(new ByteArrayInputStream(bytes), () -> 20L)) {
+                while (tap.read() >= 0) { /* consume the complete line */ }
+            }
+            assertNull(ServerProgress.latestSince(0L));
+        }
+    }
+
+    @Test
     public void theRateOfOneTaskDrivesTheEstimate() {
         ServerProgress first = ServerProgress.parse(PROMPT_LINE, 10_000L);
         assertEquals(-1L, first.remainingSeconds(10_000L));

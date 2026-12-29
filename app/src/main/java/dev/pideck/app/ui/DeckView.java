@@ -509,38 +509,37 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         });
         streamScroll.setVerticalScrollBarEnabled(false);
         streamScroll.setClipToPadding(false);
-        FrameLayout streamFrame = new FrameLayout(context);
-        streamFrame.addView(streamScroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        console.addView(streamScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ));
-        // Reading an earlier answer is not interrupted by new output; this offers the jump.
+        // Give the jump action its own row only while reading earlier output.
+        // Overlaying the scroll view can obscure a line of text or a tool action.
         newOutputButton = style.chip(t("↓ Новое", "↓ New"), () -> {
             hideNewOutput();
             scrollToEnd();
         });
-        int chipInset = style.dp(8);
+        int chipInset = style.dp(6);
         newOutputButton.setTextColor(p.accent);
         newOutputButton.setBackground(new android.graphics.drawable.InsetDrawable(
                 style.pressable(p.panel, p.cardFillHover, p.accent, 20),
                 0, chipInset, 0, chipInset
         ));
+        // InsetDrawable replaces the padding supplied by chip(). Restore it last.
+        int horizontal = style.dp(16);
+        int vertical = chipInset + style.dp(8);
+        newOutputButton.setPadding(horizontal, vertical, horizontal, vertical);
         newOutputButton.setContentDescription(t(
                 "Прокрутить к новому ответу", "Scroll to the new output"
         ));
-        newOutputButton.setMinHeight(style.dp(48));
+        newOutputButton.setMinHeight(style.dp(DeckStyle.MIN_TOUCH_DP));
         newOutputButton.setVisibility(GONE);
-        FrameLayout.LayoutParams newOutputLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.END
-        );
-        newOutputLp.bottomMargin = style.dp(8);
-        streamFrame.addView(newOutputButton, newOutputLp);
+        LinearLayout.LayoutParams newOutputLp = wrap();
+        newOutputLp.gravity = Gravity.CENTER_HORIZONTAL;
+        newOutputLp.leftMargin = newOutputLp.rightMargin = horizontal;
+        console.addView(newOutputButton, newOutputLp);
         streamScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
             if (isNearStreamEnd()) hideNewOutput();
         });
-        console.addView(streamFrame, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ));
 
         LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -1295,6 +1294,15 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         telemetry.addSample(timeMs, speed, estimated, usedRam, totalRam, batteryCelsius);
     }
 
+    public void addTelemetrySample(long timeMs, double speed, boolean estimated,
+                                   long usedRam, long totalRam, double batteryCelsius, boolean prompt) {
+        telemetry.addSample(timeMs, speed, estimated, usedRam, totalRam, batteryCelsius, prompt);
+    }
+
+    public void setTelemetryActivity(boolean active, boolean computing) {
+        telemetry.setActivity(active, computing);
+    }
+
     public void setGenerationSpeed(GenerationSpeed speed) {
         // Live speed is already in the graph panel; exact totals remain on each answer.
         generationProgress = "";
@@ -1452,16 +1460,36 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         addEntry(ConsoleEntry.trace(verb, argument, detail));
     }
 
-    /** The result column of the call that is still open — duration, size, or a fault marker. */
-    public void completeTrace(String detail) {
-        if (openTrace == null || detail == null || detail.isEmpty()) return;
-        openTrace.completeLast(detail);
-        int last = entries.size() - 1;
-        if (last < 0 || !entries.get(last).isTrace()) return;
-        ConsoleEntry entry = entries.get(last);
-        entries.set(last, new ConsoleEntry(
-                entry.channel, entry.text, entry.time, entry.verb, detail
-        ));
+    public void startTrace(String operationId, String toolCallId, String verb, String argument) {
+        if (!toolCallId.isBlank()
+                && ConsoleEntry.pendingTrace(entries, operationId, toolCallId, verb) >= 0) return;
+        addEntry(ConsoleEntry.startTrace(operationId, toolCallId, verb, argument));
+    }
+
+    /** Calls may finish out of order, including after a newer trace group has opened. */
+    public boolean completeTrace(String operationId, String toolCallId, String verb,
+                                 String detail, String error) {
+        int index = ConsoleEntry.pendingTrace(entries, operationId, toolCallId, verb);
+        if (index < 0 || detail == null || detail.isBlank()) return false;
+        updateTrace(index, detail, error);
+        return true;
+    }
+
+    public void finishPendingTraces(String operationId, String detail) {
+        for (int i = 0; i < entries.size(); i++) {
+            if (entries.get(i).runningTrace(operationId)) updateTrace(i, detail, "");
+        }
+    }
+
+    private void updateTrace(int index, String detail, String error) {
+        ConsoleEntry previous = entries.get(index);
+        ConsoleEntry updated = previous.withResult(detail, error);
+        entries.set(index, updated);
+        for (int i = stream.getChildCount() - 1; i >= 0; i--) {
+            if (stream.getChildAt(i) instanceof TraceFeedView feed && feed.update(previous, updated)) {
+                break;
+            }
+        }
     }
 
     private void renderEntry(ConsoleEntry entry, boolean animate) {
@@ -1471,7 +1499,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 openTrace = new TraceFeedView(getContext(), style, language);
                 attachBlock(openTrace, animate);
             }
-            openTrace.add(entry.verb, entry.text, entry.detail);
+            openTrace.add(entry);
             if (WRITING_VERBS.contains(entry.verb.toLowerCase(Locale.ROOT))) {
                 lastWrittenPath = entry.text;
             }
@@ -1544,6 +1572,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
             entries.remove(0);
             View dropped = blocks.remove(0);
             if (!blocks.contains(dropped)) stream.removeView(dropped);
+            else if (dropped instanceof TraceFeedView feed) feed.removeFirstRow();
             if (streamingEntryIndex >= 0) streamingEntryIndex--;
         }
     }

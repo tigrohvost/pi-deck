@@ -1,10 +1,10 @@
-// Pi 1.12.0 drops SSE frames without choices. Observe the local stream in this RPC child.
+// Tarkh sends the role before progress. Stop observing on output.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { currentTestOperation } from "./pideck-run-tests.ts";
 
 export default function prefill(pi: ExtensionAPI) {
 	const limit = Number(process.env.PIDECK_REAL_CONTEXT_WINDOW);
-	if (![4096, 8192, 12288, 16384].includes(limit)) return;
+	if (![4096, 8192, 12288, 16384, 32768, 65536].includes(limit)) return;
 
 	const original = globalThis.fetch;
 	let request: { url: string; operationId: string; ctx: ExtensionContext } | undefined;
@@ -39,7 +39,12 @@ export default function prefill(pi: ExtensionAPI) {
 					if (skip || line.length > 256 || !line.startsWith("data: ")) { skip = false; continue; }
 					try {
 						const event = JSON.parse(line.slice(6));
-						if (event.choices) { done = true; break; }
+						if (event.choices) {
+							const c = event.choices[0];
+							if (c?.delta?.role === "assistant" && !c.finish_reason && Object.keys(c.delta).length === 1) continue;
+							done = true;
+							break;
+						}
 						const {processed, total} = event.prompt_progress || {};
 						if (!Number.isSafeInteger(total) || !Number.isSafeInteger(processed)
 							|| processed <= seen || processed > total || total > limit || (size && size !== total)) continue;

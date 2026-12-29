@@ -46,15 +46,15 @@ public final class RuntimeAssetBundle {
             "runtime/pideck-hashline-edit.ts",
             "runtime/pideck-run-tests.ts",
             "runtime/pideck-prefill.ts",
+            "runtime/pideck-permission-gate.ts",
             "runtime/pideck-code-nav.ts",
             "runtime/pideck-web-tools.ts",
             "runtime/pideck-tool-router.ts",
             "runtime/pideck-plan-ledger.ts",
-            "runtime/pideck-permission-gate.ts",
             "runtime/pideck_runtime/bridge.py",
+            "runtime/pideck_runtime/server_supervisor.py",
             "runtime/pideck_runtime/common.py",
             "runtime/pideck_runtime/launcher.py",
-            "runtime/pideck_runtime/server_supervisor.py",
             "runtime/pideck_runtime/__init__.py",
             "runtime/pideck-test-runner.py"
     };
@@ -302,7 +302,11 @@ public final class RuntimeAssetBundle {
             "    ", " = ", "const ", "return ", "string", "self.", "undefined", "message",
             "if (", "function ", "operation_id", "payload", "context", "error", "PIDECK_",
             " || ", " && ", "import ", "value", "process", "not ", "for ", "from ", "None",
-            " => ", "await ", "async ", "command", "operationId", "\n\t"
+            " => ", "await ", "async ", "command", "operationId", "\n\t",
+            "\t\t", " === ", " !== ", " == ", " != ", " is ", " in ", " and ", " or ",
+            "path", "request", "result", "session", "tool", "model", "text", "test", "data",
+            "target", "config", "name", "output", "input", "file", "status", "response",
+            "operation", "length", "true", "false", "type"
     };
 
     private static byte[] gzipAssets(byte[] packed) {

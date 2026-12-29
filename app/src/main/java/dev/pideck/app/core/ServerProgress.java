@@ -10,7 +10,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Live prompt-ingestion and decode progress read from llama-server's own log lines.
+ * Live prompt-ingestion and decode progress read from llama-server and Tarkh log lines.
  *
  * <p>The server reports prefill as {@code prompt processing, n_tokens = 917, progress = 0.64,
  * t = 9.79 s / 93.66 tokens per second} at batch boundaries, and decode as {@code n_decoded =
@@ -30,6 +30,12 @@ public final class ServerProgress {
     );
     private static final Pattern DECODE = Pattern.compile(
             "n_decoded =\\s*(\\d+), tg =\\s*([0-9.]+) t/s"
+    );
+    private static final Pattern TARKH_PROMPT = Pattern.compile(
+            "^\\[chat:prefill\\] (\\d+)/(\\d+) \\([0-9.]+%\\) \\| ([0-9.]+) tok/s \\| ([0-9.]+)s elapsed"
+    );
+    private static final Pattern TARKH_DECODE = Pattern.compile(
+            "^\\[chat:live\\] gen=(\\d+) tok \\| avg=[0-9.]+ tok/s \\| cur=([0-9.]+) tok/s"
     );
     private static final AtomicReference<ServerProgress> LATEST = new AtomicReference<>();
     private static final int MAX_LINE_BYTES = 1024;
@@ -67,6 +73,28 @@ public final class ServerProgress {
     public static ServerProgress parse(String line, long nowMs) {
         if (line == null) return null;
         try {
+            // Tarkh emits no task id. Use counts rather than its rounded percentage.
+            if (line.startsWith("[chat:prefill]")) {
+                Matcher prefill = TARKH_PROMPT.matcher(line);
+                if (!prefill.find()) return null;
+                long done = Long.parseLong(prefill.group(1));
+                long total = Long.parseLong(prefill.group(2));
+                double rate = Double.parseDouble(prefill.group(3));
+                double elapsed = Double.parseDouble(prefill.group(4));
+                if (done <= 0 || done > total || !Double.isFinite(elapsed)
+                        || !Double.isFinite(rate) || rate <= 0) return null;
+                return new ServerProgress(Kind.PROMPT, -1L, done, (double) done / total,
+                        elapsed, rate, Double.NaN, nowMs);
+            }
+            if (line.startsWith("[chat:live]")) {
+                Matcher live = TARKH_DECODE.matcher(line);
+                if (!live.find()) return null;
+                long generated = Long.parseLong(live.group(1));
+                double rate = Double.parseDouble(live.group(2));
+                if (generated <= 0 || !Double.isFinite(rate) || rate <= 0) return null;
+                return new ServerProgress(Kind.DECODE, -1L, generated, Double.NaN,
+                        Double.NaN, rate, Double.NaN, nowMs);
+            }
             Matcher task = TASK.matcher(line);
             long taskId = task.find() ? Long.parseLong(task.group(1)) : -1L;
             Matcher prompt = PROMPT.matcher(line);
@@ -215,7 +243,11 @@ public final class ServerProgress {
         private void observe(byte value) {
             if (value == '\n') {
                 String text = new String(line, 0, length, StandardCharsets.UTF_8);
-                publish(parse(text, clock.now()));
+                if (text.startsWith("[chat:live] prompt=") || text.startsWith("[chat] prompt=")) {
+                    ServerProgress.reset();
+                } else {
+                    publish(parse(text, clock.now()));
+                }
                 if (!listeningNotified && onListening != null && isListeningLine(text)) {
                     listeningNotified = true;
                     try {

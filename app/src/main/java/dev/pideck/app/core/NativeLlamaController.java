@@ -379,8 +379,9 @@ public final class NativeLlamaController {
             if (!TarkhRuntime.VERSION.equals(health.optString("engine_version"))) {
                 throw new IOException("Unexpected Tarkh engine version");
             }
-            if (health.optInt("max_ctx", -1) != model.recommendedContext) {
-                throw new IOException("Unexpected Tarkh context");
+            Integer requested = model.recommendedContext;
+            if (!requested.equals(health.opt("max_ctx")) || !requested.equals(health.opt("kv_max"))) {
+                throw new IOException("Tarkh could not provide the requested context (" + requested + ")");
             }
             // Tarkh deliberately exposes /health even when the key is missing. Probe a
             // protected endpoint before passing a credential to this generation.

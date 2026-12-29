@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "catalogVersion": "2026-12-27-tarkh-2.4.2",
+  "catalogVersion": "2026-12-28-tarkh-2.4.2",
   "models": [
     {
       "id": "qwen3.5-0.8b",
@@ -443,7 +443,7 @@
         "serverFlavor": "tarkh",
         "minimumLlamaCppVersion": "tarkh-2.4.2",
         "recommendedContext": 16384,
-        "maximumTestedContext": 16384,
+        "maximumTestedContext": 65536,
         "parallelSlots": 1,
         "requiresJinja": false,
         "serverArgs": [],

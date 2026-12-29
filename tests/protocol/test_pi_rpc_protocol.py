@@ -125,6 +125,19 @@ class FakeLlamaHandler(BaseHTTPRequestHandler):
         elif FRAGMENT_PROMPT_MARKER in latest_user_text:
             response_text = "О"
             chunks = self._text_chunks(response_text)
+        elif request.get("chat_template_kwargs", {}).get("enable_thinking"):
+            chunks = self._text_chunks("Done")
+            # The reasoning tokens are a subset of completion_tokens.
+            chunks[-1]["usage"]["completion_tokens_details"] = {"reasoning_tokens": 2}
+            role = chunks[0]["choices"][0]["delta"].pop("role")
+            chunks[:0] = [
+                {**chunks[0], "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                for delta in (
+                    {"role": role},
+                    {"reasoning_content": "Plan"},
+                    {"reasoning_content": " ahead"},
+                )
+            ]
         else:
             response_text = "PIDECK_RPC_OK"
             chunks = self._text_chunks(response_text)
@@ -744,6 +757,21 @@ class PiRpcProtocolTest(unittest.TestCase):
                     {"enable_thinking": True, "preserve_thinking": True},
                     routed_request.get("chat_template_kwargs"),
                 )
+                with self.subTest(stream="reasoning before visible text"):
+                    updates = [
+                        event["assistantMessageEvent"] for event in routed_events
+                        if event["type"] == "message_update"
+                    ]
+                    self.assertEqual(
+                        [("thinking_delta", "Plan"), ("thinking_delta", " ahead"),
+                         ("text_delta", "Done")],
+                        [(u["type"], u["delta"]) for u in updates if u["type"].endswith("_delta")],
+                    )
+                    usage = next(
+                        e["message"]["usage"] for e in routed_events
+                        if e["type"] == "message_end" and e["message"]["role"] == "assistant"
+                    )
+                    self.assertEqual((3, 2), (usage["output"], usage["reasoning"]))
                 self.assertFalse(
                     any(value.get("type") == "extension_error" for value in routed_events),
                     routed_events,

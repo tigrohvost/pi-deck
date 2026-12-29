@@ -130,6 +130,9 @@ public final class OperationCoordinator {
         if (record == null || record.state.isTerminal()) {
             throw new IllegalStateException("No running operation to abort");
         }
+        // Still dispatch the control RPC. Only the bridge knows whether the disconnected
+        // turn is running. Keep UNKNOWN eligible for reconciliation if delivery fails.
+        if (record.state == OperationState.UNKNOWN) return;
         if (record.state != OperationState.ABORT_REQUESTED) {
             store.transition(target, OperationState.ABORT_REQUESTED);
         }

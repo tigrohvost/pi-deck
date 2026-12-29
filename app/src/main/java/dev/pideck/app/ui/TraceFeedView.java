@@ -100,7 +100,11 @@ public final class TraceFeedView extends LinearLayout {
     }
 
     public void add(String verb, String argument, String detail) {
-        ToolRow row = new ToolRow(getContext(), verb, argument, detail);
+        add(ConsoleEntry.trace(verb, argument, detail));
+    }
+
+    void add(ConsoleEntry entry) {
+        ToolRow row = new ToolRow(getContext(), entry);
         rows.add(row);
         addView(row, fullWidth());
         applyCollapse();
@@ -108,7 +112,24 @@ public final class TraceFeedView extends LinearLayout {
 
     public void completeLast(String detail) {
         if (rows.isEmpty() || detail == null || detail.isBlank()) return;
-        rows.get(rows.size() - 1).setResult(detail);
+        ToolRow row = rows.get(rows.size() - 1);
+        row.setResult(row.entry.withResult(detail, ""));
+    }
+
+    boolean update(ConsoleEntry before, ConsoleEntry after) {
+        for (ToolRow row : rows) {
+            if (row.entry == before) {
+                row.setResult(after);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void removeFirstRow() {
+        if (rows.isEmpty()) return;
+        removeView(rows.remove(0));
+        applyCollapse();
     }
 
     public int size() {
@@ -126,8 +147,12 @@ public final class TraceFeedView extends LinearLayout {
         private final TextView details;
         private final String description;
 
-        ToolRow(Context context, String verb, String argument, String detail) {
+        private ConsoleEntry entry;
+
+        ToolRow(Context context, ConsoleEntry entry) {
             super(context);
+            String verb = entry.verb;
+            String argument = entry.text;
             setOrientation(VERTICAL);
             Palette p = style.palette;
             String name = operation(verb, argument, language);
@@ -196,11 +221,12 @@ public final class TraceFeedView extends LinearLayout {
                 arrow.setRotation(open ? 180 : 0);
                 updateDescription();
             });
-            setResult(detail);
+            setResult(entry);
         }
 
-        void setResult(String detail) {
-            String value = detail == null ? "" : detail.trim();
+        void setResult(ConsoleEntry entry) {
+            this.entry = entry;
+            String value = entry.detail.trim();
             String lower = value.toLowerCase(Locale.ROOT);
             int color = style.palette.textSecondary;
             if (value.isEmpty()) {
@@ -216,6 +242,12 @@ public final class TraceFeedView extends LinearLayout {
                 color = style.palette.ok;
             } else if (lower.matches(".*(error|fail|denied|blocked|ошиб|сбой|отказ|упали|timed out|истекло).*")) {
                 color = style.palette.errorText;
+            }
+            if (!entry.toolError.isBlank()) {
+                TextView error = style.bodySecondary(entry.toolError);
+                error.setTextColor(style.palette.errorText);
+                error.setPadding(style.dp(12), 0, style.dp(12), style.dp(10));
+                addView(error, 1, fullWidth());
             }
             state.setText(value);
             state.setTextColor(color);

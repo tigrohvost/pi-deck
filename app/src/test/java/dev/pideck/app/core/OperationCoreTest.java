@@ -327,6 +327,24 @@ public class OperationCoreTest {
     }
 
     @Test
+    public void stopAfterDisconnectPreservesReconciliation() {
+        OperationRecord turn = coordinator.begin(OperationKind.AGENT_TURN, new JSONObject());
+        coordinator.dispatched(turn.operationId);
+        coordinator.timeout(turn.operationId);
+        coordinator.requestAbort(turn.operationId);
+        assertEquals(OperationState.UNKNOWN, coordinator.active().state);
+        assertEquals(turn.operationId, coordinator.activeOperationId());
+        coordinator.reconcileRunning(turn.operationId);
+        coordinator.requestAbort(turn.operationId);
+        assertEquals(OperationState.ABORT_REQUESTED, coordinator.active().state);
+        coordinator.timeout(turn.operationId);
+        coordinator.requestAbort(turn.operationId);
+        coordinator.reconcileTerminalMissing(turn.operationId, "Bridge idle");
+        assertNull(coordinator.active());
+        assertEquals(OperationState.FAILED, store.load(turn.operationId).state);
+    }
+
+    @Test
     public void abortRequiresAnExplicitConfirmedTerminalState() {
         OperationRecord turn = coordinator.begin(OperationKind.AGENT_TURN, new JSONObject());
         coordinator.dispatched(turn.operationId);

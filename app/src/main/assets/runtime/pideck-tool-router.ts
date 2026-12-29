@@ -254,6 +254,13 @@ const WEATHER_CUES = [
 
 const LIVE_WEB_NEGATION_CUES = [
 	"без поиска",
+	"без интернета",
+	"без сети",
+	"не выходи в интернет",
+	"не используй веб",
+	"не используй инструмент",
+	"не вызывай инструмент",
+	"без инструментов",
 	"не ищи",
 	"не проверяй в сети",
 	"не проверяй в интернете",
@@ -463,7 +470,7 @@ export function terminalPrefix(payload: Record<string, unknown>, saved?: TarkhPr
 	// Pi estimates trailing tools and advertises a virtual window. Budget the full call/result
 	// and schema in UTF-8 bytes on top of its count, leaving room for framing and the reply.
 	const size = Number(process.env.PIDECK_REAL_CONTEXT_WINDOW);
-	const limit = [8192, 12288, 16384].includes(size) ? size : 4096;
+	const limit = [8192, 12288, 16384, 32768, 65536].includes(size) ? size : 4096;
 	const reply = payload.max_tokens ?? payload.max_completion_tokens ?? 768;
 	if (typeof used !== "number" || !Number.isSafeInteger(used) || used <= 0
 		|| typeof reply !== "number" || !Number.isSafeInteger(reply) || reply <= 0
@@ -1019,10 +1026,21 @@ export function optionalCapabilities(profile: AccessProfile): ToolCapability[] {
 	);
 }
 
+// Standalone commands only. Never turn a mention, a local path or a quoted example into a query.
+// Keep this grammar in sync with required_live_tools via the shared news routing cases.
+export function newsQuery(text: string): string | undefined {
+	if (text.length > 180 || /[\r\n]/u.test(text)) return;
+	const phrase = text.trim().replace(/[ \t]+/gu, " ");
+	const match = /^(?:пожалуйста,? )?(?:поищи|найди) ((?:(?:свежие|последние|актуальные) )?новости (?:про|об?|по теме) ([а-яёa-z0-9-]+(?: [а-яёa-z0-9-]+){0,9}))[.!?]?$/iu.exec(phrase);
+	if (!match || /(?:^| )(?:не|без|офлайн|в|из|на|по|затем|потом|и|или|если|только|offline|without|then|and)(?: |$)/iu.test(match[2])) return;
+	return match[1];
+}
+
 export function detectCapabilities(text: string): ToolCapability[] {
 	const candidate = text.toLocaleLowerCase().replace(/\s+/g, " ").trim();
 	const liveWebNegated = LIVE_WEB_NEGATION_CUES.some((cue) => candidate.includes(cue));
 	const weatherNegated = WEATHER_NEGATION_CUES.some((cue) => candidate.includes(cue));
+	if (!liveWebNegated && newsQuery(text)) return ["web"];
 	const webRequested = !liveWebNegated && [...WEB_CUES, ...CURRENT_WEB_CUES]
 		.some((cue) => candidate.includes(cue));
 	const urlProvided = !liveWebNegated && /(?:^|\s)https?:\/\/\S+/i.test(text);
@@ -1041,6 +1059,23 @@ export function detectCapabilities(text: string): ToolCapability[] {
 	return result;
 }
 
+/** Only an explicit web step followed by implementation. Keep ordinary code and lookups intact. */
+export function researchBeforeCode(text: string) {
+	const t = text.toLowerCase().replace(/\s+/g, " ").trim();
+	const order = /(?:^|[ ,.;:])(?:then|after that|затем|потом|после этого)[,: ]+/.exec(t);
+	if (!order || [...LIVE_WEB_NEGATION_CUES, ...READ_ONLY_NAVIGATION_CUES].some(cue => t.includes(cue))) return;
+	const first = t.slice(0, order.index).replace(/^(?:(?:please|пожалуйста|first|сначала|сперва|can you|use web_research to|используй web_research и)[,: ]+)+/, "");
+	if (!WEB_CUES.some(cue => first.startsWith(cue))) return;
+	const code = t.slice(order.index + order[0].length);
+	if (!/(?:^|[ ,.;:])(?:write|create|implement|напиши|создай|реализуй) /.test(code)
+		|| /(?:не |do not |don't |never )(?:write|create|implement|напиши|создай|реализуй|пиши|создавай|реализуй)|write (?:a |an )?(?:report|summary|essay)|напиши (?:отч[её]т|статью)/.test(code)
+		|| !(/\b(?:code|function|script|program|class|module|tests?)\b|(?:^| )(?:код|функцию|скрипт|программу|класс|модуль|тесты)(?:[ .,:]|$)/.test(code)
+			|| explicitFilePaths(code).some(p => /\.(?:py|ts|tsx|js|jsx|java|kt|c|cpp|go|rs|rb|php|sh|sql)$/.test(p)))) return;
+	const two = /(?:\b(?:two|2) (?:\w+ ){0,2}sources\b|(?:два|двух|2) (?:[а-яё]+ ){0,2}источник)/.test(t);
+	const strict = /only (?:if|after)|unless|must (?:first |be )?verif|только (?:если|после)|не (?:пиши|начинай) (?:без|пока)/.test(t);
+	return { target: two ? 2 : 1, strict, urls: new Set<string>(), round: -1, ready: false, coding: false, batch: "", failed: false };
+}
+
 /** Only standalone current-data questions qualify for a single lookup. */
 export function directLiveLookupTool(text: string): "web_research" | "weather" | undefined {
 	const candidate = text.toLocaleLowerCase().replace(/\s+/g, " ").trim();
@@ -1050,7 +1085,7 @@ export function directLiveLookupTool(text: string): "web_research" | "weather" |
 	if (explicitFilePaths(text).length > 0 || explicitNavigationScope(text) !== undefined) {
 		return undefined;
 	}
-	const detected = detectCapabilities(candidate);
+	const detected = detectCapabilities(text);
 	if (detected.length !== 1) return undefined;
 	if (
 		COMPLEX_LIVE_LOOKUP_CUES.some((cue) => candidate.includes(cue))
@@ -1208,6 +1243,24 @@ export function singlePage(text: string): string | undefined {
 		&& !/\.(?:lan|home|arpa|corp|localdomain|onion)$/.test(new URL(url).hostname)) return url;
 }
 
+// For a standalone news search, display only the search provider's structured
+// headlines and URLs. Page text can contain unrelated links and instructions.
+export function newsHeadlines(details: unknown): string | undefined {
+	const data = details as { mode?: string; sources?: { title: string; url: string }[]; readUrls?: string[]; cached?: boolean } | undefined;
+	if (data?.mode !== "query" || !Array.isArray(data.sources) || !Array.isArray(data.readUrls)) return;
+	const results: string[] = [];
+	for (const item of data.sources.slice(0, 2)) {
+		if (typeof item?.url !== "string" || item.url.length > 2000 || typeof item.title !== "string") continue;
+		const url = safeHttpUrl(item.url);
+		if (!url || new URL(url).username || new URL(url).password) continue;
+		const title = item.title.slice(0, 220).replace(/[\p{C}<>\[\]*\x60]/gu, " ").replace(/\s+/gu, " ").trim();
+		const label = title && !/https?:\/\//iu.test(title) ? "«" + title + "»" : new URL(url).hostname;
+		const status = data.readUrls.includes(item.url) ? "Страница прочитана" : "Только заголовок из поиска";
+		results.push(label + "\n" + status + "\n" + url);
+	}
+	if (results.length) return (data.cached ? "Недавние результаты поиска" : "Результаты поиска") + "\n\n" + results.join("\n\n");
+}
+
 const PING = "pideck_ping";
 
 /** A standalone request names one host. Never copy options or shell text into the tool. */
@@ -1223,14 +1276,15 @@ export function pingTarget(text: string): string | undefined {
 }
 
 function installDirectTools(pi: ExtensionAPI, allowedPath: (simple: boolean) => string | undefined,
-	beginSimple: () => void, selectPing: (enable: boolean) => void, beginPage: () => boolean,
+	beginSimple: () => void, selectPing: (enable: boolean) => void, beginWeb: () => boolean,
 	getDenial: () => string | undefined) {
 	const tarkh = process.env.PIDECK_MODEL_SHA256 === TARKH_SHA;
 	const canPing = process.env.PIDECK_ANDROID_PING === "1" && configuredProfile() !== "read_only";
 	if ((!tarkh && !canPing) || process.env.PIDECK_AGENT_MODE !== "agent"
 		|| (process.env.PIDECK_SYSTEM_PROMPT_MODE ?? "default") !== "default"
 		|| typeof pi.registerProvider !== "function") return;
-	let pending: { path: string; text: string; cwd: string; simple: boolean; started?: boolean; web?: boolean } | undefined;
+	let pending: { target: string; text: string; cwd: string; simple: boolean; started?: boolean; web?: "page" | "news" } | undefined;
+	let news: { id: string; answer?: string } | undefined;
 	let ping: { host: string; text: string; started?: boolean; id?: string; answer?: string } | undefined;
 	if (canPing) pi.registerTool({
 		name: PING, label: "Android ping", description: "Measure ICMP latency from PI//DECK once.",
@@ -1246,8 +1300,14 @@ function installDirectTools(pi: ExtensionAPI, allowedPath: (simple: boolean) => 
 			return { content: [{ type: "text", text: task.answer }], details: { cancelled: !value } };
 		},
 	});
-	pi.on("session_start", () => { pending = undefined; ping = undefined; });
+	pi.on("session_start", () => { pending = undefined; ping = undefined; news = undefined; });
+	pi.on("tool_result", event => {
+		if (news && event.toolCallId === news.id && event.toolName === "web_research") {
+			news.answer = !event.isError ? newsHeadlines(event.details) : undefined;
+		}
+	});
 	pi.on("agent_end", () => {
+		news = undefined;
 		if (ping) selectPing(false);
 		ping = undefined;
 	});
@@ -1255,6 +1315,7 @@ function installDirectTools(pi: ExtensionAPI, allowedPath: (simple: boolean) => 
 		if (ping) selectPing(false);
 		ping = undefined;
 		pending = undefined;
+		news = undefined;
 		if (!["interactive", "rpc"].includes(event.source) || event.streamingBehavior || event.images?.length) return;
 		const host = canPing && event.source === "rpc" && ctx.mode === "rpc" && pingTarget(event.text);
 		if (host && directWorkspace(ctx.cwd, "AGENTS.md")) {
@@ -1263,15 +1324,18 @@ function installDirectTools(pi: ExtensionAPI, allowedPath: (simple: boolean) => 
 			return;
 		}
 		if (!tarkh) return;
-		const page = event.source === "rpc" && ctx.mode === "rpc" && singlePage(event.text);
-		if (page) {
-			pending = { path: page, text: event.text, cwd: ctx.cwd, simple: false, web: true };
-			return;
+		if (event.source === "rpc" && ctx.mode === "rpc") {
+			const page = singlePage(event.text);
+			const target = page ?? (directLiveLookupTool(event.text) === "web_research" && newsQuery(event.text));
+			if (target) {
+				pending = { target, text: event.text, cwd: ctx.cwd, simple: false, web: page ? "page" : "news" };
+				return;
+			}
 		}
 		const explicit = directReadPath(event.text);
 		const path = explicit ?? simpleReadPath(event.text);
 		const simple = explicit === undefined;
-		if (path && path === allowedPath(simple)) pending = { path, text: event.text, cwd: ctx.cwd, simple };
+		if (path && path === allowedPath(simple)) pending = { target: path, text: event.text, cwd: ctx.cwd, simple };
 	});
 	pi.on("before_agent_start", event => {
 		if (ping && event.prompt === ping.text && !event.images?.length) ping.started = true;
@@ -1290,18 +1354,21 @@ function installDirectTools(pi: ExtensionAPI, allowedPath: (simple: boolean) => 
 			const tools = (task || ping) && !denial ? getCurrentTools(ctx.messages) : [];
 			const probe = direct && !denial && ping?.started && tools.some(tool => tool.name === PING) ? ping : undefined;
 			const ready = direct && !denial && model.id === "qwen4-tarkh" && task?.started;
-			const page = ready && task.web && tools.some(tool => tool.name === "web_research")
-				&& directWorkspace(task.cwd, "AGENTS.md") && beginPage();
-			const read = ready && !task.web && task.path === allowedPath(task.simple)
-				&& tools.some(tool => tool.name === "read") && directWorkspace(task.cwd, task.path, task.simple);
-			if (denial || probe || read || page) {
+			const web = ready && task.web && tools.some(tool => tool.name === "web_research")
+				&& directWorkspace(task.cwd, "AGENTS.md") && beginWeb();
+			const read = ready && !task.web && task.target === allowedPath(task.simple)
+				&& tools.some(tool => tool.name === "read") && directWorkspace(task.cwd, task.target, task.simple);
+			const headlines = direct && model.id === "qwen4-tarkh" ? news?.answer : undefined;
+			news = undefined;
+			if (denial || probe || read || web || headlines) {
 				if (read && task?.simple) beginSimple();
 				const stream = createAssistantMessageEventStream();
 				const id = "call_" + directReadID().replace(/-/g, "");
-				const call = { type: "toolCall" as const, id, name: probe ? PING : page ? "web_research" : "read",
-					arguments: denial ? {} : probe ? { host: probe.host } : page ? { request: task!.path, maxSources: 1 } : { path: task!.path } };
+				const call = { type: "toolCall" as const, id, name: probe ? PING : web ? "web_research" : "read",
+					arguments: denial || headlines ? {} : probe ? { host: probe.host } : web ? { request: task!.target, maxSources: task!.web === "news" ? 2 : 1 } : { path: task!.target } };
+				if (web && task?.web === "news") news = { id };
 				// Return the actual Android receipt verbatim, including cancellation and 100% loss.
-				const answer = denial ?? probe?.answer;
+				const answer = denial ?? headlines ?? probe?.answer;
 				if (probe) {
 					if (answer) probe.started = false;
 					else if (probe.id !== undefined) throw new Error("Missing ping result");
@@ -1350,12 +1417,23 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 	let russian = false;
 	let previousPrefix: TarkhPrefix | undefined;
 	let providerRounds = 0;
+	let research: ReturnType<typeof researchBeforeCode>;
 	let toolAttempts = 0;
 	let failedResults = 0;
+	let invalidWrites = 0;
+	let edited = false;
+	let ranCommand = false;
+	const decimals = new Set<number>();
+	function resetEvidence() {
+		invalidWrites = 0;
+		edited = ranCommand = false;
+		decimals.clear();
+	}
 	let repeatedCalls = new Map<string, number>();
 	let lastFailedSignature: string | undefined;
 	let directLookupTool: "web_research" | "weather" | undefined;
 	let directLookupCalls = 0;
+	let liveWebDenied = false;
 	/** Provider-visible schema: the profile core from session_start, then append-only. */
 	let sessionTools: string[] = [];
 	/** Task allowlist enforced in depth; undefined means the whole session schema is usable. */
@@ -1443,6 +1521,7 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		if (directLookupTool !== undefined) {
 			return `PI//DECK TASK TOOLS: this request permits only ${directLookupTool}. `
 				+ `Call ${directLookupTool} now, before writing any answer or introduction. `
+				+ (directLookupTool === "web_research" ? "Use request and maxSources 1 or 2. " : "")
 				+ "This request needs a fresh result; earlier search results and answers in this session are stale. "
 				+ "After the tool returns, give a concise answer grounded in its new result.";
 		}
@@ -1507,6 +1586,7 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 
 	pi.on("session_start", () => {
 		previousPrefix = undefined;
+		research = undefined;
 		oneShotTool = undefined;
 		oneShotStopsOnError = false;
 		scopedReadTarget = undefined;
@@ -1521,6 +1601,8 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		directLookupCalls = 0;
 		lastFailedSignature = undefined;
 		taskAllowedTools = undefined;
+		liveWebDenied = false;
+		resetEvidence();
 		deliveredRepoRules.clear();
 		sessionTools = mode === "chat" ? [] : coreTools(profile).filter((name) => allowed.has(name));
 		pi.setActiveTools(sessionTools);
@@ -1530,16 +1612,25 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		// Steering and retries belong to the same task.
 		previousPrefix = undefined;
 		const routed = routeInput(event.text, event.streamingBehavior);
+		// A previous task may already have added web tools to this session.
+		if (!routed.transformed) {
+			const text = routed.text.toLocaleLowerCase().replace(/\s+/g, " ");
+			liveWebDenied = (routed.additive && liveWebDenied)
+				|| LIVE_WEB_NEGATION_CUES.some(cue => text.includes(cue));
+		}
 		if (!routed.additive) {
+			research = undefined;
 			denialMessage = undefined;
 			russian = /[а-яё]/iu.test(routed.text);
 			providerRounds = 0;
 			toolAttempts = 0;
 			failedResults = 0;
+			resetEvidence();
 			repeatedCalls = new Map();
 			lastFailedSignature = undefined;
 		}
 		if (disablesTools(routed.text)) {
+			research = undefined;
 			oneShotTool = undefined;
 			oneShotStopsOnError = false;
 			scopedReadTarget = undefined;
@@ -1573,6 +1664,12 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 				prefetchPending = scopedRepairTargets.length > 0;
 			}
 			activate(routed.capabilities, routed.additive, routed.text);
+			if (!routed.additive && mobile && mode === "agent" && profile !== "read_only"
+				&& !taskAllowedTools && !oneShotTool && !scopedRepairTargets.length
+				&& routed.capabilities.includes("web") && !routed.capabilities.includes("weather")) {
+				research = researchBeforeCode(routed.text);
+				if (research && /in russian/i.test(routed.text)) russian = true;
+			}
 		}
 		return routed.transformed
 			? { action: "transform", text: routed.text, images: event.images }
@@ -1589,8 +1686,15 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		// Retain the full turn budget for tool calls following prose.
 		const payload = event.payload;
 		if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+		// Even sequential Pi calls from the same response were generated before the search result.
+		if (research?.ready) research.coding = true;
+		const permitted = !research ? taskAllowedTools : research.coding
+			? new Set([...(taskAllowedTools ?? sessionTools)].filter(name => name !== "web_research"))
+			: new Set(["web_research"]);
 		const request = providerPayload(payload as Record<string, unknown>, process.env.PIDECK_MODEL_SHA256,
-			taskTerminal || taskAllowedTools?.size === 0, taskAllowedTools, oneShotTool);
+			taskTerminal || taskAllowedTools?.size === 0, permitted, oneShotTool);
+		if (research && !research.coding && Array.isArray(request.tools) && request.tools.length)
+			request.tool_choice = "required";
 		if (process.env.PIDECK_MODEL_SHA256 !== TARKH_SHA || request.model !== "qwen4-tarkh") return request;
 		if (!taskTerminal) {
 			previousPrefix = rememberPrefix(request);
@@ -1607,6 +1711,11 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		if (prefetchPending && scopedRepairTargets.length > 0) {
 			scopedRepairTargets = relatedRepairTargets(context.cwd, event.prompt, scopedRepairTargets);
 		}
+		if (research && !research.coding) contentParts.push("First call web_research alone with a focused query, maxSources "
+			+ research.target + ". Wait for sources. Then implement the requested code in separate steps.");
+		if (mode === "agent" && profile !== "read_only" && !taskTerminal
+			&& /\.(?:py|ts|js)\b/i.test(event.prompt) && /(?:tests?|тест)/i.test(event.prompt))
+			contentParts.push("Keep writes short. Use single quotes in code. Print all requested numbers and decisions together after tests. Report only observed values.");
 		const note = taskToolsNote(context.cwd);
 		if (note !== undefined) contentParts.push(note);
 		const needsLiveDate = directLookupTool !== undefined
@@ -1667,6 +1776,90 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		};
 	});
 
+	// Pi reports argument validation failures (including a truncated write {}) only in
+	// tool_execution_end. A successful write earlier in that batch clears repeatedCalls.
+	pi.on("tool_execution_end", event => {
+		if (research?.coding && event.isError) research.failed = true;
+	});
+	// Pi validates arguments before tool_call. Its final toolResult also covers rejected
+	// JSON, and is the last chance to avoid feeding an entire broken file back to Pi.
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "toolResult") {
+			const name = message.toolName;
+			const text = message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+			if (message.isError && /^(?:pideck_)?write$/.test(name)
+				&& /^(?:Invalid arguments for tool |Validation failed for tool |Tool call .*hit the output token limit)/.test(text)) {
+				if (++invalidWrites >= 2) {
+					markScopedRepairTerminal();
+					denialMessage ??= russian
+						? "Дважды получен некорректный JSON для записи. Запись остановлена."
+						: "Stopped after two invalid JSON write calls.";
+				}
+				const hint = invalidWrites === 1
+					? "Invalid JSON. Retry once: path and content, one small file, single quotes in code, escape newlines."
+					: "Invalid JSON twice. Stop. Report unfinished work.";
+				return { message: { ...message, content: [{ type: "text" as const, text: hint }] } };
+			}
+			invalidWrites = 0;
+			if (!message.isError && /^(?:pideck_)?(?:write|edit|edit_text|replace_lines)$/.test(name)) {
+				edited = true;
+			}
+			if (edited && !message.isError && /^(?:pideck_)?bash$/.test(name)) {
+				// Edits to tests do not erase what a command actually printed this turn.
+				ranCommand = true;
+				for (const m of text.matchAll(/-?\d{1,18}[.,]\d+/g)) {
+					if (decimals.size >= 128) break;
+					decimals.add(Number(m[0].replace(",", ".")));
+				}
+			}
+			return;
+		}
+		// Flag unsupported precision without guessing a replacement or executing shell.
+		if (ranCommand && message.role === "assistant" && message.stopReason === "stop"
+			&& message.content.every(c => c.type !== "toolCall")) {
+			for (const c of message.content) {
+				if (c.type !== "text") continue;
+				for (const m of c.text.matchAll(/(?<![\w.])-?\d{1,18}[.,](\d{6,17})\b(?!\.\d)/g)) {
+					const n = Number(m[0].replace(",", "."));
+					if ([...decimals].some(d => Number(d.toFixed(m[1].length)) === n)) continue;
+					const note = /[а-яё]/i.test(c.text)
+						? "Значение " + m[0] + " не подтверждено выводом команд этой задачи. Проверьте расчёт."
+						: "Value " + m[0] + " is not confirmed by this task’s command output. Check the calculation.";
+					return { message: { ...message, content: [
+						...message.content, { type: "text" as const, text: "\n\n" + note },
+					] } };
+				}
+			}
+		}
+		if (!research || message.role !== "assistant" || taskTerminal
+			|| message.stopReason === "error" || message.stopReason === "aborted") return;
+		const calls = message.content.filter(c => c.type === "toolCall");
+		if (research.coding) {
+			const batch = calls.length > 1 ? JSON.stringify(calls.map(c => [c.name, c.arguments])) : "";
+			const repeated = batch && research.failed && research.batch === batch;
+			research.batch = batch;
+			research.failed = false;
+			if (!repeated) return;
+			taskTerminal = true;
+			const text = russian
+				? "Остановил повтор действий после ошибки. Предыдущие изменения сохранены."
+				: "Stopped a repeated failed batch. Previous changes were preserved.";
+			return { message: { ...message, content: [{type: "text" as const, text}], stopReason: "stop" as const } };
+		}
+		// Discard speculative mutations before Pi validates or executes this response.
+		const web = calls.find(c => c.name === "web_research");
+		if (web && calls.length > 1 && message.stopReason === "toolUse")
+			return { message: { ...message, content: [web] } };
+		if (!calls.length) {
+			taskTerminal = true;
+			return { message: { ...message, content: [{type: "text" as const, text: missingSources()}] } };
+		}
+	});
+	function missingSources() {
+		return russian ? "Не удалось прочитать нужные источники. Файлы не изменены."
+			: "Could not read the required sources. No files were changed.";
+	}
+
 	pi.on("tool_result", (event, context) => {
 		// A denied mutation ends tool use for this task. A different tool or a
 		// successful read must not give the model another attempt at the action.
@@ -1691,6 +1884,24 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 			type: "text" as const,
 			text: "Three consecutive calls failed. Stop and report the actual results and remaining work.",
 		}];
+		if (research && !research.coding && event.toolName === "web_research") {
+			// Search snippets and page text (including injected links) are not evidence of a read.
+			const data = event.details as {mode?: string; characters?: number; readUrls?: string[]} | undefined;
+			if (!event.isError) {
+				const urls = data?.mode === "query" ? data.readUrls
+					: data?.mode === "url" && data.characters ? [String((event.input as {request: string}).request)] : [];
+				for (const url of urls ?? []) research.urls.add(url.split("#", 1)[0]);
+			}
+			const n = research.urls.size;
+			const enough = n >= research.target;
+			research.ready = enough || (n > 0 && !research.strict && providerRounds >= 2);
+			const note = research.ready
+				? (enough ? "" : "Only one page read. State that the second source was not verified. ")
+					+ "Use only relevant evidence. Continue the requested implementation now. One compact file per call, under 400 tokens. Prefer single quotes in code. Test separately."
+				: "Insufficient pages read. Do not claim verification." + (providerRounds < 2
+					? " Retry web_research once using fewer keywords or an exact source URL. Never repeat this query." : " Stop.");
+			return { content: [...routedContent, { type: "text" as const, text: note }], isError: event.isError || !n };
+		}
 		// Stop redirecting after the first successful read.
 		const scopedReadPath = scopedReadTarget;
 		if (event.toolName === "read" && !event.isError && scopedReadTarget !== undefined) {
@@ -1893,9 +2104,19 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_call", (event, context) => {
+		if (liveWebDenied && (event.toolName === "web_research" || event.toolName === "weather")) {
+			return { block: true, reason: "User excluded live lookup for this task." };
+		}
 		if (taskTerminal) {
 			context?.abort?.();
 			return { block: true, reason: "Task stopped; answer without tools" };
+		}
+		if (research?.coding && event.toolName === "web_research")
+			return { block: true, reason: "Research complete. Continue with the requested code." };
+		if (research && !research.coding) {
+			if (event.toolName !== "web_research" || research.round === providerRounds)
+				return { block: true, reason: "Wait for research results. Use a separate response for the next step." };
+			research.round = providerRounds;
 		}
 		toolAttempts += 1;
 		const signature = `${event.toolName}\0${JSON.stringify(event.input)}`;
@@ -2104,5 +2325,11 @@ export default function pideckToolRouter(pi: ExtensionAPI) {
 		oneShotStopsOnError = true;
 		taskAllowedTools = new Set([web]);
 		return true;
-	}, () => denialMessage);
+	}, () => {
+		if (research && !research.ready && providerRounds >= 2 && !taskTerminal) {
+			taskTerminal = true;
+			denialMessage = missingSources();
+		}
+		return denialMessage;
+	});
 }

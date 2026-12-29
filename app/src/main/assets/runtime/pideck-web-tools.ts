@@ -497,6 +497,8 @@ async function readPage(target: string, signal: AbortSignal): Promise<{
 		signal,
 	);
 	const trimmed = rendered.trim();
+	const status = /^Warning: Target URL returned error ([45]\d\d)\b/im.exec(trimmed.split("Markdown Content:", 1)[0]);
+	if (status) throw new Error("Source returned HTTP " + status[1]);
 	if (!trimmed) {
 		throw new Error(`Не удалось прочитать страницу: ${directFailure}`);
 	}
@@ -654,7 +656,8 @@ async function researchQuery(
 		}
 	})).finally(() => clearTimeout(timer));
 	caller?.throwIfAborted();
-	const readCount = pages.filter((entry) => entry.page !== undefined).length;
+	const readUrls = pages.filter(entry => entry.page !== undefined).map(entry => entry.item.url);
+	const readCount = readUrls.length;
 	if (!readCount) signal.throwIfAborted();
 	const expected = verify ? maxSources : selected.length;
 	const partial = readCount < expected;
@@ -699,6 +702,8 @@ async function researchQuery(
 			resultCount: unique.length,
 			partial,
 			readCount,
+			readUrls,
+			sources: pages.map(({ item }) => ({ title: item.title, url: item.url })),
 			attemptedCount: selected.length,
 			cached: false,
 		},

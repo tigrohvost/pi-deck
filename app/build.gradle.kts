@@ -25,8 +25,8 @@ android {
         applicationId = "dev.pideck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "0.3.0-alpha33"
+        versionCode = 47
+        versionName = "0.3.0-alpha39"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"
@@ -113,7 +113,7 @@ val verifyModelManifest by tasks.registering {
                         && (artifact["bytes"] as? Number)?.toLong() == 8_544_550_912L
                         && model["status"] == "CANDIDATE"
                         && (runtime["recommendedContext"] as? Number)?.toInt() == 16384
-                        && (runtime["maximumTestedContext"] as? Number)?.toInt() == 16384
+                        && (runtime["maximumTestedContext"] as? Number)?.toInt() == 65536
                         && (runtime["serverArgs"] as? List<*>)?.isEmpty() == true
                 ) { "Unexpected M-Compact profile" }
             } else require(

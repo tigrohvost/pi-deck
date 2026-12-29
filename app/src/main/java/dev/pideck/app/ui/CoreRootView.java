@@ -297,14 +297,18 @@ public final class CoreRootView extends ScrollView {
                         new AgentMode[]{AgentMode.CHAT, AgentMode.AGENT}, state.agentMode,
                         value -> listener.onAgentModeChosen((AgentMode) value)));
         if (state.tarkhContext > 0) {
-            addSettingBlock(
-                    modeCard, false, t("Контекст Qwen4", "Qwen4 context"),
-                    t("Смена окна перезапустит работающее ядро.",
-                            "Changing the window restarts a running core."),
-                    segments(TarkhFiles.CONTEXTS.stream().map(n -> n / 1024 + "K").toArray(String[]::new),
-                            TarkhFiles.CONTEXTS.toArray(), state.tarkhContext,
-                            value -> listener.onTarkhContextChanged((Integer) value))
-            );
+            // Retain smaller saved windows until their owners choose a new size.
+            List<Integer> windows = TarkhFiles.CONTEXTS.subList(
+                    TarkhFiles.CONTEXTS.indexOf(TarkhFiles.DEFAULT_CONTEXT), TarkhFiles.CONTEXTS.size());
+            String note = t("Смена окна перезапустит ядро.", "Changing the window restarts the core.");
+            if (state.tarkhContext < TarkhFiles.DEFAULT_CONTEXT) {
+                note = t("Сейчас ", "Current size ") + state.tarkhContext / 1024 + "K. " + note;
+            }
+            addSettingBlock(modeCard, false, t("Контекст Qwen4", "Qwen4 context"),
+                    note + t(" На 64K модель может упускать детали.", " At 64K the model may miss details."),
+                    segments(windows.stream().map(n -> n / 1024 + "K").toArray(String[]::new),
+                            windows.toArray(), state.tarkhContext,
+                            value -> listener.onTarkhContextChanged((Integer) value)));
         }
 
         if (state.maintenance.stream().anyMatch(a -> a.color == style.palette.errorText)) {

@@ -27,7 +27,7 @@
         "then": {"properties": {
           "id": {"const": "qwen4-tarkh"}, "status": {"const": "CANDIDATE"},
           "artifact": {"const": {"file":"Qwen4-35B-A3B-Tarkh-v2-M.tarkh","bytes":8544550912,"sha256":"40df844620a50790f3983e105ff438803292861cb5e63d3a58d6c293631d3993"}},
-          "runtime": {"properties": {"minimumLlamaCppVersion":{"const":"tarkh-2.4.2"},"serverArgs":{"const":[]},"recommendedContext":{"const":16384},"maximumTestedContext":{"const":16384},"parallelSlots":{"const":1}}}
+          "runtime": {"properties": {"minimumLlamaCppVersion":{"const":"tarkh-2.4.2"},"serverArgs":{"const":[]},"recommendedContext":{"const":16384},"maximumTestedContext":{"const":65536},"parallelSlots":{"const":1}}}
         }},
         "else": {"properties": {
           "id": {"not": {"const": "qwen4-tarkh"}},

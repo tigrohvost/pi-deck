@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "appVersion": "0.3.0-alpha33",
+  "appVersion": "0.3.0-alpha39",
   "baselineCommit": "34daad9173318545e0bebaf52b6a1fc87cfa2a6c",
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
@@ -30,7 +30,7 @@
     "sha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376",
     "owner": "android-native",
     "recommendedContext": 16384,
-    "maximumTestedContext": 16384
+    "maximumTestedContext": 65536
   },
   "llamaCpp": {
     "owner": "android-native",

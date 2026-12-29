@@ -1,5 +1,11 @@
 package dev.pideck.app.ui;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.List;
+
 /**
  * One item in the console stream.
  *
@@ -25,6 +31,11 @@ public final class ConsoleEntry {
     public final String verb;
     /** Tool calls only: result or duration, drawn on the trailing edge. */
     public final String detail;
+    /** Identifies a single tool invocation across out-of-order results and view recreation. */
+    public final String traceOperationId;
+    public final String toolCallId;
+    /** A short explanation shown directly below a failed tool call. */
+    public final String toolError;
     /** Completed agent answers only: provider-backed decode throughput. */
     public final double tokensPerSecond;
     /** Completed agent answers only: provider-reported output tokens. */
@@ -51,11 +62,29 @@ public final class ConsoleEntry {
             double tokensPerSecond,
             long outputTokens
     ) {
+        this(channel, text, time, verb, detail, tokensPerSecond, outputTokens, "", "", "");
+    }
+
+    public ConsoleEntry(
+            Channel channel,
+            String text,
+            long time,
+            String verb,
+            String detail,
+            double tokensPerSecond,
+            long outputTokens,
+            String traceOperationId,
+            String toolCallId,
+            String toolError
+    ) {
         this.channel = channel;
         this.text = text == null ? "" : text;
         this.time = time;
         this.verb = verb == null ? "" : verb;
         this.detail = detail == null ? "" : detail;
+        this.traceOperationId = isTrace() && traceOperationId != null ? traceOperationId : "";
+        this.toolCallId = isTrace() && toolCallId != null && !toolCallId.isBlank() ? toolCallId : "";
+        this.toolError = isTrace() && toolError != null ? toolError : "";
         boolean validSpeed = channel == Channel.AGENT
                 && Double.isFinite(tokensPerSecond)
                 && tokensPerSecond >= 0.01d
@@ -75,6 +104,69 @@ public final class ConsoleEntry {
 
     public boolean isTrace() {
         return channel == Channel.TOOL && !verb.isEmpty();
+    }
+
+    public static ConsoleEntry startTrace(String operationId, String toolCallId, String verb, String argument) {
+        return new ConsoleEntry(Channel.TOOL, argument, System.currentTimeMillis(), verb, "",
+                Double.NaN, -1L, operationId, toolCallId, "");
+    }
+
+    public boolean runningTrace(String operationId) {
+        return isTrace() && detail.isBlank() && traceOperationId.equals(operationId);
+    }
+
+    /** Older calls without IDs are matched in order within the same operation and verb. */
+    public static int pendingTrace(List<ConsoleEntry> entries, String operationId, String toolCallId, String verb) {
+        boolean identified = toolCallId != null && !toolCallId.isBlank();
+        for (int i = 0; i < entries.size(); i++) {
+            ConsoleEntry entry = entries.get(i);
+            if (!entry.runningTrace(operationId)) continue;
+            if (identified ? toolCallId.equals(entry.toolCallId)
+                    : entry.toolCallId.isEmpty() && entry.verb.equals(verb)) return i;
+        }
+        return -1;
+    }
+
+    public ConsoleEntry withResult(String detail, String error) {
+        return new ConsoleEntry(channel, text, time, verb, detail, tokensPerSecond, outputTokens,
+                traceOperationId, toolCallId, error);
+    }
+
+    /** Extract a short explanation without showing a structured result or a truncated JSON blob. */
+    public static String toolFailure(String preview, String fallback) {
+        String value = preview == null ? "" : preview.trim();
+        if (value.startsWith("{")) {
+            try {
+                JSONObject result = new JSONObject(value);
+                value = errorText(result);
+                JSONArray content = result.optJSONArray("content");
+                if (content != null) {
+                    for (int i = 0; value.isBlank() && i < content.length(); i++) {
+                        JSONObject part = content.optJSONObject(i);
+                        if (part != null && part.opt("text") instanceof String text) value = text.trim();
+                    }
+                }
+                if (value.isBlank()) value = errorText(result.optJSONObject("details"));
+            } catch (JSONException ignored) {
+                return fallback;
+            }
+        }
+        if (value.isBlank() || value.startsWith("{") || value.startsWith("[") || "null".equals(value)) {
+            return fallback;
+        }
+        value = value.replaceAll("[\\p{Cntrl}\\s]+", " ").trim();
+        if (value.isEmpty()) return fallback;
+        return value.codePointCount(0, value.length()) > 240
+                ? value.substring(0, value.offsetByCodePoints(0, 240)) + "…" : value;
+    }
+
+    private static String errorText(JSONObject result) {
+        if (result == null) return "";
+        if (result.opt("message") instanceof String message && !message.isBlank()) return message.trim();
+        if (result.opt("error") instanceof String error) return error.trim();
+        JSONObject nested = result.optJSONObject("error");
+        if (nested != null && nested.opt("message") instanceof String message) return message.trim();
+        return "";
     }
 
     public boolean hasExactSpeed() {
