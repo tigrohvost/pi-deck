@@ -48,15 +48,19 @@ public final class GenerationSpeed {
     }
 
     public String label(Locale locale, UiLanguage language) {
+        String tokens = (estimated ? "≈" : "") + outputTokens
+                + language.pick(" ток.", " tok");
+        return tokens + " · " + rateLabel(locale, language);
+    }
+
+    /** The live result, answer footer and model catalog must round the same reading identically. */
+    public String rateLabel(Locale locale, UiLanguage language) {
         NumberFormat number = NumberFormat.getNumberInstance(locale);
         number.setGroupingUsed(false);
         number.setMinimumFractionDigits(1);
         number.setMaximumFractionDigits(1);
-        String tokens = (estimated ? "≈" : "") + outputTokens
-                + language.pick(" ток.", " tok");
-        String rate = (estimated ? "≈" : "") + number.format(tokensPerSecond)
+        return (estimated ? "≈" : "") + number.format(tokensPerSecond)
                 + language.pick(" ток/с", " tok/s");
-        return tokens + " · " + rate;
     }
 
     public String contentDescription(Locale locale) {

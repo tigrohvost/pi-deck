@@ -52,12 +52,31 @@ public final class TelemetryDetailsDeviceTest {
             assertTrue(value.getText().toString().startsWith("≈26"));
             panel.setActivity(false, false);
             assertFalse(value.getText().toString().contains("26"));
-            panel.setResult(dev.pideck.app.core.GenerationSpeed.exact(8.3, 80));
+            panel.setResult(GenerationSpeed.exact(8.3, 80));
             panel.addSample(SystemClock.uptimeMillis() + 2000L, 0, false, 0, 0, 32);
             assertEquals("Итог", label.getText().toString());
             assertEquals("8,3 ток/с", value.getText().toString());
             panel.setActivity(true, true);
             assertEquals("Замер…", value.getText().toString());
+        });
+    }
+
+    @Test public void settledRateMatchesAnswerAtHalfTenths() {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        inst.runOnMainSync(() -> {
+            Context context = inst.getTargetContext();
+            for (UiLanguage lang : UiLanguage.values()) {
+                TelemetryView panel = new TelemetryView(context,
+                        new DeckStyle(context, Palette.nord(), 1f), Palette.nord(), lang);
+                TextView value = (TextView) ((ViewGroup) panel.getChildAt(0)).getChildAt(1);
+                for (double rate : new double[]{44.85, 8.25, 1.05}) {
+                    GenerationSpeed speed = GenerationSpeed.exact(rate, 43L);
+                    panel.setActivity(true, true);
+                    panel.setResult(speed);
+                    panel.setActivity(false, false);
+                    assertTrue(speed.label(lang.locale, lang).endsWith(" · " + value.getText()));
+                }
+            }
         });
     }
 

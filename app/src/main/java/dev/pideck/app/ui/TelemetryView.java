@@ -84,7 +84,7 @@ public final class TelemetryView extends LinearLayout {
             return;
         }
         speed.label.setText(language.pick("Итог", "Result"));
-        speed.reading(number(settled.tokensPerSecond) + language.pick(" ток/с", " tok/s"),
+        speed.reading(settled.rateLabel(language.locale, language),
                 palette.accent, settled.contentDescription(language.locale, language));
     }
 
