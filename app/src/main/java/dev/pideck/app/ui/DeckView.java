@@ -399,6 +399,7 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         coreStatusLabel.setSingleLine(true);
         coreStatusLabel.setMaxWidth(style.dp(112));
         coreStatusLabel.setEllipsize(TextUtils.TruncateAt.END);
+        coreStatusLabel.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         coreStatusPill.addView(coreStatusLabel, wrap());
         LinearLayout.LayoutParams pillLp = wrap();
         pillLp.rightMargin = style.dp(10);
@@ -1101,7 +1102,9 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
         coreStatusLabel.setTextColor(showModel ? p.accent : color);
         coreStatusLabel.setText(label);
         coreStatusLabel.setContentDescription(description);
-        coreStatusLabel.setTooltipText(description);
+        // A tooltip consumes taps even on a non-clickable child TextView on Android.
+        // Keep both gestures on the same 48dp target, including directly over the name.
+        coreStatusPill.setTooltipText(description);
     }
 
     public void setBootState(
@@ -2287,7 +2290,6 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
                 streamScroll.getViewTreeObserver().removeOnPreDrawListener(this);
                 if (activeTab() != TabBarView.TAB_CONSOLE || isConsentVisible()) return true;
                 restoreEndOnLayout = false;
-                streamScroll.removeCallbacks(scrollToEndFrame);
                 scrollScheduled = false;
                 if (decisionCard != null && decisionCard.getParent() == stream) {
                     streamScroll.scrollTo(0, Math.max(0, stream.getTop() + decisionCard.getTop() - style.dp(8)));
@@ -2303,7 +2305,16 @@ public final class DeckView extends FrameLayout implements CoreRootView.Listener
     private void scrollToEnd() {
         if (scrollScheduled) return;
         scrollScheduled = true;
-        streamScroll.postOnAnimation(scrollToEndFrame);
+        // The animation callback runs before layout. Wait for the new height of the
+        // final answer, including any sources and confirmed file changes, before scrolling.
+        streamScroll.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                streamScroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                if (scrollScheduled) scrollToEndFrame.run();
+                return true;
+            }
+        });
+        streamScroll.invalidate();
     }
 
     private View divider() {

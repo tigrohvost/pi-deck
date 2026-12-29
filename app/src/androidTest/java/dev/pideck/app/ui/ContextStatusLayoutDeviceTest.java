@@ -6,6 +6,7 @@ import static org.junit.Assert.assertTrue;
 
 import android.app.Instrumentation;
 import android.content.Context;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
@@ -74,6 +75,37 @@ public final class ContextStatusLayoutDeviceTest {
                 deck.setContextUsage(null, false, false);
                 assertTrue(!findText(deck, lang.pick("Окно —", "Window —")).isClickable());
             }
+        });
+    }
+
+    @Test
+    public void tappingTheModelTextOpensThePickerExactlyOnce() {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        inst.runOnMainSync(() -> {
+            Context context = inst.getTargetContext();
+            DeckView deck = new DeckView(context, noOpListener(), Palette.deck(), 1f, UiLanguage.RUSSIAN);
+            int[] taps = {0};
+            deck.setModelPicker(() -> taps[0]++);
+            deck.setModelLabel("Qwen4 35B-A3B", "Агент");
+            deck.setCoreStatus(DeckView.CoreStatus.READY, "");
+            deck.setContextUsage(null, false, false);
+            TextView label = findText(deck, "Qwen4 ▾");
+            assertNotNull(label);
+            ViewGroup target = (ViewGroup) label.getParent();
+            target.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            target.layout(0, 0, target.getMeasuredWidth(), target.getMeasuredHeight());
+            // A detached view queues performClick on ACTION_UP until it joins a window.
+            // Check who handles DOWN and invoke the owning click listener synchronously.
+            long now = android.os.SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN,
+                    label.getWidth() / 2f, label.getHeight() / 2f, 0);
+            try {
+                assertTrue("Model label intercepted a tap", !label.dispatchTouchEvent(down));
+            } finally {
+                down.recycle();
+            }
+            assertTrue(target.performClick());
+            assertEquals(1, taps[0]);
         });
     }
 
