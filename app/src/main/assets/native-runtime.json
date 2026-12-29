@@ -25,8 +25,10 @@
     "commit": "df0d18bc0749624697911ce4133bbbb0af01cfb6",
     "apkUrl": "https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk",
     "apkSha256": "e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e",
-    "file": "libquanta_core_i8mm.so",
-    "sha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376"
+    "file": "libquanta_core.so",
+    "sha256": "e215bf7db1b1912fef7811e7fee95cd9071d56452af90e2eb05b4c7bf9c6f720",
+    "optimizedFile": "libquanta_core_i8mm.so",
+    "optimizedSha256": "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376"
   },
   "sidecars": [
     {
@@ -158,6 +160,11 @@
       "name": "libpideck_prism_server.so",
       "bytes": 10075856,
       "sha256": "402f8118e8adf02ab3757cc62035b2bb92e7bc3c6e361856d51e7a8491a17b75"
+    },
+    {
+      "name": "libquanta_core.so",
+      "bytes": 11274992,
+      "sha256": "e215bf7db1b1912fef7811e7fee95cd9071d56452af90e2eb05b4c7bf9c6f720"
     },
     {
       "name": "libquanta_core_i8mm.so",

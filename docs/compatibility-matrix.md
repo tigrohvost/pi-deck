@@ -1,5 +1,16 @@
 # Compatibility matrix
 
+## 0.3.0-alpha41
+
+| Component | What changed | Evidence and limits |
+|---|---|---|
+| Android and Pi | Version code 49, min API 26, arm64-v8a, runtime contract 67, Pi 1.12.0 | Local upgrade package uses the same application ID. The CPU metadata contract permits both pools to report `auto` together. |
+| llama.cpp b13159 | Rank permitted online cores, cap prompt and generation pools at 8 and 5, use hexadecimal masks | On SM-S918B, the Android shell probe reported 0xf8 / 0xff. App cpusets may differ. If online or allowed CPU data is missing, the OS schedules the workers. |
+| Calibration | Manual start, automatic comparison and selection | Two timed 16-token requests per option after warmup. The alpha41 calibration runner on Android 17 measured 1219, 1286 and 1849 ms with 5, 4 and 2 threads on LFM2.5 2.6B QAD. One short run under ADB, no installed-app upgrade or sustained throughput claim. |
+| Tarkh 2.4.2 | Both pinned ARM64 executables. DotProd and FP16 required. i8mm preferred | The baseline executable displayed help on SM-S918B. Full inference on a CPU without i8mm remains unverified. Default SM-S918B profile retains CPU at five threads and 16K or higher. |
+| Memory | Track per-window RSS if available. Sample Android system memory separately | The shell probe read RSS from a child on SM-S918B. Actual app visibility depends on firmware. Auto only changes the window before a cold Qwen4 launch. Manual settings survive upgrade. 32K and 64K remain experimental. |
+| Temperature | Use the lowest available cluster clock cap and Android thermal status | A clock cap alone does not establish overheating. Optional dispatch pacing still waits at most 60 seconds. |
+
 ## 0.3.0-alpha40
 
 | Component | Version | Verification |

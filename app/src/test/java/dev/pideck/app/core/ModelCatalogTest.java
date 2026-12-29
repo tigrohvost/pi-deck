@@ -69,6 +69,8 @@ public class ModelCatalogTest {
         assertEquals(5, cpu.decodeThreads);
         assertEquals(5, cpu.batchThreads);
         assertFalse(cpu.strictAffinity);
+        assertEquals(cpu.withDecodeThreads(3).decodeMask, cpu.withDecodeThreads(3).batchMask);
+        assertEquals(3, cpu.withDecodeThreads(3).batchThreads);
         java.util.List<String> args = k2.nativeLlamaServerArguments("/private/model.gguf", cpu, 8080, "test-key");
         assertEquals("0", args.get(args.indexOf("--cpu-strict") + 1));
         assertEquals("low", args.get(args.indexOf("--reasoning-effort") + 1));
@@ -327,10 +329,40 @@ public class ModelCatalogTest {
         assertEquals("5", args.get(args.indexOf("-t") + 1));
         assertEquals("8", args.get(args.indexOf("-tb") + 1));
         assertEquals("10240", args.get(args.indexOf("-c") + 1));
-        assertEquals("3-7", args.get(args.indexOf("-Cr") + 1));
-        assertEquals("0-7", args.get(args.indexOf("-Crb") + 1));
+        assertEquals("0xf8", args.get(args.indexOf("-C") + 1));
+        assertEquals("0xff", args.get(args.indexOf("-Cb") + 1));
+        assertFalse(args.contains("-Cr"));
+        assertFalse(args.contains("-Crb"));
         assertFalse(args.contains("--spec-type"));
         assertFalse(args.contains("--spec-draft"));
+    }
+
+    @Test
+    public void sparseAndAutomaticProfilesReachNativeCommandWithoutRanges() {
+        ModelSpec model = catalog.byId("qwen3.5-2b").orElseThrow();
+        CpuProfile sparse = CpuProfile.fromMaxFrequencies(new long[]{3, 1, 3, 1, 3, 1, 3, 1, 3});
+        List<String> args = model.nativeLlamaServerArguments("/private/edge.gguf", sparse, 8080, "key");
+        assertEquals("0x155", args.get(args.indexOf("-C") + 1));
+        assertEquals("0x1fd", args.get(args.indexOf("-Cb") + 1));
+        assertEquals("1", args.get(args.indexOf("--cpu-strict") + 1));
+        CpuProfile automatic = CpuProfile.detect(Path.of("missing-cpu-root"), null, 1);
+        args = model.nativeLlamaServerArguments("/private/edge.gguf", automatic, 8080, "key");
+        assertEquals("1", args.get(args.indexOf("-t") + 1));
+        assertEquals("1", args.get(args.indexOf("-tb") + 1));
+        assertFalse(args.contains("-C"));
+        assertFalse(args.contains("-Cb"));
+        assertEquals("0", args.get(args.indexOf("--cpu-strict") + 1));
+        assertEquals("0", args.get(args.indexOf("--cpu-strict-batch") + 1));
+    }
+
+    @Test
+    public void catalogCannotOverrideMasks() throws Exception {
+        String raw = readUtf8(asset("models-v2.json"));
+        for (String flag : List.of("-C", "--cpu-mask", "-Cb", "--cpu-mask-batch")) {
+            String replaced = raw.replaceFirst("\"serverArgs\": \\[",
+                    "\"serverArgs\": [\"" + flag + "=0xff\", ");
+            org.junit.Assert.assertThrows(JSONException.class, () -> ModelCatalog.parse(replaced));
+        }
     }
 
     @Test

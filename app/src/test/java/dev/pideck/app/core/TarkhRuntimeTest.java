@@ -24,7 +24,10 @@ public class TarkhRuntimeTest {
     @Test
     public void usesNativeFlagsWithNoApiKeySlotsOrImplicitDraft() {
         File model = new File(directory.getRoot(), "Qwen4 M.tarkh");
-        assertEquals("libquanta_core_i8mm.so", NativeLlamaService.serverLibraryForFlavor("tarkh"));
+        assertEquals("libquanta_core_i8mm.so", NativeLlamaService.serverLibraryForFlavor("tarkh", true));
+        assertEquals("libquanta_core.so", NativeLlamaService.serverLibraryForFlavor("tarkh", false));
+        assertEquals(CpuProfile.supportsI8mm() ? TarkhRuntime.I8MM_LIBRARY : TarkhRuntime.LIBRARY,
+                NativeLlamaService.serverLibraryForFlavor("tarkh"));
         assertEquals("libpideck_llama_server.so", NativeLlamaService.serverLibraryForFlavor("stock"));
         assertThrows(IllegalArgumentException.class, () -> NativeLlamaService.serverLibraryForFlavor("tarkh2"));
         assertEquals(List.of(
@@ -34,6 +37,40 @@ public class TarkhRuntimeTest {
                 "--kv-k8v4", "--moe-eq4", "--k", "6", "--no-spec", "--log-progress"
         ), TarkhRuntime.arguments(model, 4096, 5, 8080));
         assertThrows(IllegalArgumentException.class, () -> TarkhRuntime.arguments(model, 4096, 0, 8080));
+    }
+
+    @Test
+    public void minimumIsaAndVariantAreSeparateDecisions() {
+        for (String flavor : List.of("prism", "tarkh", "nanbeige42")) {
+            assertEquals(CpuProfile.missingDotFp16(), EngineSupport.unsupportedEngine(flavor));
+        }
+        for (String flavor : List.of("stock", "k2horizon")) {
+            assertEquals("", EngineSupport.unsupportedEngine(flavor));
+        }
+        String arm82 = "Features : asimddp asimdhp";
+        assertTrue(CpuProfile.supportsDotFp16(arm82));
+        assertEquals("libquanta_core.so", NativeLlamaService.serverLibraryForFlavor("tarkh",
+                CpuProfile.supportsI8mm(arm82)));
+        assertEquals("libquanta_core_i8mm.so", NativeLlamaService.serverLibraryForFlavor("tarkh",
+                CpuProfile.supportsI8mm(arm82 + " i8mm")));
+        assertEquals("libpideck_k2horizon_server.so", NativeLlamaService.serverLibraryForFlavor("k2horizon", false));
+        assertEquals("libpideck_k2horizon_i8mm_server.so", NativeLlamaService.serverLibraryForFlavor("k2horizon", true));
+    }
+
+    @Test
+    public void computeModeOverrideIsIndependentOfPhoneAndDoesNotInjectArbitraryFlags() {
+        File model = new File(directory.getRoot(), TarkhFiles.MODEL);
+        List<String> base = TarkhRuntime.arguments(model, 16384, 5, 8080);
+        assertEquals(base, TarkhRuntime.argumentsForDevice(model, 16384, 5, 8080, "samsung", "SM-S918B", "auto"));
+        assertEquals(TarkhRuntime.argumentsForDevice(model, 16384, 5, 8080, "samsung", "SM-S918B"),
+                TarkhRuntime.argumentsForDevice(model, 16384, 5, 8080, "samsung", "SM-S918B", "default"));
+        List<String> cpu = TarkhRuntime.argumentsForDevice(model, 4096, 3, 8080, null, null, "cpu");
+        assertEquals(TarkhRuntime.arguments(model, 4096, 3, 8080), cpu.subList(0, cpu.size() - 2));
+        assertEquals(List.of("--compute-mode", "cpu"), cpu.subList(cpu.size() - 2, cpu.size()));
+        for (String invalid : new String[]{null, "", "vulkan", "--port 9999"}) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    TarkhRuntime.argumentsForDevice(model, 16384, 5, 8080, "samsung", "SM-S918B", invalid));
+        }
     }
 
     @Test

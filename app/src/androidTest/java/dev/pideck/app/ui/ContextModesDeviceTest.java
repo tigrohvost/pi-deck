@@ -79,6 +79,27 @@ public final class ContextModesDeviceTest {
         });
     }
 
+    @Test public void automaticSizeCanBeEnabledAndAnExplicitSizeCancelsIt() {
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        instrumentation.runOnMainSync(() -> {
+            AtomicInteger chosen = new AtomicInteger(-1);
+            CoreRootView root = create(instrumentation.getTargetContext(), UiLanguage.ENGLISH, chosen);
+            render(root, UiLanguage.ENGLISH, 16384);
+            assertTrue(find(root, "Manual").isSelected());
+            assertTrue(find(root, "Auto").performClick());
+            assertEquals(0, chosen.get());
+            CoreRootView.State state = new CoreRootView.State();
+            state.language = UiLanguage.ENGLISH;
+            state.tarkhContext = 16384;
+            state.tarkhAuto = true;
+            root.render(state);
+            assertTrue(find(root, "Auto").isSelected());
+            assertFalse(find(root, "16K").isSelected());
+            assertTrue(find(root, "16K").performClick());
+            assertEquals(16384, chosen.get());
+        });
+    }
+
     private static CoreRootView create(Context context, UiLanguage lang, AtomicInteger chosen) {
         CoreRootView.Listener listener = (CoreRootView.Listener) Proxy.newProxyInstance(
                 CoreRootView.Listener.class.getClassLoader(),

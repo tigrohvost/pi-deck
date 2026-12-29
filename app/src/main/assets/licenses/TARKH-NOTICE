@@ -1,4 +1,4 @@
-Tarkh v2.4.2, libquanta_core_i8mm.so (arm64-v8a).
+Tarkh v2.4.2, libquanta_core.so and libquanta_core_i8mm.so (arm64-v8a).
 Distributed unmodified under the GNU Affero General Public License, version 3.
 Full text in TARKH-LICENSE.
 Corresponding source and build instructions
@@ -6,4 +6,5 @@ https://github.com/RubenTorney/tarkh/tree/df0d18bc0749624697911ce4133bbbb0af01cf
 Release APK
 https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk
 APK SHA-256 e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e
+lib/arm64-v8a/libquanta_core.so SHA-256 e215bf7db1b1912fef7811e7fee95cd9071d56452af90e2eb05b4c7bf9c6f720
 lib/arm64-v8a/libquanta_core_i8mm.so SHA-256 2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376

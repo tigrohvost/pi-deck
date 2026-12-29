@@ -92,7 +92,7 @@ public class RuntimeScriptsTest {
         String ready = """
                 PIDECK_LINK_OK
                 {"schemaVersion":1,"ok":true,"state":"READY","layoutReady":true,
-                 "runtimeContractVersion":66,
+                 "runtimeContractVersion":67,
                  "versionsCompatible":true,"piVersion":"1.12.0","nodeVersion":"v24.4.1",
                  "pythonVersion":"3.13","llamaVersion":"b13159"}
                 """.replace("\n ", "");
@@ -110,10 +110,10 @@ public class RuntimeScriptsTest {
                 ready.replace("\"state\":\"READY\"", "\"state\":\"NOT_READY\"")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":66", "\"runtimeContractVersion\":57")
+                ready.replace("\"runtimeContractVersion\":67", "\"runtimeContractVersion\":57")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
-                ready.replace("\"runtimeContractVersion\":66,", "")
+                ready.replace("\"runtimeContractVersion\":67,", "")
         ));
         assertFalse(RuntimeScripts.isReadyProbeOutput(
                 "noise {\"schemaVersion\":1,\"ok\":true,\"state\":\"READY\"}"

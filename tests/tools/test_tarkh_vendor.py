@@ -24,6 +24,8 @@ class TarkhVendorTest(unittest.TestCase):
             self.assertEqual(compatibility["tarkh"][name], value)
         hashes = {entry["name"]: entry["sha256"] for entry in native["files"]}
         self.assertEqual(hashes[release["file"]], release["sha256"])
+        self.assertEqual(hashes[release["optimizedFile"]], release["optimizedSha256"])
+        self.assertNotEqual(release["file"], release["optimizedFile"])
         for sidecar in compatibility["llamaCpp"]["sidecars"]:
             if "file" in sidecar:
                 self.assertEqual(hashes[sidecar["file"]], sidecar["sha256"])
@@ -33,7 +35,7 @@ class TarkhVendorTest(unittest.TestCase):
         notice = (ASSETS / "licenses/TARKH-NOTICE").read_text()
         script = VENDOR.read_text()
         self.assertIn(release["commit"], notice)
-        for name in ("apkUrl", "apkSha256", "file", "sha256"):
+        for name in ("apkUrl", "apkSha256", "file", "sha256", "optimizedFile", "optimizedSha256"):
             self.assertIn(release[name], notice)
             self.assertIn(release[name], script)
         self.assertIn(VENDOR.name, (ROOT / "tools/vendor_llama_android.sh").read_text())
@@ -52,6 +54,8 @@ class TarkhVendorTest(unittest.TestCase):
     def test_vendor_rejects_changed_apk_before_replacing_server(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "server.so"
+            baseline = Path(directory) / "libquanta_core.so"
+            baseline.write_bytes(b"existing baseline")
             source = Path(directory) / "untrusted.apk"
             target.write_bytes(b"existing server")
             source.write_bytes(b"wrong release")
@@ -64,13 +68,16 @@ class TarkhVendorTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"source.apk", result.stdout)
             self.assertEqual(target.read_bytes(), b"existing server")
-            self.assertEqual(set(Path(directory).iterdir()), {target, source})
+            self.assertEqual(baseline.read_bytes(), b"existing baseline")
+            self.assertEqual(set(Path(directory).iterdir()), {target, baseline, source})
 
     @unittest.skipUnless(os.environ.get("PIDECK_TARKH_APK"), "no offline Tarkh APK supplied")
-    def test_vendor_extracts_only_the_manifest_member(self):
+    def test_vendor_extracts_only_the_two_manifest_members(self):
         release = json.loads((ASSETS / "native-runtime.json").read_text())["tarkh"]
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / release["file"]
+            target = Path(directory) / release["optimizedFile"]
+            baseline = Path(directory) / release["file"]
             subprocess.run([str(VENDOR), str(target)], check=True, timeout=30)
-            self.assertEqual(list(Path(directory).iterdir()), [target])
-            self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), release["sha256"])
+            self.assertEqual(set(Path(directory).iterdir()), {target, baseline})
+            self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), release["optimizedSha256"])
+            self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), release["sha256"])

@@ -77,6 +77,10 @@ MANAGED_SERVER_FLAGS = {
     "--threads",
     "-tb",
     "--threads-batch",
+    "-C",
+    "--cpu-mask",
+    "-Cb",
+    "--cpu-mask-batch",
     "-Cr",
     "--cpu-range",
     "--cpu-strict",
@@ -683,7 +687,8 @@ def adopt_external_server(request: dict[str, Any], peer: dict[str, Any] | None =
     batch_cpu_set = require_string(request, "batchCpuSet", 128)
     if not 1 <= decode_threads <= 8 or not 1 <= batch_threads <= 8:
         raise PiDeckError("INVALID_CPU_PROFILE", "External CPU thread profile is invalid")
-    if (
+    # Native metadata only. With no trustworthy cpuset both pools use the Android scheduler.
+    if (decode_cpu_set, batch_cpu_set) != ("auto", "auto") and (
         CPU_SET_PATTERN.fullmatch(decode_cpu_set) is None
         or CPU_SET_PATTERN.fullmatch(batch_cpu_set) is None
     ):

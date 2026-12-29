@@ -120,22 +120,25 @@ def sidecar_component(metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def tarkh_component(metadata: dict[str, Any]) -> dict[str, Any]:
+def tarkh_component(metadata: dict[str, Any], *, optimized: bool = False) -> dict[str, Any]:
     """Describe the upstream APK and the extracted ELF separately."""
+    name = "tarkh-i8mm" if optimized else "tarkh"
+    member = metadata["optimizedFile" if optimized else "file"]
+    digest = metadata["optimizedSha256" if optimized else "sha256"]
     version = metadata["build"].removeprefix("tarkh-")
     if (not re.fullmatch(r"tarkh-[0-9]+(?:[.][0-9]+)+", metadata["build"])
-            or not re.fullmatch(r"lib[A-Za-z0-9._-]+[.]so", metadata["file"])
+            or not re.fullmatch(r"lib[A-Za-z0-9._-]+[.]so", member)
             or not re.fullmatch(r"[a-f0-9]{40}", metadata["commit"])
-            or not re.fullmatch(r"[a-f0-9]{64}", metadata["sha256"])
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)
             or not re.fullmatch(r"[a-f0-9]{64}", metadata["apkSha256"])
             or not metadata["repository"].startswith("https://github.com/")
             or not metadata["apkUrl"].startswith("https://github.com/")):
         raise ValueError("Invalid Tarkh provenance")
-    ref = "pkg:generic/tarkh@" + version
+    ref = f"pkg:generic/{name}@{version}"
     return {
-        "type": "library", "name": "tarkh", "version": version,
+        "type": "library", "name": name, "version": version,
         "bom-ref": ref, "purl": ref,
-        "hashes": [{"alg": "SHA-256", "content": metadata["sha256"]}],
+        "hashes": [{"alg": "SHA-256", "content": digest}],
         "externalReferences": [
             {"type": "vcs", "url": metadata["repository"] + "#" + metadata["commit"]},
             {"type": "distribution", "url": metadata["apkUrl"],
@@ -143,7 +146,7 @@ def tarkh_component(metadata: dict[str, Any]) -> dict[str, Any]:
         ],
         "properties": [
             {"name": "pideck:resolution", "value": "pinned-upstream-apk"},
-            {"name": "pideck:apkMember", "value": "lib/arm64-v8a/" + metadata["file"]},
+            {"name": "pideck:apkMember", "value": "lib/arm64-v8a/" + member},
         ],
     }
 
@@ -250,7 +253,12 @@ def main() -> int:
         pi_hashes = verified_pi_hashes(raw_tarball, pi)
         packages, root, origin, lock_hash = pi_packages(raw_tarball, pi, args.package_lock)
         components_by_ref, dependencies = npm_graph(packages, root)
-        tarkh = tarkh_component(compatibility["tarkh"]) if "tarkh" in compatibility else None
+        tarkh_components = []
+        if "tarkh" in compatibility:
+            release = compatibility["tarkh"]
+            tarkh_components.append(tarkh_component(release))
+            if "optimizedFile" in release or "optimizedSha256" in release:
+                tarkh_components.append(tarkh_component(release, optimized=True))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, tarfile.TarError) as error:
         raise SystemExit(f"Cannot generate SBOM: {error}") from error
 
@@ -328,8 +336,7 @@ def main() -> int:
         sidecar_component(value)
         for value in compatibility["llamaCpp"].get("sidecars", [])
     )
-    if tarkh is not None:
-        native_components.append(tarkh)
+    native_components.extend(tarkh_components)
     ordered_components = [app] + sorted(
         [*components_by_ref.values(), *native_components],
         key=lambda item: item["bom-ref"],

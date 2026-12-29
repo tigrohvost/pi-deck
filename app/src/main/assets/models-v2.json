@@ -410,7 +410,7 @@
       "title": "Qwen4 35B-A3B · Tarkh M-Compact",
       "tier": "MAX",
       "status": "CANDIDATE",
-      "note": "Экспериментальная версия для ARM64 i8mm. При импорте выделите оба файла в папке Download/PiDeck/Tarkh. Нужны веса M-Compact и qwen4_ple.tarkh. После установки требуется около 13 ГиБ места. Высокая нагрузка на память. Движок Tarkh 2.4.2 работает локально, без DFlash.",
+      "note": "Для ARM64 с DotProd и FP16. Ускорение i8mm включается при наличии. При импорте выделите оба файла в папке Download/PiDeck/Tarkh. Нужны веса M-Compact и qwen4_ple.tarkh. После установки требуется около 13 ГиБ места. Высокая нагрузка на память. Движок Tarkh 2.4.2 работает локально, без DFlash.",
       "license": {
         "spdx": "Apache-2.0",
         "weightsUrl": "https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2",

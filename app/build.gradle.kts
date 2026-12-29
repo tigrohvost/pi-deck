@@ -25,8 +25,8 @@ android {
         applicationId = "dev.pideck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 48
-        versionName = "0.3.0-alpha40"
+        versionCode = 49
+        versionName = "0.3.0-alpha41"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"
@@ -160,6 +160,7 @@ val verifyModelManifest by tasks.registering {
             val managedFlags = setOf(
                 "-m", "--model", "--alias", "--host", "--port",
                 "-c", "--ctx-size", "-np", "--parallel", "-t", "--threads",
+                "-C", "--cpu-mask", "-Cb", "--cpu-mask-batch",
                 "-tb", "--threads-batch", "-Cr", "--cpu-range", "--cpu-strict",
                 "-Crb", "--cpu-range-batch", "--cpu-strict-batch",
                 "--jinja", "--reasoning", "--no-warmup", "--temp", "--top-p", "--top-k",
@@ -330,8 +331,10 @@ tasks.register("verifyNativeRuntime") {
             "commit" to "df0d18bc0749624697911ce4133bbbb0af01cfb6",
             "apkUrl" to "https://github.com/RubenTorney/tarkh/releases/download/v2.4.2/Tarkh-v2.4.2-arm64.apk",
             "apkSha256" to "e1ad5fa808a5eaa1f6c081f6b254967661ed37c497822e5012945fccae22482e",
-            "file" to "libquanta_core_i8mm.so",
-            "sha256" to "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376",
+            "file" to "libquanta_core.so",
+            "sha256" to "e215bf7db1b1912fef7811e7fee95cd9071d56452af90e2eb05b4c7bf9c6f720",
+            "optimizedFile" to "libquanta_core_i8mm.so",
+            "optimizedSha256" to "2e680f9e8249a7afa6f0d476a667e43cf5c5b90430ea168fc1a072b09af9b376",
         )
         require(root["tarkh"] == tarkh) { "Tarkh release metadata is not exactly pinned" }
         val sidecars = root["sidecars"] as? List<*>
@@ -405,8 +408,11 @@ tasks.register("verifyNativeRuntime") {
             }
             name to item
         }
-        require(expected[tarkh.getValue("file")]?.get("sha256") == tarkh.getValue("sha256")) {
-            "Tarkh ELF is missing or does not match the pinned APK member"
+        for ((fileKey, hashKey) in listOf("file" to "sha256", "optimizedFile" to "optimizedSha256")) {
+            val fileName = tarkh.getValue(fileKey)
+            require(expected[fileName]?.get("sha256") == tarkh.getValue(hashKey)) {
+                "$fileName is missing or does not match the pinned Tarkh APK member"
+            }
         }
         val actual = nativeDirectory.asFile.listFiles()
             ?.filter { it.isFile && it.name.endsWith(".so") }

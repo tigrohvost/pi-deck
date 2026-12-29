@@ -33,6 +33,7 @@ public final class ModelSpec {
     private static final Set<String> MANAGED_SERVER_FLAGS = Set.of(
             "-m", "--model", "--alias", "--host", "--port",
             "-c", "--ctx-size", "-np", "--parallel", "-t", "--threads",
+            "-C", "--cpu-mask", "-Cb", "--cpu-mask-batch",
             "-tb", "--threads-batch", "-Cr", "--cpu-range", "--cpu-strict",
             "-Crb", "--cpu-range-batch", "--cpu-strict-batch",
             "--jinja", "--reasoning", "--temp", "--top-p", "--top-k",
@@ -390,7 +391,7 @@ public final class ModelSpec {
         return humanBytes(isTarkh() ? TarkhFiles.TOTAL : bytes);
     }
 
-    /** Returns the only packaged executable this catalog entry may launch. */
+    /** Returns the baseline executable before device-specific ISA selection. */
     public String nativeServerLibraryName() {
         switch (serverFlavor) {
             case "stock":
@@ -523,18 +524,18 @@ public final class ModelSpec {
                 "--port", Integer.toString(port),
                 "-c", Integer.toString(recommendedContext),
                 "-np", Integer.toString(parallelSlots),
-                "-t", Integer.toString(Math.max(2, Math.min(8, threads))),
+                "-t", Integer.toString(profile == null ? Math.max(2, Math.min(8, threads)) : profile.decodeThreads),
                 "--no-warmup"
         );
         if (profile != null) {
-            Collections.addAll(
-                    args,
-                    "-tb", Integer.toString(profile.batchThreads),
-                    "-Cr", profile.decodeCpuSet,
+            Collections.addAll(args, "-tb", Integer.toString(profile.batchThreads));
+            // -Cr only accepts one contiguous range. Hex masks also cover sparse Android cpusets.
+            if (profile.decodeMask != null && profile.batchMask != null) {
+                Collections.addAll(args, "-C", profile.decodeMask, "-Cb", profile.batchMask);
+            }
+            Collections.addAll(args,
                     "--cpu-strict", profile.strictAffinity ? "1" : "0",
-                    "-Crb", profile.batchCpuSet,
-                    "--cpu-strict-batch", profile.strictAffinity ? "1" : "0"
-            );
+                    "--cpu-strict-batch", profile.strictAffinity ? "1" : "0");
         }
         if (requiresJinja) args.add("--jinja");
         Collections.addAll(args, speculativeArguments());

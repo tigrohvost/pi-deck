@@ -102,6 +102,10 @@ class GenerateSbomTest(unittest.TestCase):
         tarkh = next(c for c in items.values() if c["name"] == "tarkh")
         self.assertIn(tarkh["bom-ref"], edges[doc["metadata"]["component"]["bom-ref"]])
         self.assertEqual(tarkh["hashes"][0]["content"], self.compat["tarkh"]["sha256"])
+        optimized = next(c for c in items.values() if c["name"] == "tarkh-i8mm")
+        self.assertIn(optimized["bom-ref"], edges[doc["metadata"]["component"]["bom-ref"]])
+        self.assertEqual(optimized["hashes"][0]["content"], self.compat["tarkh"]["optimizedSha256"])
+        self.assertEqual(optimized["properties"][1]["value"], "lib/arm64-v8a/libquanta_core_i8mm.so")
         self.assertEqual(tarkh["externalReferences"][1]["hashes"][0]["content"],
                          self.compat["tarkh"]["apkSha256"])
 

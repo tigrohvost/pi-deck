@@ -126,6 +126,17 @@ public final class ModelCatalog {
             boolean lowMemory,
             long freeStorageBytes
     ) {
+        // Legacy callers still need a placeholder for the selection screen.
+        return fittingRecommendation(availableMemoryBytes, lowMemory, freeStorageBytes)
+                .orElse(models.get(0));
+    }
+
+    /** Empty means no automatic choice meets both the memory and installation budgets. */
+    public Optional<ModelSpec> fittingRecommendation(
+            long availableMemoryBytes,
+            boolean lowMemory,
+            long freeStorageBytes
+    ) {
         for (String preferredId : DEFAULT_AGENT_MODEL_IDS) {
             Optional<ModelSpec> preferred = byId(preferredId);
             if (preferred.isPresent()
@@ -133,11 +144,11 @@ public final class ModelCatalog {
                     && fitsRecommendationCapacity(
                             preferred.get(), availableMemoryBytes, lowMemory, freeStorageBytes
                     )) {
-                return preferred.get();
+                return preferred;
             }
         }
 
-        ModelSpec best = models.get(0);
+        ModelSpec best = null;
         for (ModelSpec model : models) {
             if (!isRecommendable(model)) continue;
             if (fitsRecommendationCapacity(
@@ -146,7 +157,7 @@ public final class ModelCatalog {
                 best = model;
             }
         }
-        return best;
+        return Optional.ofNullable(best);
     }
 
     private static boolean fitsRecommendationCapacity(

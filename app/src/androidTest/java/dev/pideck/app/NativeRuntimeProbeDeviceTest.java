@@ -70,7 +70,9 @@ public final class NativeRuntimeProbeDeviceTest {
                 model.nativeLlamaServerArguments(file.getAbsolutePath(), profile, port, key));
         if ("true".equals(InstrumentationRegistry.getArguments().getString("pideck.singlePool"))) {
             arguments.set(arguments.indexOf("-tb") + 1, Integer.toString(profile.decodeThreads));
-            arguments.set(arguments.indexOf("-Crb") + 1, profile.decodeCpuSet);
+            if (arguments.contains("-Cb")) {
+                arguments.set(arguments.indexOf("-Cb") + 1, arguments.get(arguments.indexOf("-C") + 1));
+            }
         }
         long started = System.nanoTime();
         try {

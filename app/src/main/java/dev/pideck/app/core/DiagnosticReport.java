@@ -18,7 +18,8 @@ public final class DiagnosticReport {
             "accessProfile", "autonomousUntilMs", "termuxVersion", "termuxSource",
             "termuxApiVersion", "termuxLink", "runtimeInstalled", "serverState",
             "bridgeReady", "bridgeConnected", "busy", "lowMemory",
-            "availableRamBytes", "freeStorageBytes", "thermalStatus", "thermalHeadroom"
+            "availableRamBytes", "freeStorageBytes", "thermalStatus", "thermalHeadroom",
+            "soc", "gpu", "cpuFeatures", "cpuTopology", "measuredPeakRssBytes"
     );
     private static final Set<String> PACKAGE_KEYS = Set.of(
             "bash", "curl", "git", "jq", "libicu", "nodejs", "npm", "procps", "python",

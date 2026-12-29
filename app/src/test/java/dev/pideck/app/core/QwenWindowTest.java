@@ -81,18 +81,102 @@ public class QwenWindowTest {
         }
     }
 
+    private static final long GIB = 1L << 30;
+
+    private static ModelSpec qwen() throws Exception {
+        return ModelCatalog.parse(new String(Files.readAllBytes(Path.of("src/main/assets/models-v2.json")), java.nio.charset.StandardCharsets.UTF_8))
+                .byId(TarkhFiles.ID).orElseThrow();
+    }
+
+    @Test public void autoIsOptInOnUpgradeAndPreviewDoesNotChangeLiveWindow() {
+        Map<String, Object> values = new HashMap<>();
+        DeckPreferences prefs = preferences(values);
+        assertTrue(prefs.tarkhContextAuto());
+        assertEquals(16384, prefs.suggestedTarkhContext(1L));
+        assertTrue(values.isEmpty());
+        values.put("qwen4_context_v1", 16384);
+        assertFalse(prefs.tarkhContextAuto());
+        values.put("qwen4_context_v1", 65536);
+        assertFalse(prefs.tarkhContextAuto());
+        prefs.setTarkhContextAuto(true);
+        assertEquals(65536, preferences(values).tarkhContext());
+        assertEquals(16384, prefs.suggestedTarkhContext(64L * GIB));
+        assertThrows(IllegalArgumentException.class, () -> prefs.commitAutoTarkhContext(32768));
+        assertThrows(IllegalArgumentException.class, () -> prefs.commitAutoTarkhContext(1));
+        prefs.commitAutoTarkhContext(12288);
+        assertEquals(12288, preferences(values).tarkhContext());
+        assertTrue(preferences(values).tarkhContextAuto());
+        prefs.setTarkhContext(12288);
+        assertFalse(preferences(values).tarkhContextAuto());
+        prefs.setTarkhContext(65536);
+        assertEquals(65536, preferences(values).tarkhContext());
+        assertFalse(preferences(values).tarkhContextAuto());
+    }
+
+    @Test public void measuredPeakIsScopedAndReclaimableMappingsDoNotForceDownshift() throws Exception {
+        ModelSpec model = qwen();
+        ModelMemory shape = new ModelMemory(model);
+        Map<String, Object> values = new HashMap<>();
+        DeckPreferences prefs = preferences(values);
+        assertEquals(0L, prefs.measuredPeakBytes(model));
+        prefs.recordModelMemory(shape, 9 * GIB, 8 * GIB, false, 100);
+        prefs.recordModelMemory(shape, 2 * GIB, 3 * GIB, false, 200);
+        assertEquals(9 * GIB, preferences(values).measuredPeakBytes(model));
+        assertEquals(0L, prefs.measuredPeakBytes(model.withTarkhContext(8192)));
+        assertEquals(16384, prefs.suggestedTarkhContext(8 * GIB));
+        assertEquals(12288, prefs.suggestedTarkhContext(6 * GIB));
+        assertEquals(16384, prefs.tarkhContext());
+        prefs.recordModelMemory(new ModelMemory(model.id, model.sha256, "other", 16384),
+                10 * GIB, 8 * GIB, true, 0);
+        assertEquals(16384, prefs.suggestedTarkhContext(8 * GIB));
+        assertEquals(9 * GIB, prefs.measuredPeakBytes(model));
+        prefs.setOomRiskAcknowledged(model);
+        assertTrue(preferences(values).oomRiskAcknowledged(model));
+        assertFalse(preferences(values).oomRiskAcknowledged(model.withTarkhContext(32768)));
+    }
+
+    @Test public void pressureAtSmallerWindowRulesOutUntestedLargerWindows() throws Exception {
+        ModelSpec model = qwen();
+        DeckPreferences prefs = preferences(new HashMap<>());
+        prefs.recordModelMemory(new ModelMemory(model.withTarkhContext(12288)), 0, 0, true, -1);
+        assertEquals(8192, prefs.suggestedTarkhContext(10 * GIB));
+        prefs.recordModelMemory(new ModelMemory(model.withTarkhContext(8192)), 4 * GIB, 8 * GIB, false, 8000);
+        assertEquals(8192, prefs.suggestedTarkhContext(10 * GIB));
+        prefs.recordModelMemory(new ModelMemory(model.withTarkhContext(12288)), 7 * GIB, 8 * GIB, false, 11000);
+        assertEquals(16384, prefs.suggestedTarkhContext(10 * GIB));
+    }
+
+    @Test public void confirmedPressureSurvivesShortRunsAndDoesNotRewriteManualChoice() throws Exception {
+        ModelSpec model = qwen();
+        Map<String, Object> values = new HashMap<>();
+        DeckPreferences prefs = preferences(values);
+        prefs.setTarkhContext(16384);
+        for (int window : new int[]{16384, 12288, 8192, 4096}) {
+            prefs.recordModelMemory(new ModelMemory(model.withTarkhContext(window)), 0, 0, true, -1);
+            assertEquals(Math.max(4096, window - 4096), preferences(values).suggestedTarkhContext(16 * GIB));
+            assertEquals(16384, prefs.tarkhContext());
+            assertFalse(prefs.tarkhContextAuto());
+        }
+        prefs.recordModelMemory(new ModelMemory(model), GIB, 12 * GIB, false, 1024);
+        assertEquals(4096, prefs.suggestedTarkhContext(16 * GIB));
+        prefs.recordModelMemory(new ModelMemory(model), 2 * GIB, 12 * GIB, false, 13_000);
+        assertEquals(16384, prefs.suggestedTarkhContext(16 * GIB));
+    }
+
     private static DeckPreferences preferences(Map<String, Object> values) {
         ClassLoader loader = QwenWindowTest.class.getClassLoader();
         Map<String, Object> pending = new HashMap<>();
         var editor = Proxy.newProxyInstance(loader, new Class<?>[]{SharedPreferences.Editor.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "putInt" -> { pending.put((String) args[0], args[1]); yield proxy; }
+                    case "putInt", "putBoolean", "putLong", "putString" -> { pending.put((String) args[0], args[1]); yield proxy; }
+                    case "remove" -> { values.remove((String) args[0]); yield proxy; }
                     case "apply" -> { values.putAll(pending); pending.clear(); yield null; }
                     default -> throw new AssertionError(method.getName());
                 });
         var prefs = (SharedPreferences) Proxy.newProxyInstance(loader, new Class<?>[]{SharedPreferences.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getAll" -> Map.copyOf(values);
+                    case "getLong", "getString" -> values.getOrDefault(args[0], args[1]);
                     case "edit" -> editor;
                     default -> throw new AssertionError(method.getName());
                 });

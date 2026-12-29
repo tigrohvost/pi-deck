@@ -1,5 +1,6 @@
 package dev.pideck.app.core;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -81,7 +82,9 @@ public final class NativeLlamaService extends Service {
             new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable idleShutdown = this::onIdleTimeout;
     private volatile boolean backgroundHint;
-    private volatile boolean pressureStopRequested;
+    // Assigned only when ACTION_READY for the current process has arrived.
+    private volatile ResidentMemoryWatch memoryWatch;
+    private ModelMemory modelMemory;
     private volatile String lastPromotedText = "PI//DECK";
     private volatile long latestContextTokens = -1L;
     private volatile int latestContextWindow;
@@ -158,6 +161,7 @@ public final class NativeLlamaService extends Service {
                 .putExtra(EXTRA_OPERATION_ID, operationId.toString())
                 .putExtra(EXTRA_GENERATION, generation)
                 .putExtra(EXTRA_MODEL_ID, model.id)
+                .putExtra(EXTRA_CONTEXT_WINDOW, model.recommendedContext)
                 .putExtra(EXTRA_MODEL_PATH, modelFile.getAbsolutePath())
                 .putExtra(EXTRA_MODEL_SHA256, model.sha256)
                 .putExtra(EXTRA_RUNTIME_BUILD, model.nativeRuntimeBuild())
@@ -256,8 +260,10 @@ public final class NativeLlamaService extends Service {
 
     public static void beginInference(Context context, String phase, String taskId) {
         String generation = currentGeneration(context);
-        if (taskId == null || taskId.isBlank() || !generationRunning(generation)) return;
-        INFERENCE.begin(generation, taskId);
+        synchronized (GENERATION_LOCK) {
+            if (taskId == null || taskId.isBlank() || !generationRunning(generation)) return;
+            INFERENCE.begin(generation, taskId);
+        }
         context.startService(
                 new Intent(context, NativeLlamaService.class)
                         .setAction(ACTION_INFERENCE_ACTIVE)
@@ -296,7 +302,8 @@ public final class NativeLlamaService extends Service {
                 && (!generationRunning(generation) || !generation.equals(activeGeneration))) return START_NOT_STICKY;
         if (ACTION_READY.equals(action)) {
             releaseStartupWakeLock();
-            if (!inferenceTask.isBlank()) return START_NOT_STICKY;
+            if (memoryWatch == null) memoryWatch = new ResidentMemoryWatch();
+            if (inferenceBusy(generation)) return START_NOT_STICKY;
             promote(t("Локальная модель готова", "Local model ready"));
             armIdleTimer();
             return START_NOT_STICKY;
@@ -305,6 +312,7 @@ public final class NativeLlamaService extends Service {
             String taskId = intent.getStringExtra(EXTRA_TASK_ID);
             if (taskId == null || taskId.isBlank() || !INFERENCE.accepts(generation, taskId, true)) return START_NOT_STICKY;
             inferenceTask = taskId;
+            if (memoryWatch != null) memoryWatch.resetStreak();
             RuntimeTelemetry.get(this).setInferenceActive(true);
             idleHandler.removeCallbacks(idleShutdown);
             acquireInferenceWakeLock();
@@ -316,6 +324,7 @@ public final class NativeLlamaService extends Service {
             if (!inferenceTask.equals(intent.getStringExtra(EXTRA_TASK_ID))
                     || !INFERENCE.accepts(generation, inferenceTask, false)) return START_NOT_STICKY;
             inferenceTask = "";
+            if (memoryWatch != null) memoryWatch.resetStreak();
             RuntimeTelemetry.get(this).setInferenceActive(false);
             latestContextTokens = intent.getLongExtra(EXTRA_CONTEXT_TOKENS, -1L);
             latestContextWindow = intent.getIntExtra(EXTRA_CONTEXT_WINDOW, 0);
@@ -362,6 +371,9 @@ public final class NativeLlamaService extends Service {
         synchronized (GENERATION_LOCK) {
             if (!generationRunning(generation)) return START_NOT_STICKY;
             activeGeneration = generation;
+            memoryWatch = null;
+            modelMemory = new ModelMemory(modelId, modelSha256, runtimeBuild,
+                    intent.getIntExtra(EXTRA_CONTEXT_WINDOW, 0));
             inferenceTask = "";
             RuntimeTelemetry.get(this).setInferenceActive(false);
             releaseInferenceWakeLock();
@@ -380,6 +392,7 @@ public final class NativeLlamaService extends Service {
 
     @Override
     public void onDestroy() {
+        memoryWatch = null;
         RuntimeTelemetry.get(this).setCoreRunning(false);
         idleHandler.removeCallbacks(idleShutdown);
         releaseStartupWakeLock();
@@ -394,22 +407,43 @@ public final class NativeLlamaService extends Service {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        boolean active = inferenceWakeLock != null && inferenceWakeLock.isHeld();
+        String generation = activeGeneration;
+        if (!generationRunning(generation)) return;
         MemoryPressurePolicy.Action action = MemoryPressurePolicy.decide(
-                level,
-                "READY".equals(snapshot(this).state),
-                active
-        );
+                level, memoryWatch != null && "READY".equals(snapshot(this).state),
+                inferenceBusy(generation));
+        if (action == MemoryPressurePolicy.Action.NONE) return;
+        memoryWatch.confirmPressure();
+        new DeckPreferences(this).recordModelMemory(modelMemory, 0, 0, true, -1);
+        respondToPressure(action, generation);
+    }
+
+    private boolean inferenceBusy(String generation) {
+        return !inferenceTask.isBlank() || INFERENCE.active(generation);
+    }
+
+    private void respondToPressure(MemoryPressurePolicy.Action action, String generation) {
         if (action == MemoryPressurePolicy.Action.WARN_ACTIVE_TURN) {
             promote(t("Мало памяти · текущая задача продолжается", "Low memory · the current task continues"));
-            return;
+        } else if (action == MemoryPressurePolicy.Action.STOP_IDLE_CORE && claimIdleStop(generation)) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("memory_stop", true).apply();
+            promote(t("Освобождаю память · ядро бездействует", "Freeing memory · the core is idle"));
+            new Thread(() -> stopAndExit(generation), "pideck-native-llama-memory-stop").start();
         }
-        if (action != MemoryPressurePolicy.Action.STOP_IDLE_CORE || pressureStopRequested) return;
-        pressureStopRequested = true;
-        getSharedPreferences(PREFS, MODE_PRIVATE)
-                .edit().putBoolean("memory_stop", true).apply();
-        promote(t("Освобождаю память · ядро бездействует", "Freeing memory · the core is idle"));
-        new Thread(this::stopAndExit, "pideck-native-llama-memory-stop").start();
+    }
+
+    /** Claim exactly the READY generation observed by the timer, before posting any worker. */
+    private boolean claimIdleStop(String generation) {
+        synchronized (GENERATION_LOCK) {
+            if (!generationRunning(generation) || !generation.equals(activeGeneration)
+                    || memoryWatch == null || inferenceBusy(generation)) return false;
+            Snapshot current = snapshot(this);
+            if (!generation.equals(current.serverGeneration) || !"READY".equals(current.state)) return false;
+            REQUEST.set(new Request(generation, REQUEST.get().operation(), true));
+            idleHandler.removeCallbacks(idleShutdown);
+            memoryWatch = null;
+            return true;
+        }
     }
 
     @Override
@@ -441,6 +475,7 @@ public final class NativeLlamaService extends Service {
                     || !model.isFile()) {
                 throw new IOException(t("GGUF находится вне приватного model store", "The GGUF is outside the private model store"));
             }
+            String missing = EngineSupport.unsupportedEngine(serverFlavor);
             boolean tarkh = TarkhRuntime.FLAVOR.equals(serverFlavor);
             if (tarkh) {
                 File expected = new File(new File(allowed, TarkhFiles.ID), TarkhFiles.MODEL);
@@ -448,7 +483,9 @@ public final class NativeLlamaService extends Service {
                     throw new IOException("Tarkh model is outside its private directory");
                 }
                 TarkhRuntime.validate(new File(modelPath), modelId, runtimeBuild, modelSha256,
-                        CpuProfile.supportsI8mm());
+                        missing.isEmpty());
+            } else if (!missing.isEmpty()) {
+                throw new IOException("CPU support required: " + missing);
             }
             File libraryDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
             File executable = new File(
@@ -460,6 +497,7 @@ public final class NativeLlamaService extends Service {
             }
 
             Process launched;
+            ActivityManager.MemoryInfo cold;
             synchronized (PROCESS_LOCK) {
                 if (!generationRunning(generation)) return;
                 if (!stopCurrentLocked()) throw new IOException("Previous native process did not stop");
@@ -483,6 +521,7 @@ public final class NativeLlamaService extends Service {
                         builder.environment().put("PIDECK_REPACK_CACHE_KEY", cacheKey);
                     }
                 }
+                cold = memoryInfo();
                 launched = builder.start();
                 server = launched;
                 liveServerProcess = launched;
@@ -499,8 +538,11 @@ public final class NativeLlamaService extends Service {
                 writeState("STARTING", operationId, modelId, profile, pid, "");
             }
             pumpLog(launched.getInputStream(), generation);
+            // A PID hint is only for RSS sampling. It cannot establish process or server readiness.
+            long childPid = ChildMemory.findPid(launched, android.os.Process.myTid());
             monitor = new Thread(
-                    () -> monitorProcess(launched, generation, operationId, modelId, profile),
+                    () -> monitorProcess(launched, generation, operationId, modelId, profile,
+                            childPid, cold == null ? 0L : cold.availMem),
                     "pideck-native-llama-monitor"
             );
             monitor.start();
@@ -510,11 +552,16 @@ public final class NativeLlamaService extends Service {
     }
 
     static String serverLibraryForFlavor(String flavor) {
-        if (TarkhRuntime.FLAVOR.equals(flavor)) return TarkhRuntime.LIBRARY;
+        boolean hasVariant = TarkhRuntime.FLAVOR.equals(flavor) || "k2horizon".equals(flavor);
+        return serverLibraryForFlavor(flavor, hasVariant && CpuProfile.supportsI8mm());
+    }
+
+    static String serverLibraryForFlavor(String flavor, boolean i8mm) {
+        if (TarkhRuntime.FLAVOR.equals(flavor)) return i8mm ? TarkhRuntime.I8MM_LIBRARY : TarkhRuntime.LIBRARY;
         if ("stock".equals(flavor)) return "libpideck_llama_server.so";
         if ("nanbeige42".equals(flavor)) return "libpideck_nanbeige_server.so";
         if ("prism".equals(flavor)) return "libpideck_prism_server.so";
-        if ("k2horizon".equals(flavor)) return CpuProfile.supportsI8mm()
+        if ("k2horizon".equals(flavor)) return i8mm
                 ? "libpideck_k2horizon_i8mm_server.so"
                 : "libpideck_k2horizon_server.so";
         throw new IllegalArgumentException("Unknown native runtime: " + safeLabel(flavor));
@@ -548,11 +595,23 @@ public final class NativeLlamaService extends Service {
             String generation,
             String operationId,
             String modelId,
-            String profile
+            String profile,
+            long childPid,
+            long availableAtStart
     ) {
         int code;
         try {
-            code = process.waitFor();
+            while (!process.waitFor(ResidentMemoryWatch.INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                if (!generationRunning(generation) || process != server) return;
+                ResidentMemoryWatch watch = memoryWatch;
+                if (watch == null) continue;
+                long time = SystemClock.elapsedRealtime();
+                long peak = ChildMemory.peak(process, childPid, android.os.Process.myPid());
+                ActivityManager.MemoryInfo ram = memoryInfo();
+                idleHandler.post(() -> observeMemory(watch, generation, process, time, ram,
+                        peak, availableAtStart));
+            }
+            code = process.exitValue();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             return;
@@ -576,6 +635,29 @@ public final class NativeLlamaService extends Service {
         }
     }
 
+    private ActivityManager.MemoryInfo memoryInfo() {
+        try {
+            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+            getSystemService(ActivityManager.class).getMemoryInfo(info);
+            return info;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private void observeMemory(ResidentMemoryWatch watch, String generation, Process process,
+                               long time, ActivityManager.MemoryInfo ram, long peak, long availableAtStart) {
+        if (memoryWatch != watch || process != server || !process.isAlive()
+                || !generationRunning(generation) || !generation.equals(activeGeneration)) return;
+        boolean fresh = ram != null && SystemClock.elapsedRealtime() - time <= ResidentMemoryWatch.INTERVAL_MS;
+        MemoryPressurePolicy.Action action = watch.observe(time, fresh, inferenceBusy(generation),
+                fresh && ram.lowMemory, fresh ? ram.availMem : 0L, fresh ? ram.threshold : 0L);
+        new DeckPreferences(this).recordModelMemory(modelMemory, peak, availableAtStart,
+                watch.hadPressure(), fresh && !ram.lowMemory
+                        && ram.availMem > ram.threshold ? latestContextTokens : -1L);
+        respondToPressure(action, generation);
+    }
+
     /** Armed only in READY/idle states; any activity cancels before it can fire. */
     private void armIdleTimer() {
         idleHandler.removeCallbacks(idleShutdown);
@@ -596,14 +678,12 @@ public final class NativeLlamaService extends Service {
         long effectiveMinutes = IdleShutdown.effectiveMinutes(
                 setting, latestContextTokens, latestContextWindow
         );
+        String generation = current.serverGeneration;
+        if (!claimIdleStop(generation)) return;
         getSharedPreferences(PREFS, MODE_PRIVATE)
                 .edit().putBoolean("idle_stop", true).apply();
         promote(t("Останавливаю ядро: бездействие ", "Stopping the core: idle for ") + effectiveMinutes + t(" мин", " min"));
-        new Thread(this::stopAndExit, "pideck-native-llama-idle-stop").start();
-    }
-
-    private void stopAndExit() {
-        stop(this);
+        new Thread(() -> stopAndExit(generation), "pideck-native-llama-idle-stop").start();
     }
 
     private void stopAndExit(String generation) {

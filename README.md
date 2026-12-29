@@ -6,7 +6,7 @@
 
 English · [Русский](README.ru.md)
 
-**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha40](CHANGELOG.md)
+**[Download APK from GitHub Releases](https://github.com/tigrohvost/pi-deck/releases)** · [Changes in 0.3.0-alpha41](CHANGELOG.md)
 
 Android 8+ · arm64 · Termux from F-Droid · English and Russian
 
@@ -54,12 +54,18 @@ The [catalog](app/src/main/assets/models-v2.json) has nine text profiles. π//DE
 
 ### Qwen4
 
-Qwen4 runs on Tarkh 2.4.2. It requires an arm64 CPU with i8mm support and substantial free RAM. The two files and their installed copies together take about 26 GiB.
+Qwen4 runs on Tarkh 2.4.2. It requires arm64 with DotProd and FP16 and substantial free RAM. The app selects the optimized build on CPUs with i8mm and the baseline build on other compatible devices. The two files and their installed copies together take about 26 GiB.
 
 1. Download `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` and `qwen4_ple.tarkh` from the [pinned third-party conversion](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2/tree/864e589c3ff1877f57b3a18b12765739a320ed2a) into `Download/PiDeck/Tarkh/`.
 2. In **Core**, open the Qwen4 model card, tap **Install and select** and select **both files at once**.
 
-The default window is **16K**. In **Core**, choose 16K or the experimental 32K and 64K windows. Older 4K, 8K and 12K selections remain in effect until changed. The 32K window uses dense attention. At 64K the engine can spill part of the cache to storage and miss details in the history. Changing the size restarts the active engine. Updates preserve your selection. The window includes instructions, history, tool results and the reply. [Context and memory notes in Russian](docs/alpha31.md)
+New installations start in Auto at **16K**. After observed memory pressure, Auto can select 12K, 8K or 4K on the next cold launch. Previously saved manual sizes are preserved. To opt in, open **Core → Context sizing**. In **Core**, choose 16K or the experimental 32K and 64K windows. Older 4K, 8K and 12K selections remain in effect until changed. The 32K window uses dense attention. At 64K the engine can spill part of the cache to storage and miss details in the history. Changing the size restarts the active engine. Updates preserve your selection. The window includes instructions, history, tool results and the reply. [Context and memory notes in Russian](docs/alpha31.md)
+
+### Tuning for a phone
+
+Open **Core → System status** to see the chipset, detected Arm features, CPU groups and GPU. Model details show peak RSS if Android permits sampling the child process. The observed peak only covers requests already run. A full window can require more RAM.
+
+Stop the core, open **Core → Performance → Auto calibration**, tap **Compare** and keep the screen open. GGUF profiles compare up to three thread counts. Qwen4 compares CPU and Tarkh auto mode. The local test uses 16-token requests without session history or tools. An improvement above 5% selects the faster setting for the next launch of this model and window. Cancellation and incomplete runs preserve previous settings.
 
 ## Access and privacy
 
@@ -85,7 +91,7 @@ python3 -B -m unittest discover -s tests/tools
 node --test tests/extensions/*.test.mjs
 ```
 
-For a local Gradle build, use JDK 21 and Android SDK Platform 35. The native libraries are excluded from Git. On Linux x86-64, set `ANDROID_HOME` to the SDK directory. The build uses two NDK versions. The [Tarkh installer](tools/vendor_tarkh_android.sh) extracts the i8mm library from a pinned upstream APK. Gradle checks the libraries against the [native manifest](app/src/main/assets/native-runtime.json).
+For a local Gradle build, use JDK 21 and Android SDK Platform 35. The native libraries are excluded from Git. On Linux x86-64, set `ANDROID_HOME` to the SDK directory. The build uses two NDK versions. The [Tarkh installer](tools/vendor_tarkh_android.sh) extracts both the baseline and i8mm libraries from a pinned upstream APK. Gradle checks the libraries against the [native manifest](app/src/main/assets/native-runtime.json).
 
 ```sh
 "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \

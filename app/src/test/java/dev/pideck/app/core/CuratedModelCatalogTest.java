@@ -43,6 +43,19 @@ public final class CuratedModelCatalogTest {
         assertEquals("bonsai2-9b", catalog.byId("bonsai2-9b").orElseThrow().id);
     }
 
+    @Test
+    public void emptyRecommendationIsDistinctFromTheLegacyPlaceholder() throws Exception {
+        ModelCatalog catalog = bundled();
+        ModelSpec small = catalog.byId("qwen3.5-0.8b").orElseThrow();
+        long peak = small.estimatedPeakBytes();
+        long disk = ModelCatalog.requiredStorageForFreshInstall(small);
+        assertFalse(catalog.fittingRecommendation(peak - 1, false, disk).isPresent());
+        assertFalse(catalog.fittingRecommendation(peak, true, disk).isPresent());
+        assertFalse(catalog.fittingRecommendation(peak, false, disk - 1).isPresent());
+        assertEquals(small, catalog.fittingRecommendation(peak, false, disk).orElseThrow());
+        assertEquals(small, catalog.recommend(0L, false, 0L));
+    }
+
     private static ModelCatalog bundled() throws Exception {
         Path path = Path.of("src/main/assets/models-v2.json");
         if (!Files.exists(path)) path = Path.of("app/src/main/assets/models-v2.json");

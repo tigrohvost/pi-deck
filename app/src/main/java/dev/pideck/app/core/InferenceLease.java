@@ -16,5 +16,9 @@ public final class InferenceLease {
     public synchronized boolean accepts(String generation, String task, boolean active) {
         return this.active == active && this.generation.equals(generation) && this.task.equals(task);
     }
+    /** Includes the interval before Android delivers ACTION_INFERENCE_ACTIVE. */
+    public synchronized boolean active(String generation) {
+        return active && this.generation.equals(generation);
+    }
     public synchronized void clear() { generation = ""; task = ""; active = false; }
 }

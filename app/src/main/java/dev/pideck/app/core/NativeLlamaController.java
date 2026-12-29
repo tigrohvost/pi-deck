@@ -91,7 +91,13 @@ public final class NativeLlamaController {
             BridgeLaunchSpec bridgeSpec
     ) {
         Context app = context.getApplicationContext();
-        CpuProfile profile = CpuProfile.detect().forModel(model);
+        if (EngineCalibration.running()) {
+            publishFailure(app, operationId, "Calibration still running");
+            return;
+        }
+        EngineCalibration.Choice tuning = EngineCalibration.saved(app, model);
+        CpuProfile detected = CpuProfile.detect().forModel(model);
+        CpuProfile profile = tuning == null ? detected : detected.withDecodeThreads(tuning.threads());
         String apiKey = newApiKey();
         String generation = UUID.randomUUID().toString();
         File modelFile = store.fileFor(model);
@@ -108,7 +114,8 @@ public final class NativeLlamaController {
                 profile,
                 model.isTarkh()
                         ? TarkhRuntime.argumentsForDevice(modelFile, model.recommendedContext,
-                                profile.decodeThreads, PORT, Build.MANUFACTURER, Build.MODEL)
+                                profile.decodeThreads, PORT, Build.MANUFACTURER, Build.MODEL,
+                                tuning == null ? "default" : tuning.mode())
                         : model.nativeLlamaServerArguments(
                                 modelFile.getAbsolutePath(), profile, PORT, apiKey, slotDirectory(app, model))
         );
@@ -145,7 +152,8 @@ public final class NativeLlamaController {
             return;
         }
         String apiKey = prefs.getString("api_key", "");
-        CpuProfile profile = CpuProfile.detect().forModel(model);
+        CpuProfile profile = CpuProfile.detect().forModel(model)
+                .withDecodeThreads(prefs.getInt("decode_threads", CpuProfile.MAX_DECODE_THREADS));
         if (apiKey.isBlank()) {
             publishFailure(app, operationId, "Native server API key is missing");
             return;
@@ -470,11 +478,12 @@ public final class NativeLlamaController {
                 .putInt("context_tokens", model.recommendedContext)
                 .putString("model_sha256", model.sha256)
                 .putString("api_key", apiKey)
+                .putInt("decode_threads", profile.decodeThreads)
                 .putString("profile", profile.toString())
                 .apply();
     }
 
-    private static String newApiKey() {
+    static String newApiKey() {
         byte[] raw = new byte[32];
         new SecureRandom().nextBytes(raw);
         return Base64.encodeToString(raw, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);

@@ -51,15 +51,22 @@ public final class DeckPreferences {
 
     private final SharedPreferences prefs;
     private final SharedPreferences cursor;
+    private final SharedPreferences memory;
 
     public DeckPreferences(Context context) {
         this(context.getSharedPreferences(NAME, Context.MODE_PRIVATE),
-                context.getSharedPreferences(CURSOR_NAME, Context.MODE_PRIVATE));
+                context.getSharedPreferences(CURSOR_NAME, Context.MODE_PRIVATE),
+                context.getSharedPreferences("pi_deck_memory", Context.MODE_PRIVATE));
     }
 
     DeckPreferences(SharedPreferences prefs, SharedPreferences cursor) {
+        this(prefs, cursor, prefs);
+    }
+
+    private DeckPreferences(SharedPreferences prefs, SharedPreferences cursor, SharedPreferences memory) {
         this.prefs = prefs;
         this.cursor = cursor;
+        this.memory = memory;
     }
 
     public String selectedModelId() {
@@ -222,6 +229,7 @@ public final class DeckPreferences {
     }
 
     private static final String TARKH_CONTEXT = "qwen4_context_v1";
+    private static final String TARKH_AUTO = "qwen4_context_auto_v1";
 
     public int tarkhContext() {
         Object saved = prefs.getAll().get(TARKH_CONTEXT);
@@ -231,7 +239,43 @@ public final class DeckPreferences {
 
     public void setTarkhContext(int context) {
         if (!TarkhFiles.supportsContext(context)) throw new IllegalArgumentException("Invalid context");
-        prefs.edit().putInt(TARKH_CONTEXT, context).apply();
+        SharedPreferences.Editor edit = prefs.edit().putInt(TARKH_CONTEXT, context);
+        if (prefs.getAll().containsKey(TARKH_AUTO)) edit.remove(TARKH_AUTO);
+        edit.apply();
+    }
+
+    /** A valid pre-Auto value is an explicit user choice, including 16K. */
+    public boolean tarkhContextAuto() {
+        var values = prefs.getAll();
+        if (values.get(TARKH_AUTO) instanceof Boolean enabled) return enabled;
+        return !(values.get(TARKH_CONTEXT) instanceof Integer n && TarkhFiles.supportsContext(n));
+    }
+
+    public void setTarkhContextAuto(boolean enabled) {
+        prefs.edit().putBoolean(TARKH_AUTO, enabled).apply();
+    }
+
+    /** Preview only. A live server and its model descriptor must retain their launch window. */
+    public int suggestedTarkhContext(long availableRamBytes) {
+        return ModelMemory.suggest(memory, availableRamBytes);
+    }
+
+    /** Commit exactly the preview accepted for this launch, without re-sampling RAM. */
+    public void commitAutoTarkhContext(int tokens) {
+        if (!TarkhFiles.supportsContext(tokens) || tokens > TarkhFiles.DEFAULT_CONTEXT) {
+            throw new IllegalArgumentException("Invalid automatic context");
+        }
+        prefs.edit().putBoolean(TARKH_AUTO, true).putInt(TARKH_CONTEXT, tokens).apply();
+    }
+
+    /** Observed lower bound in bytes. Zero means the child did not expose usable RSS data. */
+    public long measuredPeakBytes(ModelSpec model) {
+        return new ModelMemory(model).peak(memory);
+    }
+
+    void recordModelMemory(ModelMemory model, long peak, long availableAtStart,
+                           boolean hadPressure, long completedTokens) {
+        model.observe(memory, peak, availableAtStart, hadPressure, completedTokens);
     }
 
     /** Idle checkpointing is on by default because it trades idle compute for much faster replay. */
@@ -250,6 +294,19 @@ public final class DeckPreferences {
 
     public void setOomRiskAcknowledged(String modelId) {
         prefs.edit().putString(KEY_OOM_ACK, modelId).apply();
+    }
+
+    private static String oomKey(ModelSpec model) {
+        return model.id + "/" + model.sha256 + "/" + model.nativeRuntimeBuild()
+                + "/" + model.recommendedContext;
+    }
+
+    public boolean oomRiskAcknowledged(ModelSpec model) {
+        return oomRiskAcknowledged(oomKey(model));
+    }
+
+    public void setOomRiskAcknowledged(ModelSpec model) {
+        setOomRiskAcknowledged(oomKey(model));
     }
 
     public UiLanguage uiLanguage() {

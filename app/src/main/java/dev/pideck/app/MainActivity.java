@@ -59,6 +59,10 @@ import dev.pideck.app.core.BridgeTokenStore;
 import dev.pideck.app.core.CommandEvents;
 import dev.pideck.app.core.CommandResult;
 import dev.pideck.app.core.DeckPreferences;
+import dev.pideck.app.core.DeviceProfile;
+import dev.pideck.app.core.EngineCalibration;
+import dev.pideck.app.core.EngineSupport;
+import dev.pideck.app.core.CpuProfile;
 import dev.pideck.app.core.DiagnosticReport;
 import dev.pideck.app.core.GenerationSpeed;
 import dev.pideck.app.core.RuntimeTelemetry;
@@ -142,6 +146,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private Future<?> pendingPing;
+    private EngineCalibration calibration;
+    private AlertDialog calibrationDialog;
 
     private DeckView deck;
     private Palette palette;
@@ -252,6 +258,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         @Override
         public void run() {
             // Capacity probing hits StatFs and ActivityManager, so it does not need every tick.
+            consumeMemoryStop();
             if (heartbeatTick % 4 == 0) updateCapacity();
             heartbeatTick++;
             reconcileExpiredAccessGrant();
@@ -342,6 +349,10 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             getWindow().setNavigationBarContrastEnforced(false);
         }
 
+        io.execute(() -> {
+            DeviceProfile.inspect(getApplicationContext());
+            main.post(() -> { if (activityStarted && !isDestroyed()) refreshUi(); });
+        });
         termux = new TermuxBridge(this);
         termuxEnvironment = termux.inspectEnvironment();
         modelDownloads = new ModelDownloadManager(this, prefs);
@@ -468,17 +479,22 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                     "The core stopped on the idle timeout (configured in CORE)."
             ));
         }
+        consumeMemoryStop();
+        refreshUi();
+    }
+
+    private void consumeMemoryStop() {
+        android.content.SharedPreferences nativeState = getSharedPreferences("native_llama_service", MODE_PRIVATE);
         if (nativeState.getBoolean("memory_stop", false)) {
             nativeState.edit().remove("memory_stop").apply();
             serverReady = false;
             bridgeReady = false;
             bridgeConnected = false;
             append(ConsoleEntry.Channel.SYSTEM, t(
-                    "Android сообщил критическую нехватку памяти; бездействующее LLM-ядро остановлено. Сессия сохранена.",
-                    "Android reported critical memory pressure; the idle LLM core was stopped. The session is preserved."
+                    "Из-за нехватки памяти остановлено неактивное ядро. Сессия сохранена.",
+                    "Low memory stopped the idle core. Your session was saved."
             ));
         }
-        refreshUi();
     }
 
     @Override
@@ -511,6 +527,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     protected void onStop() {
         super.onStop();
         activityStarted = false;
+        if (calibration != null) calibration.cancel();
+        if (calibrationDialog != null) calibrationDialog.dismiss();
         idleCompaction.cancel();
         NativeLlamaService.backgroundHint(this, true);
         CommandEvents.removeListener(this);
@@ -779,7 +797,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
      */
     private void paceThermalThenRun(Runnable dispatch) {
         Float now = ThermalHeadroom.read();
-        if (!ThermalHeadroom.shouldPace(now, prefs.thermalPacing())) {
+        if (!ThermalHeadroom.shouldPace(now, prefs.thermalPacing(), currentThermalStatus())) {
             dispatch.run();
             return;
         }
@@ -795,7 +813,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     private void paceThermalPoll(Runnable dispatch, long deadlineUptimeMs) {
         Float headroom = ThermalHeadroom.read();
-        boolean recovered = headroom == null || headroom >= 0.95f;
+        boolean recovered = ThermalHeadroom.recovered(headroom, currentThermalStatus());
         if (recovered || android.os.SystemClock.uptimeMillis() >= deadlineUptimeMs) {
             pacingWait = false;
             dispatch.run();
@@ -971,11 +989,16 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
 
     @Override
     public void onTarkhContextChanged(int tokens) {
-        if (!selectedModel.isTarkh() || !TarkhFiles.supportsContext(tokens)
-                || tokens == selectedModel.recommendedContext) return;
+        if (!selectedModel.isTarkh() || (tokens != 0 && !TarkhFiles.supportsContext(tokens))) return;
         if (busy || verifying || inferenceActive || contextCompacting || queuedPrompt != null
                 || pendingPromptAfterCompaction != null || pendingRpcPrompt.isPending()) {
             toast(t("Дождитесь завершения задачи", "Wait for the current task to finish"));
+            return;
+        }
+        if (tokens == 0 || tokens == selectedModel.recommendedContext) {
+            if (tokens == 0) prefs.setTarkhContextAuto(true);
+            else prefs.setTarkhContext(tokens);
+            refreshUi();
             return;
         }
         NativeLlamaService.Snapshot core = NativeLlamaService.snapshot(this);
@@ -1047,36 +1070,24 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         recreate();
     }
 
-    /**
-     * A hot phone halves the token rate, and the drop is otherwise indistinguishable from the
-     * deck hanging. Said once per turn, and never made sticky.
-     */
+    /** A clock ceiling alone can also reflect battery saver. Report heat only when confirmed. */
     private void warnIfHot() {
         if (thermalWarned) return;
         Float headroom = ThermalHeadroom.read();
-        int status = 0;
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
-            if (power != null) status = power.getCurrentThermalStatus();
-        }
-        boolean throttled = (headroom != null && headroom < 0.85f)
-                || status >= PowerManager.THERMAL_STATUS_MODERATE;
-        if (!throttled) return;
+        int status = currentThermalStatus();
+        if (!ThermalHeadroom.shouldPace(headroom, true, status)) return;
         thermalWarned = true;
+        boolean hot = Build.VERSION.SDK_INT >= 29 && status >= PowerManager.THERMAL_STATUS_MODERATE;
         String clock = headroom == null ? "" : t(
-                " Сейчас доступно " + Math.round(headroom * 100) + "% частоты.",
-                " " + Math.round(headroom * 100) + "% of the clock is available now."
+                " Лимит частоты одного из кластеров · " + Math.round(headroom * 100) + "%.",
+                " One CPU cluster is capped at " + Math.round(headroom * 100) + "%."
         );
-        deck.addThermalNotice((status >= PowerManager.THERMAL_STATUS_SEVERE
-                || (headroom != null && headroom < 0.6f))
-                ? t(
-                        "Телефон сильно нагрелся — Android режет частоту, ответ будет заметно дольше.",
-                        "The phone is very hot — Android is throttling it, so the answer will take noticeably longer."
-                ) + clock
-                : t(
-                        "Телефон нагрелся — скорость упала.",
-                        "The phone is hot — generation has slowed down."
-                ) + clock);
+        String text = hot
+                ? t("Телефон нагрелся. Ответ может занять больше времени.",
+                    "The phone is hot. The response may take longer.")
+                : t("Android ограничил частоту CPU. Ответ может занять больше времени.",
+                    "Android has capped the CPU clock. The response may take longer.");
+        deck.addThermalNotice(text + clock);
         transcript.save(deck.entries());
     }
 
@@ -1986,20 +1997,23 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             return;
         }
         if (modelSelectionRequired) {
+            ModelSpec suggestion = modelCatalog.fittingRecommendation(availableRam, lowMemory, freeStorage).orElse(null);
             deck.setBootState(
                     t("Настройка · этап 5", "Setup · step 5"),
                     t("Выберите профиль модели", "Select a model profile"),
-                    t(
-                            "Сохранённая модель отсутствует в проверенном каталоге. Рекомендация по доступной памяти: ",
-                            "The saved model is not in the verified catalog. Recommendation for available memory: "
-                    ) + selectedModel.title
-                            + t(
-                                    ". Выбор не применяется скрыто.",
-                                    ". The selection will not be applied silently."
-                            ),
+                    suggestion == null
+                            ? t("Для новой установки сейчас мало свободной ОЗУ или места на устройстве.",
+                                "Too little memory or storage for a fresh installation right now.")
+                            : t("По памяти и месту подходит ", "Fits current memory and storage · ") + suggestion.title,
                     t("Выбрать модель", "Choose model"), this::openCoreRoot,
                     null, null
             );
+            return;
+        }
+        if (!engineWarning(selectedModel).isEmpty()) {
+            deck.setBootState(t("Совместимость", "Compatibility"), selectedModel.title,
+                    engineWarning(selectedModel), t("Выбрать модель", "Choose model"),
+                    this::openCoreRoot, null, null);
             return;
         }
         if (!privateReady && !incomingAvailable) {
@@ -2593,7 +2607,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     /** The profile remains unchanged until the last confirmation, including any memory warning. */
-    private void requestServerStart(ModelSpec candidate, boolean explicitSelection) {
+    private void requestServerStart(ModelSpec requested, boolean explicitSelection) {
+        if (calibration != null || EngineCalibration.running()) return;
+        if (!checkEngine(requested)) return;
+        updateCapacity();
+        boolean auto = requested.isTarkh() && prefs.tarkhContextAuto()
+                && !NativeLlamaService.snapshot(this).isStartingOrReady();
+        int tokens = auto ? prefs.suggestedTarkhContext(availableRam) : requested.recommendedContext;
+        boolean resize = tokens != requested.recommendedContext;
+        ModelSpec candidate = resize ? modelCatalog.withTarkhContext(tokens).byId(requested.id).orElseThrow() : requested;
         if (explicitSelection && modelSwitchLocked()) {
             toast(t("Дождитесь завершения задачи", "Wait for the current task to finish"));
             return;
@@ -2603,11 +2625,11 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             return;
         }
         if (!explicitSelection && !ensureBundledRuntime(true)) return;
-        if (explicitSelection) updateCapacity();
-        long expectedPeak = candidate.estimatedPeakBytes();
+        long measuredPeak = prefs.measuredPeakBytes(candidate);
+        long expectedPeak = Math.max(candidate.estimatedPeakBytes(), measuredPeak);
         boolean warn = StartupPolicy.asksOomRisk(
                 lowMemory, availableRam, candidate.minimumAvailableMiB * 1_048_576L,
-                expectedPeak, prefs.oomRiskAcknowledged(candidate.id));
+                expectedPeak, prefs.oomRiskAcknowledged(candidate));
         boolean changing = explicitSelection && !candidate.equals(selectedModel);
         Runnable start = () -> {
             if (busy || (explicitSelection && modelSwitchLocked())) {
@@ -2615,7 +2637,17 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 return;
             }
             if (explicitSelection && !chooseModel(candidate)) return;
-            if (warn) prefs.setOomRiskAcknowledged(candidate.id);
+            if (resize) {
+                prefs.commitAutoTarkhContext(tokens);
+                modelCatalog = modelCatalog.withTarkhContext(tokens);
+                selectedModel = candidate;
+                contextUsage = SessionContextUsage.unknown(tokens);
+                smartCompactionAttemptSession = null;
+                smartCompactionAttemptTokens = -1L;
+                idleCompaction.cancel();
+                appendStatus(t("Авто · окно Qwen4 ", "Auto · Qwen4 context ") + tokens / 1024 + "K");
+            }
+            if (warn) prefs.setOomRiskAcknowledged(candidate);
             if (ensureBundledRuntime(true)) startServerConfirmed();
         };
         if (!warn && !changing) {
@@ -2623,6 +2655,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             return;
         }
         String message = candidate.title + t(" · контекст ", " · context ") + candidate.recommendedContext;
+        if (resize) message += t(" · авто по памяти", " · auto, based on RAM");
         if (changing) {
             message += t("\n\nЯдро запустится с этой моделью. Сессия и файлы сохранятся.",
                          "\n\nThe core will start with this model. Your session and files will be kept.");
@@ -3172,6 +3205,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void pickTarkh() {
+        if (!checkEngine(modelCatalog.byId(TarkhFiles.ID).orElseThrow())) return;
         if (busy || verifying) return;
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
@@ -3189,6 +3223,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void importTarkh(ModelSpec model, Uri first, Uri second) {
+        if (!checkEngine(model)) return;
         if (busy || verifying || !model.isTarkh()) {
             toast(t("Дождитесь завершения операции", "Wait for the current operation"));
             return;
@@ -3206,6 +3241,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void verifyModel(ModelSpec model) {
+        if (!checkEngine(model)) return;
         if (model.isTarkh()) { pickTarkh(); return; }
         if (busy || verifying) return;
         if (modelDownloads.state(model).isActive()) return;
@@ -3296,6 +3332,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     private static final String PIDECK_FOLDER = "primary%3ADownload%2FPiDeck";
 
     private void requestModelDocument(ModelSpec model, String initialFolder) {
+        if (!checkEngine(model)) return;
         pendingModelDocumentId = model.id;
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
@@ -3390,6 +3427,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private void confirmDownload(ModelSpec model) {
+        if (!checkEngine(model)) return;
         if (model.isTarkh()) { pickTarkh(); return; }
         if (busy || verifying) {
             toast(t("Дождитесь завершения текущей операции", "Wait for the current operation to finish"));
@@ -3494,8 +3532,134 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         return best;
     }
 
+    private String engineWarning(ModelSpec model) {
+        String missing = EngineSupport.unsupportedEngine(model.serverFlavor);
+        return missing.isEmpty() ? "" : t("Не подтверждена поддержка ", "CPU support unavailable for ") + missing;
+    }
+
+    private boolean checkEngine(ModelSpec model) {
+        String warning = engineWarning(model);
+        if (warning.isEmpty()) return true;
+        toast(warning);
+        return false;
+    }
+
+    private String tuningLabel(EngineCalibration.Choice choice) {
+        String threads = t("потоки · ", "threads · ") + choice.threads();
+        return switch (choice.mode()) {
+            case "cpu" -> "CPU · " + threads;
+            case "auto" -> t("Авто · ", "Auto · ") + threads;
+            default -> threads;
+        };
+    }
+
+    private CoreRootView.ActionRow calibrationRow() {
+        EngineCalibration.Choice saved = EngineCalibration.saved(this, selectedModel);
+        String summary = saved != null ? tuningLabel(saved) : t("Профиль устройства", "Device defaults");
+        if (calibration != null) summary = t("Сравниваю режимы…", "Comparing settings…");
+        else if (!nativeModels.isInstalled(selectedModel)) summary = t("Сначала установите модель", "Install the model first");
+        else if (serverReady) summary += t(" · для теста остановите ядро", " · stop the core to test");
+        else summary += t(" · сравнить режимы", " · compare settings");
+        return new CoreRootView.ActionRow(t("Автокалибровка", "Auto calibration"), summary,
+                palette.accent, modelSwitchLocked() ? null : this::offerCalibration);
+    }
+
+    private void offerCalibration() {
+        ModelSpec model = selectedModel;
+        if (modelSwitchLocked() || !checkEngine(model)) return;
+        if (!nativeModels.isInstalled(model)) {
+            toast(t("Сначала установите модель", "Install the model first"));
+            return;
+        }
+        if (!model.isTarkh() && CpuProfile.detect().decodeThreads <= 2) {
+            toast(t("Для сравнения нужно больше двух доступных ядер", "Comparison needs more than two available cores"));
+            return;
+        }
+        boolean live = serverReady || NativeLlamaService.snapshot(this).isStartingOrReady();
+        EngineCalibration.Choice saved = EngineCalibration.saved(this, model);
+        String explanation = live
+                ? t("Сначала остановите ядро. Затем повторно откройте автокалибровку.",
+                    "Stop the core, then reopen calibration.")
+                : t("Запущу одинаковые локальные запросы без истории и инструментов. Сравню ",
+                    "Identical local requests without history or tools will compare ")
+                    + (model.isTarkh() ? t("CPU и авторежим.", "CPU and auto mode.")
+                        : t("число потоков.", "thread counts."))
+                    + t("\n\nДо 3 минут. Оставьте экран открытым. Результат применится при следующем запуске для этого окна.",
+                        "\n\nUp to 3 minutes. Keep the screen open. The result applies to this window on the next launch.");
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(t("Автокалибровка", "Auto calibration"))
+                .setMessage(model.title + " · " + model.recommendedContext / 1024 + "K\n\n" + explanation)
+                .setNegativeButton(t("Отмена", "Cancel"), null);
+        if (live) {
+            builder.setPositiveButton(t("Остановить ядро", "Stop core"), (d, w) -> stopServer());
+        } else {
+            builder.setPositiveButton(t("Сравнить", "Compare"), (d, w) -> beginCalibration(model));
+        }
+        if (saved != null) builder.setNeutralButton(t("Сбросить", "Reset"), (d, w) -> {
+            EngineCalibration.reset(this, model);
+            refreshUi();
+        });
+        DeckDialogs.show(builder, deck.style());
+    }
+
+    private void beginCalibration(ModelSpec model) {
+        if (modelSwitchLocked() || selectedModel != model || serverReady
+                || NativeLlamaService.snapshot(this).isStartingOrReady()) return;
+        EngineCalibration run = new EngineCalibration();
+        calibration = run;
+        calibrationDialog = DeckDialogs.show(new AlertDialog.Builder(this)
+                .setTitle(t("Автокалибровка", "Auto calibration"))
+                .setMessage(model.title)
+                .setNegativeButton(t("Отмена", "Cancel"), (d, w) -> run.cancel())
+                .setOnCancelListener(d -> run.cancel()), deck.style());
+        if (calibrationDialog.getWindow() != null) {
+            calibrationDialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        refreshUi();
+        io.execute(() -> {
+            String result;
+            try {
+                EngineCalibration.Result measured = run.run(this, model, nativeModels, choice ->
+                        main.post(() -> {
+                            if (calibration == run && calibrationDialog.isShowing()) {
+                                calibrationDialog.setMessage(model.title + "\n" + tuningLabel(choice));
+                            }
+                        }));
+                StringBuilder text = new StringBuilder(t("Выбран режим · ", "Selected · "))
+                        .append(tuningLabel(measured.winner()))
+                        .append(t("\n\nСреднее время запроса на 16 токенов", "\n\nMean time per 16-token request"));
+                for (EngineCalibration.Sample sample : measured.values()) {
+                    text.append("\n").append(tuningLabel(sample.choice())).append(" · ")
+                            .append(sample.millis()).append(t(" мс", " ms"));
+                }
+                text.append(t("\n\nПри разнице до 5% остаётся исходный профиль.",
+                        "\n\nDifferences up to 5% keep the baseline profile."));
+                result = text.toString();
+            } catch (EngineCalibration.InterruptedRun interrupted) {
+                result = interrupted.hot
+                        ? t("Телефон нагрелся. Повторите тест после охлаждения.", "Device too hot. Retry after cooling.")
+                        : null;
+            } catch (IOException | RuntimeException failure) {
+                result = t("Не удалось сравнить все режимы. Профиль сохранён без изменений. Проверьте доступную память и повторите.",
+                        "The comparison could not finish. Settings were kept. Check available memory and retry.");
+            }
+            String message = result;
+            main.post(() -> {
+                if (calibration != run || isDestroyed()) return;
+                boolean report = activityStarted && calibrationDialog.isShowing() && !isFinishing();
+                calibrationDialog.dismiss();
+                calibrationDialog = null;
+                calibration = null;
+                if (activityStarted) refreshUi();
+                if (report && message != null) DeckDialogs.show(new AlertDialog.Builder(this)
+                        .setTitle(t("Автокалибровка", "Auto calibration"))
+                        .setMessage(message).setPositiveButton("OK", null), deck.style());
+            });
+        });
+    }
+
     private boolean modelSwitchLocked() {
-        return busy || verifying || inferenceActive || contextCompacting || pacingWait
+        return calibration != null || EngineCalibration.running() || busy || verifying || inferenceActive || contextCompacting || pacingWait
                 || queuedPrompt != null || pendingPromptAfterCompaction != null
                 || pendingPromptAfterNewSession != null || pendingRpcPrompt.isPending()
                 || currentApprovalId != null || operations.activeOperationId() != null;
@@ -3606,8 +3770,14 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         state.smartCompaction = prefs.smartCompaction();
         state.language = uiLanguage;
 
-        ModelSpec recommendedModel = modelCatalog.recommend(
-                recommendationAvailableRam(), lowMemory, freeStorage);
+        state.tarkhAuto = selectedModel.isTarkh() && prefs.tarkhContextAuto();
+        state.calibration = calibrationRow();
+        ModelSpec recommendedModel = modelCatalog.fittingRecommendation(
+                recommendationAvailableRam(), lowMemory, freeStorage).orElse(null);
+        if (recommendedModel == null && !nativeModels.isInstalled(selectedModel)) {
+            state.noRecommendation = t("Для новой установки сейчас мало свободной памяти или места.",
+                    "Too little free memory or storage for a fresh install right now.");
+        }
         // OperationCoordinator.active() reads the durable record; do it once per screen,
         // not once for each model on every progress heartbeat.
         OperationRecord active = operations.active();
@@ -3839,6 +4009,15 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 palette.muted
         ));
 
+        DeviceProfile device = DeviceProfile.current();
+        if (device != null) {
+            state.info.add(new CoreRootView.InfoRow("CPU", device.soc + " · " + device.extensions, palette.muted));
+            state.info.add(new CoreRootView.InfoRow("GPU", device.gpu + (device.vulkan ? " · Vulkan" : ""), palette.muted));
+            state.info.add(new CoreRootView.InfoRow(t("ядра", "cores"), device.cores, palette.muted));
+            if (selectedModel.isTarkh()) state.info.add(new CoreRootView.InfoRow(
+                    "Tarkh", CpuProfile.supportsI8mm() ? "i8mm" : CpuProfile.supportsDotFp16()
+                            ? "DotProd + FP16" : "—", palette.muted));
+        }
         if (serverReady && !modelSwitchLocked()) {
             state.stopCoreLabel = t("Остановить ядро", "Stop core");
             state.onStopCore = this::stopServer;
@@ -3854,7 +4033,8 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         boolean incoming = ModelDownloadManager.isDownloaded(download);
         boolean verified = prefs.isModelVerified(model);
         boolean selected = model.equals(selectedModel);
-        boolean fits = totalRam >= model.minimumAvailableMiB * 1_048_576L;
+        String unsupported = engineWarning(model);
+        boolean fits = unsupported.isEmpty() && totalRam >= model.minimumAvailableMiB * 1_048_576L;
         boolean recommended = model.equals(recommendedModel);
 
         String meta = (model.isTarkh() ? t("Эксперимент · ", "Experimental · ") : "")
@@ -3984,6 +4164,14 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             secondaryLabel = null;
             secondary = null;
         }
+        if (!unsupported.isEmpty()) {
+            state = unsupported;
+            stateColor = palette.warn;
+            actionLabel = null;
+            action = null;
+            secondaryLabel = null;
+            secondary = null;
+        }
         if (modelSwitchLocked()) {
             action = null;
             secondary = null;
@@ -4023,9 +4211,12 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
                 ? t("Для этого окна на телефоне пока нет замеров.",
                     "No measurements on this phone for this context size yet.")
                 : sample.details(uiLanguage))
+                + (engineWarning(model).isEmpty() ? "" : "\n\n" + engineWarning(model))
                 + "\n\n" + t("Из каталога · ", "Catalog · ") + modelNote(model)
+                + "\n" + t("Наблюдаемый пик RSS · ", "Observed peak RSS · ")
+                + (prefs.measuredPeakBytes(model) > 0 ? humanBytes(prefs.measuredPeakBytes(model)) : "—")
                 + "\n\n" + t("Загрузка: ", "Download: ") + model.humanSize()
-                + "\n" + t("Свободная RAM для запуска: от ", "Free RAM to start: at least ")
+                + "\n" + t("Порог общей ОЗУ · ", "Minimum total RAM · ")
                 + humanBytes(model.minimumAvailableMiB * 1_048_576L)
                 + t("\nСейчас свободно RAM: ", "\nRAM available now: ") + humanBytes(availableRam)
                 + "\n" + t("Место для установки: ", "Space needed to install: ")
@@ -4048,7 +4239,9 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     /** Keep the recommendation stable while its selected model already occupies native RAM. */
     private long recommendationAvailableRam() {
         if (!serverReady || selectedModel == null) return availableRam;
-        long activeReservation = selectedModel.estimatedPeakBytes();
+        long activeReservation = prefs.measuredPeakBytes(selectedModel);
+        if (activeReservation == 0) activeReservation = selectedModel.estimatedPeakBytes();
+        activeReservation = Math.min(activeReservation, Math.max(0L, totalRam - availableRam));
         if (availableRam > Long.MAX_VALUE - activeReservation) return Long.MAX_VALUE;
         return availableRam + activeReservation;
     }
@@ -4068,7 +4261,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
             case "minicpm5-2b" ->
                     "OpenBMB model with hybrid reasoning and XML tool calls.";
             case "qwen4-tarkh" ->
-                    "Experimental ARM64 i8mm model with high memory use. Select both M-Compact and "
+                    "Experimental ARM64 model. Requires DotProd and FP16. Uses i8mm when available. Select both M-Compact and "
                             + "qwen4_ple.tarkh during import. Requires about 13 GiB after installation.";
             case "nanbeige4.3-3b" ->
                     "Recursive model with 22 layers and two cycles. Designed for multi-step coding.";
@@ -5815,6 +6008,14 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
         put(facts, "thermalStatus", currentThermalStatus());
         Float headroom = ThermalHeadroom.read();
         if (headroom != null) put(facts, "thermalHeadroom", headroom);
+        DeviceProfile hardware = DeviceProfile.current();
+        if (hardware != null) {
+            put(facts, "soc", hardware.soc);
+            put(facts, "gpu", hardware.gpu);
+            put(facts, "cpuFeatures", hardware.extensions);
+            put(facts, "cpuTopology", hardware.cores);
+        }
+        put(facts, "measuredPeakRssBytes", prefs.measuredPeakBytes(selectedModel));
         pendingDiagnosticReport = DiagnosticReport.create(
                 facts,
                 prefs.runtimePackages(),
@@ -5851,7 +6052,7 @@ public final class MainActivity extends Activity implements DeckView.Listener, C
     }
 
     private int currentThermalStatus() {
-        if (Build.VERSION.SDK_INT < 29) return PowerManager.THERMAL_STATUS_NONE;
+        if (Build.VERSION.SDK_INT < 29) return 0;
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         return power == null ? PowerManager.THERMAL_STATUS_NONE
                 : power.getCurrentThermalStatus();

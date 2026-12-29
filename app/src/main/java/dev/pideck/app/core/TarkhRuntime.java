@@ -14,7 +14,8 @@ final class TarkhRuntime {
     static final String MODEL_ID = TarkhFiles.ID;
     static final String VERSION = "2.4.2";
     static final String BUILD = "tarkh-" + VERSION;
-    static final String LIBRARY = "libquanta_core_i8mm.so";
+    static final String LIBRARY = "libquanta_core.so";
+    static final String I8MM_LIBRARY = "libquanta_core_i8mm.so";
     static final String MODEL_SHA256 = TarkhFiles.MODEL_SHA;
     static final long MODEL_BYTES = TarkhFiles.WEIGHTS;
     static final long PLE_BYTES = TarkhFiles.PLE;
@@ -27,13 +28,13 @@ final class TarkhRuntime {
 
     // The importer verifies both digests. Check the pair again immediately before exec without
     // re-reading 13 GiB, and never follow a replacement symlink out of the private directory.
-    static void validate(File model, String id, String build, String sha256, boolean i8mm)
+    static void validate(File model, String id, String build, String sha256, boolean dotFp16)
             throws IOException {
         if (!MODEL_ID.equals(id) || !BUILD.equals(build)
                 || !MODEL_SHA256.equals(sha256)) {
             throw new IOException("Unexpected Tarkh runtime or model");
         }
-        if (!i8mm) throw new IOException("Tarkh requires ARM i8mm, dotprod and FP16");
+        if (!dotFp16) throw new IOException("Tarkh requires ARM DotProd and FP16");
         checkFile(model, MODEL_BYTES, "model");
         checkFile(pleFile(model), PLE_BYTES, "PLE");
     }
@@ -68,11 +69,22 @@ final class TarkhRuntime {
     // Avoid slow automatic Vulkan prefill on this Galaxy S23 Ultra profile.
     static List<String> argumentsForDevice(File model, int contextTokens, int threads, int port,
                                            String manufacturer, String deviceModel) {
+        return argumentsForDevice(model, contextTokens, threads, port, manufacturer, deviceModel, "default");
+    }
+
+    static List<String> argumentsForDevice(File model, int contextTokens, int threads, int port,
+                                           String manufacturer, String deviceModel, String mode) {
         List<String> base = arguments(model, contextTokens, threads, port);
-        if (!TarkhFiles.MODEL.equals(model.getName()) || contextTokens < TarkhFiles.DEFAULT_CONTEXT || threads != 5
-                || !"samsung".equalsIgnoreCase(manufacturer) || !"SM-S918B".equals(deviceModel)) {
-            return base;
-        }
+        if (mode == null) throw new IllegalArgumentException("Invalid Tarkh compute mode");
+        boolean forceCpu = switch (mode) {
+            case "default" -> TarkhFiles.MODEL.equals(model.getName())
+                    && contextTokens >= TarkhFiles.DEFAULT_CONTEXT && threads == 5
+                    && "samsung".equalsIgnoreCase(manufacturer) && "SM-S918B".equals(deviceModel);
+            case "auto" -> false;
+            case "cpu" -> true;
+            default -> throw new IllegalArgumentException("Invalid Tarkh compute mode");
+        };
+        if (!forceCpu) return base;
         List<String> cpu = new ArrayList<>(base);
         cpu.add("--compute-mode");
         cpu.add("cpu");

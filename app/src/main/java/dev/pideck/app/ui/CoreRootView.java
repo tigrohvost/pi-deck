@@ -168,6 +168,9 @@ public final class CoreRootView extends ScrollView {
         public long coreIdleTimeoutMinutes = IdleShutdown.DEFAULT_TIMEOUT;
         public boolean thermalPacing = false;
         public int tarkhContext;
+        public boolean tarkhAuto;
+        public ActionRow calibration;
+        public String noRecommendation = "";
         public boolean smartCompaction = true;
         /** Mirror of the checkbox on the consent screen. */
         public boolean askBeforeOverwrite = true;
@@ -325,20 +328,30 @@ public final class CoreRootView extends ScrollView {
                         new AgentMode[]{AgentMode.CHAT, AgentMode.AGENT}, state.agentMode,
                         value -> listener.onAgentModeChosen((AgentMode) value)));
         if (state.tarkhContext > 0) {
+            addSettingBlock(modeCard, false, t("Размер окна", "Context sizing"),
+                    t("Сейчас ", "Now ") + state.tarkhContext / 1024 + "K · "
+                        + t("авторежим выбирает 4–16K по замерам памяти при следующем холодном запуске.",
+                            "auto selects 4–16K from memory samples on the next cold start."),
+                    segments(new String[]{t("Авто", "Auto"), t("Вручную", "Manual")},
+                            new Boolean[]{true, false}, state.tarkhAuto,
+                            value -> listener.onTarkhContextChanged((Boolean) value ? 0 : state.tarkhContext)));
             // Retain smaller saved windows until their owners choose a new size.
             List<Integer> windows = TarkhFiles.CONTEXTS.subList(
                     TarkhFiles.CONTEXTS.indexOf(TarkhFiles.DEFAULT_CONTEXT), TarkhFiles.CONTEXTS.size());
             String note = t("Смена окна перезапустит ядро.", "Changing the window restarts the core.");
-            if (state.tarkhContext < TarkhFiles.DEFAULT_CONTEXT) {
-                note = t("Сейчас ", "Current size ") + state.tarkhContext / 1024 + "K. " + note;
-            }
+            if (state.tarkhAuto) note = t("Выбор размера отключит авторежим. ", "Picking a size disables auto. ") + note;
             addSettingBlock(modeCard, false, t("Контекст Qwen4", "Qwen4 context"),
                     note + t(" На 64K модель может упускать детали.", " At 64K the model may miss details."),
                     segments(windows.stream().map(n -> n / 1024 + "K").toArray(String[]::new),
-                            windows.toArray(), state.tarkhContext,
+                            windows.toArray(), state.tarkhAuto ? 0 : state.tarkhContext,
                             value -> listener.onTarkhContextChanged((Integer) value)));
         }
 
+        if (!state.noRecommendation.isEmpty()) {
+            TextView note = style.caption(state.noRecommendation);
+            note.setTextColor(style.palette.warn);
+            modeCard.addView(note, matchWidth());
+        }
         if (state.maintenance.stream().anyMatch(a -> a.color == style.palette.errorText)) {
             LinearLayout urgent = card();
             for (ActionRow item : state.maintenance) {
@@ -394,9 +407,10 @@ public final class CoreRootView extends ScrollView {
     }
 
     private void performance(LinearLayout perfCard, State state) {
+        if (state.calibration != null) perfCard.addView(groupedActionItem(state.calibration));
         addSettingBlock(
                 perfCard,
-                true,
+                state.calibration == null,
                 t("Энергопрофиль", "Power profile"),
                 t(
                         "В режиме скорости экран не гаснет во время ответа.",
@@ -550,12 +564,16 @@ public final class CoreRootView extends ScrollView {
                 .append(state.autostartCore).append('|')
                 .append(state.coreIdleTimeoutMinutes).append('|')
                 .append(state.thermalPacing).append('|')
-                .append(state.tarkhContext).append('|')
+                .append(state.tarkhContext).append('|').append(state.tarkhAuto).append('|')
+                .append(state.noRecommendation).append('|')
                 .append(state.smartCompaction).append('|')
                 .append(state.askBeforeOverwrite).append('|')
                 .append(state.accessProfileLabel).append('|')
                 .append(state.accessProfileNote).append('|')
                 .append(state.stopCoreLabel).append(state.onStopCore != null);
+        if (state.calibration != null) {
+            value.append('|').append(state.calibration.subtitle).append('|').append(state.calibration.action != null);
+        }
         if (state.systemPrompt != null) {
             value.append('|').append(state.systemPrompt.title)
                     .append('|').append(state.systemPrompt.subtitle).append(state.systemPrompt.color);
